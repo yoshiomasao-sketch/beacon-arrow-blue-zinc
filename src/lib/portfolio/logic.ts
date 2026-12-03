@@ -5,6 +5,7 @@ import { normalizeImagePlay } from "./image-play.ts";
 import { dotView } from "./dot-filter.ts";
 import { storedDotExtras } from "./dot-recipe.ts";
 import { normalizeEffectMarkers } from "./effect-marker.ts";
+import { normalizeDotPicks } from "./dot-pick.ts";
 
 export type ImageCandidate = {
   name: string;
@@ -163,6 +164,7 @@ export function normalizeMeta(raw: unknown): ImageMeta | null {
   const puruMarkers = normalizePuruMarkers(row.puru);
   const vectorMarkers = normalizeVectorMarkers(row.vectors);
   const effectMarkers = normalizeEffectMarkers(row.effects);
+  const dotPicks = normalizeDotPicks(row.dotPicks);
   const play = normalizeImagePlay(row.play);
   const dot = normalizeDot(row.dot);
   return {
@@ -188,6 +190,7 @@ export function normalizeMeta(raw: unknown): ImageMeta | null {
     ...(puruMarkers !== null ? { puru: { markers: puruMarkers } } : {}),
     ...(vectorMarkers !== null ? { vectors: { vibe: VECTOR_VIBE, markers: vectorMarkers } } : {}),
     ...(effectMarkers !== null ? { effects: { markers: effectMarkers } } : {}),
+    ...(dotPicks !== null ? { dotPicks: { markers: dotPicks } } : {}),
     ...(play ? { play } : {}),
   };
 }
@@ -404,6 +407,36 @@ export function folderOrderAfterMove(ids: string[], sourceId: string, beforeId: 
   next.splice(at, 0, sourceId);
   if (next.join("|") === ids.join("|")) return null;
   return next;
+}
+
+/**
+ * Records a successful drop into another folder.
+ * Moved images take order numbers at the front of the destination's current display.
+ * Their previous visual order is kept. Images already in the folder are not renumbered.
+ * `addedAt` stays the date the gallery's date sort reads. Returns null when nothing moves.
+ */
+export function stampFolderMove<T extends { id: string; folderId: string; addedAt: number; order: number }>(
+  items: readonly T[],
+  ids: readonly string[],
+  folderId: string,
+  movedAt: number,
+  sourceDirection: "asc" | "desc",
+  destinationDirection: "asc" | "desc",
+): T[] | null {
+  if (!folderId || !Number.isFinite(movedAt) || movedAt <= 0) return null;
+  if ((sourceDirection !== "asc" && sourceDirection !== "desc") || (destinationDirection !== "asc" && destinationDirection !== "desc")) return null;
+  const wanted = new Set(ids);
+  const moving = items.filter((item) => wanted.has(item.id) && item.folderId !== folderId);
+  if (moving.length === 0) return null;
+  const visual = readingSequence(moving, sourceDirection);
+  const existing = items.filter((item) => item.folderId === folderId).map((item) => item.order);
+  const orders = ordersAtFront(existing, visual.length, destinationDirection);
+  const assigned = new Map(visual.map((item, index) => [item.id, orders[index] ?? item.order]));
+  return items.map((item) => {
+    const order = assigned.get(item.id);
+    if (order === undefined) return item;
+    return { ...item, folderId, addedAt: movedAt, order };
+  });
 }
 
 export function normalizeFolders(raw: unknown[]): Folder[] {

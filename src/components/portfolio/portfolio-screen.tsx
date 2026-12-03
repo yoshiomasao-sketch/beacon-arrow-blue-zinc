@@ -26,7 +26,7 @@ import { applyStillTilt, freshStillWatch } from "@/lib/portfolio/sensor-still";
 import { beginPermissionAsk, onMotion, onOrientation, sensorPermits, sensorWatchHot, setWantedSensors, wantedSensors, watchSensorPermits, watchWantedSensors, type SensorPermit } from "@/lib/portfolio/sensor-hub";
 import { armGalleryShuffle, clearGalleryMotion, finishGalleryShake, galleryDecay, galleryImpulse, gallerySensorHeld, holdGallerySensor, markCardsOnScreen, paintGalleryShake, paintGalleryTilt, releaseGallerySensor, SHUFFLE_FADE_MS, SHUFFLE_ROW_MS, SHUFFLE_SLIDE_MS, shuffleEnterRows, shuffleEnterShift } from "@/lib/portfolio/sensor-gallery";
 import { Button } from "@/components/ui/button";
-import { centerSplit } from "@/lib/portfolio/canvas";
+import { centerSplit, STUDIO_GALLERY_SHARE } from "@/lib/portfolio/canvas";
 import { selectedLibraryTab, activeLibraryTab, type LibraryTab } from "@/lib/portfolio/db";
 import { dragScrollSpeed, dragScrollStep } from "@/lib/portfolio/drag-scroll";
 import { RETURN_MS, returnPoint } from "@/lib/portfolio/drag-return";
@@ -34,7 +34,8 @@ import { isBackupFileName } from "@/lib/portfolio/backup";
 import { fetchBrowserMedia, pixivBlockedMessage } from "@/lib/portfolio/browser-fetch";
 import { startDesktopFileDrops, desktopDropsListening, type DesktopDrop } from "@/lib/portfolio/desktop-drop";
 import { GIF_FRAME_DRAG } from "@/lib/portfolio/gif-frame-session";
-import { OWN_FILE_DRAG, ownFileDragActive, SHOT_DRAG } from "@/lib/portfolio/export-file";
+import { dragEndedInside, OWN_FILE_DRAG, ownFileDragActive, ownFileDragArming, ownFileDragLive, resetOwnFileDrag, SHOT_DRAG } from "@/lib/portfolio/export-file";
+import { beginDropRead, type DropRead } from "@/lib/portfolio/drop-files";
 import { copiedHttpUrl, chooseDroppedPayload, fileFromDataUrl, sniffImage, type DroppedPayload, type ExternalImageSources } from "@/lib/portfolio/image-sniff";
 import {
   boxesInRect,
@@ -74,6 +75,7 @@ import {
   createTag,
   createTagFolder,
   deleteTagFolder,
+  dismissNoticeIds,
   dismissNotices,
   favoriteImages,
   getPortfolioState,
@@ -250,44 +252,6 @@ function readDrag(transfer: DataTransfer, type: string): string {
   }
 }
 
-/** One file list per drop. `files` and `items` are the same files, and reading both can register each one twice. */
-function filesFromTransfer(transfer: DataTransfer): File[] {
-  const fromItems: File[] = [];
-  const items = transfer.items;
-  if (items) {
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item || item.kind !== "file") continue;
-      try {
-        const file = item.getAsFile();
-        if (file && file.size > 0) fromItems.push(file);
-      } catch {
-        /* the browser withheld this file */
-      }
-    }
-  }
-  const fromFiles = Array.from(transfer.files).filter((file) => file.size > 0);
-  const chosen =
-    fromItems.length > 0 && (fromFiles.length === 0 || fromItems.length < fromFiles.length) ? fromItems : fromFiles.length > 0 ? fromFiles : fromItems;
-  const out: File[] = [];
-  const seen = new Set<string>();
-  for (const file of chosen) {
-    const key = `${file.name}\0${file.size}\0${file.type}\0${file.lastModified}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(file);
-  }
-  return out;
-}
-
-/** Backup files are recognized by name, including an empty file the image filter would drop. */
-function filesForDrop(transfer: DataTransfer): File[] {
-  const listed = filesFromTransfer(transfer);
-  const raw = Array.from(transfer.files);
-  if (raw.some((file) => isBackupFileName(file.name)) && !listed.some((file) => isBackupFileName(file.name))) return raw;
-  return listed;
-}
-
 /** Keeps JPEG, PNG, GIF, WebP, and the video types the library already stores. Untyped image bytes are sniffed. */
 async function asImportableFile(file: File, index: number): Promise<File | null> {
   const named = classifyImageInput(file);
@@ -306,8 +270,29 @@ async function asImportableFile(file: File, index: number): Promise<File | null>
 
 /** One native drop event is handled once, even if it reaches several listeners. */
 const handledDrops = new WeakSet<Event>();
-/** Files read in the first drop listener. A later listener can see an empty list. */
-let stagedDropFiles: File[] | null = null;
+/**
+ * Bytes are copied in the first drop listener. A later listener can see an empty list.
+ * Keyed by the event so a drop that is ignored cannot freeze every drop after it.
+ */
+const stagedReads = new WeakMap<Event, DropRead>();
+
+function stageDrop(event: Event, transfer: DataTransfer): DropRead {
+  const existing = stagedReads.get(event);
+  if (existing) return existing;
+  const read = beginDropRead(transfer);
+  stagedReads.set(event, read);
+  return read;
+}
+
+function takeDrop(event: Event, transfer: DataTransfer): DropRead {
+  const read = stagedReads.get(event) ?? beginDropRead(transfer);
+  stagedReads.delete(event);
+  return read;
+}
+
+function dropStaged(event: Event): void {
+  stagedReads.delete(event);
+}
 
 function logDrop(info: Record<string, unknown>): void {
   console.info("[komacho-drop]", info);
@@ -321,9 +306,18 @@ function dropMissMessage(reason: "browser" | "format" | "url"): string {
   return "このドロップからは画像を取り出せませんでした。画像を保存して「画像を追加」から読み込むか、画像のアドレスを貼り付けてください。";
 }
 
+function carriesExternalPayload(types: readonly string[]): boolean {
+  return types.includes("Files") || types.includes("text/uri-list") || types.includes("DownloadURL") || types.includes("text/html") || types.includes("text/plain");
+}
+
 function isExternalFileDrag(event: { dataTransfer: DataTransfer | null }): boolean {
-  if (galleryFileDrag || ownFileDragActive()) return false;
-  return isExternalDrop(dragTypes(event));
+  const types = dragTypes(event);
+  if (isInternalDrag(types)) return false;
+  // A flag left up after an outgoing drag must not swallow a later drop that
+  // actually carries a file or an address. Empty type lists stay internal,
+  // because that is our own gesture before the browser publishes its types.
+  if ((galleryFileDrag || ownFileDragActive()) && !carriesExternalPayload(types)) return false;
+  return isExternalDrop(types);
 }
 
 function popAt(rect: DOMRect): { top: number; left: number } {
@@ -505,6 +499,7 @@ export function PortfolioScreen() {
   const [gifMotion, setGifMotion] = useState(true);
   const [canvasMode, setCanvasMode] = useState(false);
   const [pixelMode, setPixelMode] = useState(false);
+  const [pixelMarkerStudio, setPixelMarkerStudio] = useState(false);
   const [pixelExportScale, setPixelExportScale] = useState(1);
   const [spriteMode, setSpriteMode] = useState(false);
   const [canvasFolderOpen, setCanvasFolderOpen] = useState(false);
@@ -575,13 +570,14 @@ export function PortfolioScreen() {
   const pendingJump = useRef<string | null>(null);
   const clearingFavorite = useRef(false);
   const dropRef = useRef({ folder: null as string | null, index: null as number | null });
-  const importDropRef = useRef<(transfer: DataTransfer) => void>(() => {});
+  const importDropRef = useRef<(event: Event, transfer: DataTransfer) => void>(() => {});
   const importBackupRef = useRef<(files: readonly File[]) => void>(() => {});
   const desktopDropRef = useRef<(drop: DesktopDrop) => void>(() => {});
   const backupRef = useRef<BackupController>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const grabRef = useRef({ x: 0, y: 0 });
   const dragEpoch = useRef(0);
+  const liveDragId = useRef<string | null>(null);
   const dragGhostRef = useRef<DragGhost | null>(null);
   const dragReturnsRef = useRef<DragReturn[]>([]);
   const returnNodes = useRef(new Map<number, HTMLDivElement>());
@@ -617,6 +613,7 @@ export function PortfolioScreen() {
   }, []);
   const spriteOn = spriteMode && !compact;
   const pixelOn = pixelMode && !spriteOn && !compact;
+  const markerStudio = pixelOn && pixelMarkerStudio;
   const canvasOn = canvasMode && !pixelOn && !spriteOn && !compact;
   const studioOn = canvasOn || pixelOn || spriteOn;
   useLayoutEffect(() => {
@@ -866,7 +863,13 @@ export function PortfolioScreen() {
         if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
         return;
       }
-      if (galleryFileDrag || isLibraryFileDrag(dragTypes(event)) || dragHitsField(event)) return;
+      if (dragHitsField(event)) return;
+      if (isLibraryFileDrag(dragTypes(event))) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+        return;
+      }
+      if (galleryFileDrag) return;
       // Chrome opens a new tab at about:blank#blocked when a cross-window image
       // drop is not accepted. Types are often hidden until dragover is cancelled.
       event.preventDefault();
@@ -877,7 +880,23 @@ export function PortfolioScreen() {
         event.preventDefault();
         return;
       }
-      if (galleryFileDrag || isLibraryFileDrag(dragTypes(event)) || dragHitsField(event)) return;
+      if (isLibraryFileDrag(dragTypes(event))) {
+        event.preventDefault();
+        const transfer = event.dataTransfer;
+        const id = transfer ? readDrag(transfer, SHOT_DRAG) || readDrag(transfer, OWN_FILE_DRAG) : "";
+        if (id && transfer) {
+          const marked = document.body.classList.contains("is-lightbox-file-drag");
+          if (!marked) document.body.classList.add("is-lightbox-file-drag");
+          const under = document.elementFromPoint(event.clientX, event.clientY);
+          if (!marked) document.body.classList.remove("is-lightbox-file-drag");
+          if (under?.closest(".pixel-pane")) {
+            const name = getPortfolioState().items.find((item) => item.id === id)?.name;
+            window.dispatchEvent(new CustomEvent("komacho-pixel-library", { detail: { imageId: id, name } }));
+          }
+        }
+        return;
+      }
+      if (galleryFileDrag || dragHitsField(event)) return;
       if (dragTypes(event).includes(GIF_FRAME_DRAG)) {
         if (eventElement(event.target)?.closest(".sprite-pane")) return;
         event.preventDefault();
@@ -888,24 +907,24 @@ export function PortfolioScreen() {
       const transfer = event.dataTransfer;
       if (!transfer) return;
       if (eventElement(event.target)?.closest(".pixel-pane, .sprite-pane")) return;
-      const dropped = filesForDrop(transfer);
-      stagedDropFiles = dropped;
-      const backups = dropped.filter((file) => isBackupFileName(file.name));
+      const read = stageDrop(event, transfer);
+      const backups = read.files.filter((file) => isBackupFileName(file.name));
       if (backups.length > 0 && isCentralDrop(event)) {
         handledDrops.add(event);
         event.stopPropagation();
-        stagedDropFiles = null;
-        importBackupRef.current(dropped);
+        dropStaged(event);
+        importBackupRef.current(read.files);
         return;
       }
       const node = eventElement(event.target);
       if (node?.closest(".library-shell") || isCentralDrop(event)) return;
-      stagedDropFiles = null;
       handledDrops.add(event);
       event.stopPropagation();
-      importDropRef.current(transfer);
+      importDropRef.current(event, transfer);
     };
-    const end = () => endTagDrag();
+    const end = () => {
+      endTagDrag();
+    };
     document.addEventListener("dragenter", cancelNav);
     document.addEventListener("dragover", cancelNav);
     window.addEventListener("dragenter", cancelNav, true);
@@ -1005,44 +1024,16 @@ export function PortfolioScreen() {
 
   useEffect(() => {
     if (notices.length === 0) return;
-    const followers: Array<{ type: string; fn: (event: Event) => void }> = [];
-    let dropTimer = 0;
-    const dropFollowers = () => {
-      window.clearTimeout(dropTimer);
-      dropTimer = 0;
-      for (const item of followers.splice(0)) document.removeEventListener(item.type, item.fn, true);
-    };
-    const arm = (type: string) => {
-      const fn = (event: Event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (type === "pointercancel" || type === "click" || type === "auxclick") dropFollowers();
-        if (type === "pointerup") {
-          window.clearTimeout(dropTimer);
-          dropTimer = window.setTimeout(dropFollowers, 0);
-        }
-      };
-      followers.push({ type, fn });
-      document.addEventListener(type, fn, true);
-    };
-    const swallow = (event: PointerEvent) => {
+    const stale = notices.map((notice) => notice.id);
+    const pass = (event: PointerEvent) => {
       if (event.button !== 0) return;
-      event.preventDefault();
-      event.stopPropagation();
-      dropFollowers();
-      arm("pointerup");
-      arm("pointercancel");
-      arm("mousedown");
-      arm("mouseup");
-      arm("click");
-      arm("auxclick");
-      dismissNotices();
+      const target = event.target;
+      if (target instanceof Element && target.closest(".notice-stack")) return;
+      dismissNoticeIds(stale);
     };
-    document.addEventListener("pointerdown", swallow, true);
-    return () => {
-      document.removeEventListener("pointerdown", swallow, true);
-    };
-  }, [notices.length]);
+    document.addEventListener("pointerdown", pass, true);
+    return () => document.removeEventListener("pointerdown", pass, true);
+  }, [notices]);
 
   useEffect(() => {
     setSelected([]);
@@ -1647,7 +1638,7 @@ export function PortfolioScreen() {
           } else flyer.appendChild(image);
         }
         document.body.appendChild(flyer);
-        if (galleryPlate !== "clear") flyer.classList.add(galleryPlate === "white" ? "is-plate-white" : "is-plate-green");
+        if (galleryPlate !== "clear") flyer.classList.add(`is-plate-${galleryPlate}`);
       }
       setZoomLaunch({ id, from: source, width: picture.width, height: picture.height, phone: compact, gif: picture.mime === "image/gif" });
     }
@@ -1790,11 +1781,12 @@ export function PortfolioScreen() {
   const SPLITTER = 12;
   const splitRatio = splitLive ?? sessionSplit;
   const splitShare = splitWidth > 0 ? centerSplit(splitWidth, splitRatio, SPLITTER) : splitRatio;
-  const splitStyle = studioOn
-    ? splitWidth > 0
-      ? { gridTemplateColumns: `${Math.round((splitWidth - SPLITTER) * splitShare)}px ${SPLITTER}px minmax(0, 1fr)` }
-      : { gridTemplateColumns: `minmax(0, ${splitRatio}fr) ${SPLITTER}px minmax(0, ${Math.max(0.0001, 1 - splitRatio)}fr)` }
-    : undefined;
+  const splitStyle =
+    studioOn && !markerStudio
+      ? splitWidth > 0
+        ? { gridTemplateColumns: `${Math.round((splitWidth - SPLITTER) * splitShare)}px ${SPLITTER}px minmax(0, 1fr)` }
+        : { gridTemplateColumns: `minmax(0, ${splitRatio}fr) ${SPLITTER}px minmax(0, ${Math.max(0.0001, 1 - splitRatio)}fr)` }
+      : undefined;
 
   useLayoutEffect(() => {
     const node = splitRef.current;
@@ -1867,15 +1859,15 @@ export function PortfolioScreen() {
     handle.addEventListener("lostpointercapture", lost);
   };
 
-  const resetStudioChrome = () => {
+  const resetStudioChrome = (split = 0.5) => {
     galleryScroll.current = scrollRef.current?.scrollTop ?? galleryScroll.current;
     splitDragGen.current += 1;
     document.documentElement.classList.remove("is-canvas-splitting");
     setSplitLive(null);
-    setSessionSplit(0.5);
+    setSessionSplit(split);
     setCanvasFolderOpen(false);
     setCanvasTagOpen(false);
-    void saveCanvasSplit(0.5);
+    void saveCanvasSplit(split);
   };
 
   const toggleCanvasMode = () => {
@@ -1890,7 +1882,7 @@ export function PortfolioScreen() {
   };
 
   const togglePixelMode = () => {
-    resetStudioChrome();
+    resetStudioChrome(STUDIO_GALLERY_SHARE);
     if ((canvasMode || spriteMode) && !pixelMode) {
       setCanvasMode(false);
       setSpriteMode(false);
@@ -1906,7 +1898,7 @@ export function PortfolioScreen() {
   };
 
   const toggleSpriteMode = () => {
-    resetStudioChrome();
+    resetStudioChrome(STUDIO_GALLERY_SHARE);
     if ((canvasMode || pixelMode) && !spriteMode) {
       setCanvasMode(false);
       setPixelMode(false);
@@ -2029,16 +2021,18 @@ export function PortfolioScreen() {
   const ownerFolderId = ownerFolders.size === 1 ? [...ownerFolders][0]! : null;
   const returningIds = new Set(dragReturns.flatMap((item) => item.ids));
 
-  const onCardDragStart = (id: string, event: PointerEvent) => {
+  const onCardDragStart = (id: string, event: { clientX: number; clientY: number; preventDefault: () => void; type?: string }) => {
     beginCardDrag(id, event.clientX, event.clientY);
-    event.preventDefault();
+    if (event.type !== "dragstart") event.preventDefault();
   };
 
   const beginCardDrag = (id: string, clientX: number, clientY: number) => {
     if (compact) return;
+    if (liveDragId.current === id && dragCleanup.current) return;
     cancelReturnsFor(id);
     dragCleanup.current?.();
     const epoch = ++dragEpoch.current;
+    liveDragId.current = id;
     const group = selectedRef.current.includes(id) && selectedRef.current.length > 1 ? [...selectedRef.current] : [id];
     const faced = dragGhostOf(id, clientX, clientY);
     dragGhostRef.current = faced.ghost;
@@ -2163,6 +2157,8 @@ export function PortfolioScreen() {
       window.removeEventListener("pointerup", onPointerUp, true);
       window.removeEventListener("pointercancel", onPointerCancel, true);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("drag", onNativeDrag);
+      window.removeEventListener("dragend", onNativeDragEnd);
     };
     const clearDragChrome = () => {
       document.querySelectorAll<HTMLElement>(".shot-card").forEach((node) => {
@@ -2173,6 +2169,7 @@ export function PortfolioScreen() {
     };
     const dismissVisual = () => {
       clearDragChrome();
+      liveDragId.current = null;
       dragPointRef.current = null;
       dragGhostRef.current = null;
       markKeyRef.current = "";
@@ -2325,12 +2322,36 @@ export function PortfolioScreen() {
       markStudioDrop(document.elementFromPoint(pointer.clientX, pointer.clientY));
       finish(true);
     };
-    const onPointerCancel = () => finish(false);
+    const onPointerCancel = () => {
+      // Starting a file drag cancels the pointer. The same gesture still has to
+      // land the in-app reorder when it ends inside the window.
+      if (ownFileDragActive()) return;
+      finish(false);
+    };
     const onBlur = () => finish(false);
+    const onNativeDrag = (event: globalThis.DragEvent) => {
+      if (!ownFileDragActive() || finished || dragEpoch.current !== epoch) return;
+      if (!dragEndedInside(event.clientX, event.clientY, window.innerWidth, window.innerHeight)) return;
+      moveTo(event.clientX, event.clientY);
+      armScroll();
+    };
+    const onNativeDragEnd = (event: globalThis.DragEvent) => {
+      if (ownFileDragArming() || !ownFileDragLive() || !ownFileDragActive() || finished || dragEpoch.current !== epoch) return;
+      const inside = dragEndedInside(event.clientX, event.clientY, window.innerWidth, window.innerHeight);
+      if (!inside) {
+        finish(false);
+        return;
+      }
+      moveTo(event.clientX, event.clientY);
+      markStudioDrop(document.elementFromPoint(event.clientX, event.clientY));
+      finish(true);
+    };
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", onPointerUp, true);
     window.addEventListener("pointercancel", onPointerCancel, true);
     window.addEventListener("blur", onBlur);
+    window.addEventListener("drag", onNativeDrag);
+    window.addEventListener("dragend", onNativeDragEnd);
     dragCleanup.current = abort;
   };
 
@@ -2582,13 +2603,23 @@ export function PortfolioScreen() {
     setFileDrag(false);
   };
 
-  const finishExternalDrop = (transfer: DataTransfer) => {
+  const finishExternalDrop = (event: Event, transfer: DataTransfer) => {
     setFileDrag(false);
-    if (compact || viewerLocked()) return;
-    const dropped = stagedDropFiles && stagedDropFiles.length > 0 ? stagedDropFiles : filesForDrop(transfer);
-    stagedDropFiles = null;
-    if (dropped.some((file) => isBackupFileName(file.name))) {
-      const images = dropped.filter((file) => !isBackupFileName(file.name));
+    if (ownFileDragActive() && !isInternalDrag(dragTypes({ dataTransfer: transfer }))) resetOwnFileDrag();
+    if (compact || viewerLocked()) {
+      dropStaged(event);
+      return;
+    }
+    const read = takeDrop(event, transfer);
+    const plan = chooseDroppedPayload(
+      readDrag(transfer, "text/uri-list"),
+      readDrag(transfer, "text/html"),
+      readDrag(transfer, "text/plain"),
+      readDrag(transfer, "DownloadURL"),
+    );
+    const types = Array.from(transfer.types);
+    if (read.files.some((file) => isBackupFileName(file.name))) {
+      const images = read.files.filter((file) => !isBackupFileName(file.name));
       notify(
         images.length > 0
           ? "バックアップファイルは1つだけ、ほかのファイルと分けてドロップしてください。ライブラリは変更していません。"
@@ -2596,28 +2627,25 @@ export function PortfolioScreen() {
       );
       return;
     }
-    const rawFiles = dropped.length > 0 ? [...dropped] : filesFromTransfer(transfer);
-    const plan = chooseDroppedPayload(
-      readDrag(transfer, "text/uri-list"),
-      readDrag(transfer, "text/html"),
-      readDrag(transfer, "text/plain"),
-      readDrag(transfer, "DownloadURL"),
-    );
-    if (
-      rawFiles.length === 0 &&
-      plan.primary.urls.length + plan.primary.dataUrls.length === 0 &&
-      desktopDropsListening()
-    ) {
-      return;
-    }
-    logDrop({
-      types: Array.from(transfer.types),
-      files: rawFiles.map((file) => ({ name: file.name, type: file.type || "(none)", size: file.size })),
-      urls: plan.primary.urls.length,
-      dataUrls: plan.primary.dataUrls.length,
-      blocked: plan.primary.blocked.map((entry) => entry.split(":")[0] ?? "").slice(0, 4),
+    void read.ready.then((dropped) => {
+      if (
+        dropped.length === 0 &&
+        plan.primary.urls.length + plan.primary.dataUrls.length === 0 &&
+        desktopDropsListening()
+      ) {
+        return;
+      }
+      logDrop({
+        types,
+        files: dropped.map((file) => ({ name: file.name, type: file.type || "(none)", size: file.size })),
+        urls: plan.primary.urls.length,
+        dataUrls: plan.primary.dataUrls.length,
+        blocked: plan.primary.blocked.map((entry) => entry.split(":")[0] ?? "").slice(0, 4),
+      });
+      void importExternalDrop(dropped, plan);
+    }).catch(() => {
+      notify("このドロップは読み取れませんでした。次の画像はそのままドロップできます。");
     });
-    void importExternalDrop(rawFiles, plan);
   };
 
   const importExternalDrop = async (rawFiles: readonly File[], plan: DroppedPayload) => {
@@ -2625,9 +2653,13 @@ export function PortfolioScreen() {
     const images: File[] = [];
     let foreign = 0;
     for (let index = 0; index < rawFiles.length; index += 1) {
-      const normalized = await asImportableFile(rawFiles[index]!, index);
-      if (normalized) images.push(normalized);
-      else foreign += 1;
+      try {
+        const normalized = await asImportableFile(rawFiles[index]!, index);
+        if (normalized) images.push(normalized);
+        else foreign += 1;
+      } catch {
+        foreign += 1;
+      }
     }
     if (images.length > 0) {
       logDrop({ path: "file", reason: "file", files: images.length, skipped: foreign });
@@ -2768,27 +2800,11 @@ export function PortfolioScreen() {
     event.preventDefault();
     event.stopPropagation();
     if (dropHit(event.nativeEvent)?.closest(".pixel-pane, .sprite-pane")) {
-      stagedDropFiles = null;
+      dropStaged(event.nativeEvent);
       setFileDrag(false);
       return;
     }
-    const dropped = stagedDropFiles && stagedDropFiles.length > 0 ? stagedDropFiles : filesForDrop(event.dataTransfer);
-    const backups = dropped.filter((file) => isBackupFileName(file.name));
-    if (backups.length > 0 && isCentralDrop(event)) {
-      stagedDropFiles = null;
-      importBackupRef.current(dropped);
-      return;
-    }
-    if (backups.length > 0) {
-      stagedDropFiles = null;
-      notify(
-        dropped.length === backups.length
-          ? "バックアップは、中央の画像エリアにドロップしてください。ライブラリは変更していません。"
-          : "バックアップファイルは1つだけ、ほかのファイルと分けてドロップしてください。ライブラリは変更していません。",
-      );
-      return;
-    }
-    finishExternalDrop(event.dataTransfer);
+    finishExternalDrop(event.nativeEvent, event.dataTransfer);
   };
 
   const createInPlace = (name: string) => {
@@ -2834,9 +2850,53 @@ export function PortfolioScreen() {
     );
   }
 
+  const dockTags = pixelOn || spriteOn;
+  const tagBoard = (
+    <div className={dockTags ? "tag-board is-gallery" : "tag-board"}>
+      <TagFilterPane
+        side="active"
+        title="選択タグ"
+        ids={activeTagIds}
+        tagById={tagById}
+        viewer={compact}
+        match={tagMatch}
+        onMatch={(next) => swapFilters({ tagMatch: next }, () => setTagMatch(next))}
+        onPlace={(id) =>
+          swapFilters(
+            {
+              activeTagIds: activeTagIds.includes(id) ? activeTagIds : [...activeTagIds, id],
+              hiddenTagIds: hiddenTagIds.filter((entry) => entry !== id),
+            },
+            () => placeFilterTag(id, "active"),
+          )
+        }
+        onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "active", ...popAt(rect) })}
+        onClear={(rect) => setPrompt({ kind: "clear", side: "active", ...popAt(rect) })}
+      />
+      <TagFilterPane
+        side="hidden"
+        title="ネガティブタグ"
+        ids={hiddenTagIds}
+        tagById={tagById}
+        viewer={compact}
+        onPlace={(id) =>
+          swapFilters(
+            {
+              hiddenTagIds: hiddenTagIds.includes(id) ? hiddenTagIds : [...hiddenTagIds, id],
+              activeTagIds: activeTagIds.filter((entry) => entry !== id),
+            },
+            () => placeFilterTag(id, "hidden"),
+          )
+        }
+        onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "hidden", ...popAt(rect) })}
+        onClear={(rect) => setPrompt({ kind: "clear", side: "hidden", ...popAt(rect) })}
+      />
+    </div>
+  );
+
   return (
     <div
-      className="library-shell"
+      className={["library-shell", studioOn ? "is-studio" : "", pixelOn ? "is-pixel" : ""].filter(Boolean).join(" ")}
       style={{
         ["--folder-width" as string]: `${folderW}px`,
         ["--tag-width" as string]: `${tagW}px`,
@@ -2848,58 +2908,6 @@ export function PortfolioScreen() {
       onDragLeave={onShellDragLeave}
       onDrop={onShellDrop}
     >
-      {compact && (phonePane || edgeSlide) ? (
-        <button
-          type="button"
-          className="phone-scrim"
-          aria-label="欄を閉じる"
-          onClick={() => {
-            window.clearTimeout(edgeTimer.current);
-            setEdgeSlide(null);
-            setPhonePane(null);
-          }}
-        />
-      ) : null}
-      <FolderRail
-        folders={folders}
-        items={readingSequence(items, direction)}
-        selected={folderId}
-        open={folderShown}
-        slide={compact ? edgeSlide?.folder ?? null : null}
-        width={folderW}
-        dragging={dragId !== null}
-        ownerFolderId={ownerFolderId}
-        dropFolderId={dropFolderId}
-        dropCount={movingIds.length}
-        onSelect={(id) => {
-          if (id === folderId) return;
-          const view = folderViews[id] ?? DEFAULT_FOLDER_VIEW;
-          swapFilters({ folderId: id, direction: view.direction }, () => selectFolder(id));
-        }}
-        onCreate={createInPlace}
-        onRename={renameFolder}
-        onDelete={(id) => void removeFolder(id)}
-        onCopy={(id) => rememberFolderCopy(id)}
-        onPaste={() => void pasteFolderCopy()}
-        onToggleHidden={(id) => {
-          const hiddenFolderIdsNext = hiddenFolderIds.includes(id) ? hiddenFolderIds.filter((entry) => entry !== id) : [...hiddenFolderIds, id];
-          swapFilters({ hiddenFolderIds: hiddenFolderIdsNext }, () => toggleFolderHidden(id));
-        }}
-        hiddenIds={hiddenFolderIds}
-        copyReady={folderClip !== null}
-        onReorder={(sourceId, beforeId, parentId) => void moveFolder(sourceId, beforeId, parentId)}
-        onNest={(sourceId, parentId) => void nestFolder(sourceId, parentId)}
-        onToggle={toggleFolder}
-        paneHeight={folderPane}
-        onPane={(height) => void saveFolderPane(height)}
-        onJump={jumpTo}
-        viewer={compact}
-        locked={false}
-      />
-      {folderShown && !compact ? (
-        <div className="folder-split" role="separator" aria-orientation="vertical" aria-label="フォルダ欄の幅" onPointerDown={(event) => beginWidth("folder", event)} />
-      ) : null}
-      <div className={studioOn ? "library-main is-canvas" : "library-main"} ref={studioOn ? undefined : scrollRef} onPointerDown={onGalleryPointerDown}>
         <header className="library-head">
           <div className="tool-stack" ref={toolStackRef}>
             <div
@@ -2992,22 +3000,25 @@ export function PortfolioScreen() {
                 </button>
               )}
               <BackupActions ref={backupRef} disabled={phase !== "ready"} viewer={compact} tab={activeLibraryTab()} />
-              <div className="tool-cluster">
-                <span className="tool-label">透過背景</span>
-                <div className="seg" role="group" aria-label="透過背景">
-                  {(
-                    [
-                      ["clear", "透明"],
-                      ["white", "白"],
-                      ["green", "緑"],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button key={id} type="button" className={galleryPlate === id ? "is-on" : undefined} aria-pressed={galleryPlate === id} disabled={phase !== "ready"} onClick={() => void saveGalleryPlate(id)}>
-                      {label}
-                    </button>
-                  ))}
-                </div>
+              <div className={`plate-split is-${galleryPlate}`}>
+                <span className="plate-split-label">透過背景</span>
+                <select
+                  className="plate-split-menu"
+                  aria-label="透過背景"
+                  value={galleryPlate}
+                  disabled={phase !== "ready"}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    if (next === "clear" || next === "white" || next === "black" || next === "green") void saveGalleryPlate(next);
+                  }}
+                >
+                  <option value="clear">透明</option>
+                  <option value="white">白</option>
+                  <option value="black">黒</option>
+                  <option value="green">緑</option>
+                </select>
               </div>
+              {pixelOn ? null : (
               <Button
                 variant="quiet"
                 className="aux-btn phone-shelved"
@@ -3017,6 +3028,7 @@ export function PortfolioScreen() {
               >
                 現在のタブを初期化
               </Button>
+              )}
               {resetAsk ? (
                 <SpotConfirm
                   anchor={resetAsk}
@@ -3046,7 +3058,7 @@ export function PortfolioScreen() {
               <Button variant="quiet" className="aux-btn" onClick={() => setStorageOpen(true)}>
                 詳細
               </Button>
-              <span ref={slideshowAnchorRef} className="slideshow-anchor">
+              <span ref={slideshowAnchorRef} className="slideshow-anchor" hidden={pixelOn}>
               <Button
                 variant="quiet"
                 className="aux-btn"
@@ -3063,6 +3075,7 @@ export function PortfolioScreen() {
                 スライドショー
               </Button>
               </span>
+              {pixelOn ? null : (
               <Button
                 variant="quiet"
                 className="aux-btn"
@@ -3072,6 +3085,7 @@ export function PortfolioScreen() {
                 <Shuffle className="size-4" aria-hidden="true" />
                 シャッフル
               </Button>
+              )}
               <Button
                 variant="quiet"
                 className="aux-btn"
@@ -3094,7 +3108,7 @@ export function PortfolioScreen() {
                 aria-pressed={gifMotion}
                 onClick={() => setGifMotion((current) => !current)}
               >
-                {gifMotion ? "アニメ▶️" : "アニメ⏸️"}
+                {gifMotion ? "サムネイルgif▶️" : "サムネイルgif⏸️"}
               </Button>
               <Button variant="quiet" className="tool-shelved" onClick={() => setSyncOpen(true)}>
                 同期
@@ -3152,42 +3166,26 @@ export function PortfolioScreen() {
                   </Button>
                 ) : null}
                 {pixelOn ? (
-                  <Button variant="quiet" className="aux-btn" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-save"))}>
-                    プロジェクト保存
-                  </Button>
+                  <div className="project-split" role="group" aria-label="プロジェクト">
+                    <button type="button" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-save"))}>
+                      プロジェクト保存
+                    </button>
+                    <button type="button" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-open"))}>
+                      プロジェクト読み込み
+                    </button>
+                  </div>
                 ) : null}
-                {pixelOn ? (
-                  <Button variant="quiet" className="aux-btn" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-open"))}>
-                    プロジェクト読み込み
-                  </Button>
-                ) : null}
-                <Button
-                  variant="quiet"
-                  className={canvasOn ? "aux-btn canvas-mode-btn is-on" : "aux-btn canvas-mode-btn"}
-                  aria-pressed={canvasOn}
-                  disabled={phase !== "ready"}
-                  onClick={toggleCanvasMode}
-                >
-                  キャンバスモード
-                </Button>
-                <Button
-                  variant="quiet"
-                  className={pixelOn ? "aux-btn canvas-mode-btn is-on" : "aux-btn canvas-mode-btn"}
-                  aria-pressed={pixelOn}
-                  disabled={phase !== "ready"}
-                  onClick={togglePixelMode}
-                >
-                  ピクセル
-                </Button>
-                <Button
-                  variant="quiet"
-                  className={spriteOn ? "aux-btn canvas-mode-btn is-on" : "aux-btn canvas-mode-btn"}
-                  aria-pressed={spriteOn}
-                  disabled={phase !== "ready"}
-                  onClick={toggleSpriteMode}
-                >
-                  スプライト
-                </Button>
+                <div className="mode-switch" role="group" aria-label="モード">
+                  <button type="button" className={canvasOn ? "is-on" : undefined} aria-pressed={canvasOn} disabled={phase !== "ready"} onClick={toggleCanvasMode}>
+                    キャンバス
+                  </button>
+                  <button type="button" className={pixelOn ? "is-on" : undefined} aria-pressed={pixelOn} disabled={phase !== "ready"} onClick={togglePixelMode}>
+                    ピクセル
+                  </button>
+                  <button type="button" className={spriteOn ? "is-on" : undefined} aria-pressed={spriteOn} disabled={phase !== "ready"} onClick={toggleSpriteMode}>
+                    スプライト
+                  </button>
+                </div>
                 {canvasOn ? (
                   <Button
                     variant="quiet"
@@ -3210,49 +3208,64 @@ export function PortfolioScreen() {
               </Button>
             </div>
           ) : null}
-          <div className="tag-board">
-            <TagFilterPane
-              side="active"
-              title="選択タグ"
-              ids={activeTagIds}
-              tagById={tagById}
-              viewer={compact}
-              match={tagMatch}
-              onMatch={(next) => swapFilters({ tagMatch: next }, () => setTagMatch(next))}
-              onPlace={(id) =>
-                swapFilters(
-                  {
-                    activeTagIds: activeTagIds.includes(id) ? activeTagIds : [...activeTagIds, id],
-                    hiddenTagIds: hiddenTagIds.filter((entry) => entry !== id),
-                  },
-                  () => placeFilterTag(id, "active"),
-                )
-              }
-              onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "active", ...popAt(rect) })}
-              onClear={(rect) => setPrompt({ kind: "clear", side: "active", ...popAt(rect) })}
-            />
-            <TagFilterPane
-              side="hidden"
-              title="ネガティブタグ"
-              ids={hiddenTagIds}
-              tagById={tagById}
-              viewer={compact}
-              onPlace={(id) =>
-                swapFilters(
-                  {
-                    hiddenTagIds: hiddenTagIds.includes(id) ? hiddenTagIds : [...hiddenTagIds, id],
-                    activeTagIds: activeTagIds.filter((entry) => entry !== id),
-                  },
-                  () => placeFilterTag(id, "hidden"),
-                )
-              }
-              onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "hidden", ...popAt(rect) })}
-              onClear={(rect) => setPrompt({ kind: "clear", side: "hidden", ...popAt(rect) })}
-            />
-          </div>
+          {dockTags ? null : tagBoard}
         </header>
-        <div className={studioOn ? "canvas-split" : "gallery-only"} ref={splitRef} style={splitStyle}>
+      <div className="library-stage">
+      {compact && (phonePane || edgeSlide) ? (
+        <button
+          type="button"
+          className="phone-scrim"
+          aria-label="欄を閉じる"
+          onClick={() => {
+            window.clearTimeout(edgeTimer.current);
+            setEdgeSlide(null);
+            setPhonePane(null);
+          }}
+        />
+      ) : null}
+      <FolderRail
+        folders={folders}
+        items={readingSequence(items, direction)}
+        selected={folderId}
+        open={folderShown}
+        slide={compact ? edgeSlide?.folder ?? null : null}
+        width={folderW}
+        dragging={dragId !== null}
+        ownerFolderId={ownerFolderId}
+        dropFolderId={dropFolderId}
+        dropCount={movingIds.length}
+        onSelect={(id) => {
+          if (id === folderId) return;
+          const view = folderViews[id] ?? DEFAULT_FOLDER_VIEW;
+          swapFilters({ folderId: id, direction: view.direction }, () => selectFolder(id));
+        }}
+        onCreate={createInPlace}
+        onRename={renameFolder}
+        onDelete={(id) => void removeFolder(id)}
+        onCopy={(id) => rememberFolderCopy(id)}
+        onPaste={() => void pasteFolderCopy()}
+        onToggleHidden={(id) => {
+          const hiddenFolderIdsNext = hiddenFolderIds.includes(id) ? hiddenFolderIds.filter((entry) => entry !== id) : [...hiddenFolderIds, id];
+          swapFilters({ hiddenFolderIds: hiddenFolderIdsNext }, () => toggleFolderHidden(id));
+        }}
+        hiddenIds={hiddenFolderIds}
+        copyReady={folderClip !== null}
+        onReorder={(sourceId, beforeId, parentId) => void moveFolder(sourceId, beforeId, parentId)}
+        onNest={(sourceId, parentId) => void nestFolder(sourceId, parentId)}
+        onToggle={toggleFolder}
+        paneHeight={folderPane}
+        onPane={(height) => void saveFolderPane(height)}
+        onJump={jumpTo}
+        viewer={compact}
+        locked={false}
+      />
+      {folderShown && !compact ? (
+        <div className="folder-split" role="separator" aria-orientation="vertical" aria-label="フォルダ欄の幅" onPointerDown={(event) => beginWidth("folder", event)} />
+      ) : null}
+      <div className={studioOn ? "library-main is-canvas" : "library-main"} ref={studioOn ? undefined : scrollRef} onPointerDown={onGalleryPointerDown}>
+        <div className={studioOn ? (markerStudio ? "canvas-split is-marker-studio" : "canvas-split") : "gallery-only"} ref={splitRef} style={splitStyle}>
           <div className="gallery-frame">
+          {dockTags ? tagBoard : null}
           <div className="canvas-gallery" ref={studioOn ? scrollRef : undefined}>
         <main className="gallery-pad">
           <p className="mb-2 text-sm text-ink-muted">{phase === "ready" ? statusLabel(visible.length, importing) : "ライブラリを開いています"}</p>
@@ -3325,7 +3338,7 @@ export function PortfolioScreen() {
             />
           ) : null}
           {canvasOn ? <CanvasBoard images={items} libraryEpoch={libraryEpoch} ready={phase === "ready"} /> : null}
-          {pixelOn ? <PixelBoard /> : null}
+          {pixelOn ? <PixelBoard onMarkerStudio={setPixelMarkerStudio} /> : null}
           {spriteOn ? <SpriteBoard /> : null}
         </div>
       </div>
@@ -3372,6 +3385,7 @@ export function PortfolioScreen() {
         viewer={compact}
         locked={false}
       />
+      </div>
       <input
         ref={fileRef}
         className="sr-only"

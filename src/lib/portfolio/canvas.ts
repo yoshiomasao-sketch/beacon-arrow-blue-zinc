@@ -7,6 +7,8 @@ export const CANVAS_ORIENTATION_KEY = "canvasOrientation";
 export const CANVAS_PLACE_RATIO = 0.46;
 export const CANVAS_ZOOM_MIN = 0.4;
 export const CANVAS_ZOOM_MAX = 6;
+/** Gallery share of the pixel and sprite center. 1 : 2 with the editor. */
+export const STUDIO_GALLERY_SHARE = 1 / 3;
 
 /** Gallery's share of the center lane. The splitter is not part of the share. */
 export function centerSplit(width: number, ratio: number, splitter = 12, minGallery = 220, minCanvas = 280): number {

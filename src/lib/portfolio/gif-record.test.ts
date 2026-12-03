@@ -3,6 +3,9 @@ import { describe, it } from "node:test";
 import { animationPose, type AnimKind, type AnimSpeed } from "./image-animation.ts";
 import { effectCycle } from "./effect-marker.ts";
 import { encodeGif, beginGif, indexGifFrame } from "./gif-encode.ts";
+import { openGifReader } from "./gif-decode.ts";
+import { paintDotDeform } from "./dot-deform.ts";
+import { PURU_GRID } from "./purupuru.ts";
 import {
   GIF_DELAY_MS,
   GIF_FPS,
@@ -14,6 +17,7 @@ import {
   gifExportPlan,
   gifFramePlan,
   gifPixelSize,
+  gifPoseSmoothing,
   gifSuggestedName,
   imageCyclesDivide,
   meshFrames,
@@ -23,7 +27,6 @@ import {
   type GifMotion,
 } from "./gif-record.ts";
 import { favoriteRecordMs, vectorCycle, type VectorKind, type VectorPace } from "./vector-marker.ts";
-import { openGifReader } from "./gif-decode.ts";
 import { goldShift } from "./gold-arc.ts";
 import { effectPhase } from "./effect-marker.ts";
 
@@ -265,5 +268,177 @@ describe("gif encode", () => {
     assert.equal(decoded?.rgba[3], 0);
     assert.equal(decoded?.delayMs, plan.delays[0]);
     assert.ok((decoded?.rgba[(15 * 4) + 3] ?? 0) > 0);
+  });
+});
+
+describe("dot gif", () => {
+  function decodeFrame(rgba: Uint8Array | Uint8ClampedArray, width: number, height: number) {
+    const gif = beginGif(40, { diffuse: false });
+    gif.frame(rgba, width, height);
+    const reader = openGifReader(gif.finish());
+    const frame = reader.next();
+    assert.ok(frame);
+    return frame;
+  }
+
+  function rgbAt(rgba: Uint8Array | Uint8ClampedArray, width: number, x: number, y: number) {
+    const index = (y * width + x) * 4;
+    return [rgba[index] ?? 0, rgba[index + 1] ?? 0, rgba[index + 2] ?? 0, rgba[index + 3] ?? 0];
+  }
+
+  it("keeps smoothing off for dot frames and on for a plain mesh frame", () => {
+    assert.equal(gifPoseSmoothing("dots", null, null), false);
+    assert.equal(gifPoseSmoothing("mesh", null, null), true);
+    assert.equal(gifPoseSmoothing("mesh", 32, 256), false);
+    assert.equal(gifPoseSmoothing("still", null, null), true);
+  });
+
+  it("decodes a shifted dot frame with the live colors and a clear margin", () => {
+    const width = 8;
+    const height = 8;
+    const source = new Uint8ClampedArray(width * height * 4);
+    for (let y = 1; y <= 2; y += 1) {
+      for (let x = 1; x <= 2; x += 1) {
+        const index = (y * width + x) * 4;
+        source[index] = 220;
+        source[index + 1] = 30;
+        source[index + 2] = 40;
+        source[index + 3] = 255;
+      }
+    }
+    source[(4 * width + 4) * 4 + 3] = 40;
+    source[(4 * width + 4) * 4] = 10;
+    source[(4 * width + 4) * 4 + 1] = 20;
+    source[(4 * width + 4) * 4 + 2] = 30;
+    const disp = new Float32Array(PURU_GRID * PURU_GRID * 2);
+    for (let index = 0; index < disp.length; index += 2) disp[index] = 2;
+    const live = paintDotDeform(source, width, height, width, height, disp, width, height);
+    const decoded = decodeFrame(live.rgba, live.width, live.height);
+    assert.equal(decoded.width, width);
+    assert.equal(decoded.height, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const from = rgbAt(live.rgba, width, x, y);
+        const got = rgbAt(decoded.rgba, width, x, y);
+        if (from[3] === 0) {
+          assert.deepEqual(got, [0, 0, 0, 0], `${x},${y}`);
+          continue;
+        }
+        assert.deepEqual(got, [from[0], from[1], from[2], 255], `${x},${y}`);
+      }
+    }
+    assert.deepEqual(rgbAt(decoded.rgba, width, 3, 1), [220, 30, 40, 255]);
+    assert.deepEqual(rgbAt(decoded.rgba, width, 1, 1), [0, 0, 0, 0]);
+  });
+
+  it("keeps a nearest enlargement and a nearest quarter-turn as hard dots", () => {
+    const width = 3;
+    const height = 2;
+    const source = new Uint8ClampedArray(width * height * 4);
+    const put = (x: number, y: number, r: number, g: number, b: number) => {
+      const index = (y * width + x) * 4;
+      source[index] = r;
+      source[index + 1] = g;
+      source[index + 2] = b;
+      source[index + 3] = 255;
+    };
+    put(0, 0, 255, 0, 0);
+    put(1, 0, 255, 0, 0);
+    put(0, 1, 0, 200, 0);
+    put(2, 1, 0, 0, 220);
+    const scaledW = width * 2;
+    const scaledH = height * 2;
+    const scaled = new Uint8ClampedArray(scaledW * scaledH * 4);
+    for (let y = 0; y < scaledH; y += 1) {
+      for (let x = 0; x < scaledW; x += 1) {
+        const from = (Math.floor(y / 2) * width + Math.floor(x / 2)) * 4;
+        const index = (y * scaledW + x) * 4;
+        scaled[index] = source[from] ?? 0;
+        scaled[index + 1] = source[from + 1] ?? 0;
+        scaled[index + 2] = source[from + 2] ?? 0;
+        scaled[index + 3] = source[from + 3] ?? 0;
+      }
+    }
+    const enlarged = decodeFrame(scaled, scaledW, scaledH);
+    assert.deepEqual(rgbAt(enlarged.rgba, scaledW, 0, 0), [255, 0, 0, 255]);
+    assert.deepEqual(rgbAt(enlarged.rgba, scaledW, 1, 1), [255, 0, 0, 255]);
+    assert.deepEqual(rgbAt(enlarged.rgba, scaledW, 2, 0), [255, 0, 0, 255]);
+    assert.deepEqual(rgbAt(enlarged.rgba, scaledW, 0, 2), [0, 200, 0, 255]);
+    const turnedW = height;
+    const turnedH = width;
+    const turned = new Uint8ClampedArray(turnedW * turnedH * 4);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const dx = height - 1 - y;
+        const dy = x;
+        const from = (y * width + x) * 4;
+        const index = (dy * turnedW + dx) * 4;
+        turned[index] = source[from] ?? 0;
+        turned[index + 1] = source[from + 1] ?? 0;
+        turned[index + 2] = source[from + 2] ?? 0;
+        turned[index + 3] = source[from + 3] ?? 0;
+      }
+    }
+    const rotated = decodeFrame(turned, turnedW, turnedH);
+    for (let i = 0; i < turned.length; i += 4) {
+      const alpha = turned[i + 3] ?? 0;
+      if (alpha === 0) {
+        assert.equal(rotated.rgba[i + 3], 0);
+        continue;
+      }
+      assert.equal(rotated.rgba[i], turned[i]);
+      assert.equal(rotated.rgba[i + 1], turned[i + 1]);
+      assert.equal(rotated.rgba[i + 2], turned[i + 2]);
+      assert.equal(rotated.rgba[i + 3], 255);
+    }
+  });
+
+  it("stores partial alpha as opaque and does not tint the next dot", () => {
+    const width = 3;
+    const height = 1;
+    const rgba = new Uint8ClampedArray([
+      0, 0, 0, 0,
+      255, 0, 0, 40,
+      0, 180, 0, 255,
+    ]);
+    const decoded = decodeFrame(rgba, width, height);
+    assert.deepEqual(rgbAt(decoded.rgba, width, 0, 0), [0, 0, 0, 0]);
+    assert.deepEqual(rgbAt(decoded.rgba, width, 1, 0), [255, 0, 0, 255]);
+    assert.deepEqual(rgbAt(decoded.rgba, width, 2, 0), [0, 180, 0, 255]);
+  });
+
+  it("does not scatter one color across a frame with more than 256 colors", () => {
+    const width = 40;
+    const height = 10;
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i += 1) {
+      rgba[i * 4] = i % 251;
+      rgba[i * 4 + 1] = (i * 3) % 251;
+      rgba[i * 4 + 2] = (i * 7) % 251;
+      rgba[i * 4 + 3] = 255;
+    }
+    const paint = (x: number, y: number) => {
+      const index = (y * width + x) * 4;
+      rgba[index] = 180;
+      rgba[index + 1] = 40;
+      rgba[index + 2] = 90;
+      rgba[index + 3] = 255;
+    };
+    paint(1, 1);
+    paint(30, 1);
+    const crisp = indexGifFrame(rgba, width, height, { diffuse: false });
+    assert.ok(crisp.palette.length <= 256);
+    assert.equal(crisp.index[1 * width + 1], crisp.index[1 * width + 30]);
+    const decoded = decodeFrame(rgba, width, height);
+    assert.deepEqual(rgbAt(decoded.rgba, width, 1, 1).slice(0, 3), rgbAt(decoded.rgba, width, 30, 1).slice(0, 3));
+    const block = new Set<string>();
+    for (let y = 0; y < 4; y += 1) {
+      for (let x = 0; x < 4; x += 1) paint(x, 6 + y);
+    }
+    const flat = decodeFrame(rgba, width, height);
+    for (let y = 6; y < 10 && y < 6 + 4; y += 1) {
+      for (let x = 0; x < 4; x += 1) block.add(rgbAt(flat.rgba, width, x, y).slice(0, 3).join(","));
+    }
+    assert.equal(block.size, 1);
   });
 });

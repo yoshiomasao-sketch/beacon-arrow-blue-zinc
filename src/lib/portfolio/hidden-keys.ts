@@ -7,8 +7,6 @@ export function favoritePlaybackLive(input: {
   hasFavorite: boolean;
   savedAnim: boolean;
   animRunning: boolean;
-  savedVoice: boolean;
-  voiceRunning: boolean;
   savedVector: boolean;
   vectorRunning: boolean;
   savedEffect?: boolean;
@@ -17,7 +15,6 @@ export function favoritePlaybackLive(input: {
   if (!input.hasFavorite) return false;
   return (
     (input.savedAnim && input.animRunning) ||
-    (input.savedVoice && input.voiceRunning) ||
     (input.savedVector && input.vectorRunning) ||
     (!!input.savedEffect && !!input.effectRunning)
   );

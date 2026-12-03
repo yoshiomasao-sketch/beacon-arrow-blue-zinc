@@ -18,14 +18,18 @@ import {
   encodeRgbaPng,
   nextPixelLayerName,
   parseInkPick,
+  parseReducedPalette,
   symmetryAxisOf,
   type ImagePlane,
   type InkPick,
   type PixelColor,
   type PixelLayerKind,
   type PixelSelection,
+  type ReducedPalette,
   type SymmetryAxis,
 } from "./pixel-board.ts";
+import { readLayerPicks, readPickBasis, type PixelPickBasis } from "./pixel-picks.ts";
+import type { DotPickMarker } from "./dot-pick.ts";
 
 export const PIXEL_PROJECT_VERSION = 1;
 export const PIXEL_PROJECT_FORMAT = "pdxpixel";
@@ -44,6 +48,7 @@ export class PixelProjectError extends Error {
 }
 
 export type PixelProjectLayer = {
+  id?: string;
   name: string;
   visible: boolean;
   opacity: number;
@@ -54,6 +59,7 @@ export type PixelProjectLayer = {
   height: number;
   pixels: Uint8ClampedArray;
   rest: ImagePlane | null;
+  picks?: DotPickMarker[];
 };
 
 /** Editing state of one Pixel tab. Buffers are copies. */
@@ -75,6 +81,10 @@ export type PixelProject = {
   selection: PixelSelection | null;
   originName: string;
   originId: string | null;
+  picksBasis?: PixelPickBasis | null;
+  /** Absent on older projects. Null means the normal palette is in use. */
+  reduced?: ReducedPalette | null;
+  reducedOn?: boolean;
   layers: PixelProjectLayer[];
 };
 
@@ -199,6 +209,8 @@ export async function encodePixelProject(doc: PixelProject): Promise<Uint8Array>
       height: planeH,
       png: pngName,
       rest,
+      ...(layer.id && layer.id.trim() ? { id: layer.id.trim().slice(0, 80) } : {}),
+      ...(layer.picks && layer.picks.length > 0 ? { picks: layer.picks } : {}),
     });
   }
   const active = intIn(doc.active, 0, layers.length - 1) ?? 0;
@@ -218,6 +230,8 @@ export async function encodePixelProject(doc: PixelProject): Promise<Uint8Array>
     selection = { kind: "lasso", x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h };
   }
   const color = parseInkPick(doc.color) ?? PIXEL_DEFAULT_INDEX;
+  const reduced = doc.reduced == null ? null : parseReducedPalette(doc.reduced);
+  if (doc.reduced != null && !reduced) fail(SAVE_FAILED);
   const symmetry = doc.symmetry ? symmetryAxisOf(doc.symmetry) : null;
   const zoom = doc.zoom == null ? null : intIn(doc.zoom, PIXEL_ZOOM_MIN, PIXEL_ZOOM_MAX);
   if (doc.zoom != null && zoom == null) fail(SAVE_FAILED);
@@ -246,6 +260,13 @@ export async function encodePixelProject(doc: PixelProject): Promise<Uint8Array>
       id: doc.originId && doc.originId.trim() ? doc.originId.trim().slice(0, 80) : null,
       name: typeof doc.originName === "string" ? doc.originName.trim().slice(0, 120) : "",
     },
+    ...(doc.picksBasis ? { picksBasis: { width: doc.picksBasis.width, height: doc.picksBasis.height } } : {}),
+    ...(doc.reduced || doc.reducedOn
+      ? {
+          reduced: reduced,
+          reducedOn: doc.reducedOn === true,
+        }
+      : {}),
     layers,
   };
   files["manifest.json"] = strToU8(JSON.stringify(manifest));
@@ -345,6 +366,9 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
     symmetry?: unknown;
     selection?: unknown;
     origin?: { id?: unknown; name?: unknown };
+    picksBasis?: unknown;
+    reduced?: unknown;
+    reducedOn?: unknown;
     layers?: unknown;
   };
   if (typeof row.version === "number" && row.version > PIXEL_PROJECT_VERSION) fail(NEWER);
@@ -368,6 +392,8 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
       height?: unknown;
       png?: unknown;
       rest?: unknown;
+      id?: unknown;
+      picks?: unknown;
     };
     if (layer.visible != null && typeof layer.visible !== "boolean") fail(BROKEN);
     if (layer.opacity != null && (typeof layer.opacity !== "number" || !Number.isFinite(layer.opacity))) fail(BROKEN);
@@ -394,7 +420,9 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
     const originY = kind === "image" ? intIn(layer.y, -1_000_000, 1_000_000) : 0;
     if (originX == null || originY == null) fail(BROKEN);
     const name = typeof layer.name === "string" && layer.name.trim() ? layer.name.trim().slice(0, PIXEL_TAB_NAME_MAX) : nextPixelLayerName(layers.map((item) => item.name));
+    const picks = readLayerPicks(layer.picks);
     layers.push({
+      ...(typeof layer.id === "string" && layer.id.trim() ? { id: layer.id.trim().slice(0, 80) } : {}),
       name,
       visible: layer.visible !== false,
       opacity: clampLayerOpacity(typeof layer.opacity === "number" ? layer.opacity : 100),
@@ -405,6 +433,7 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
       height: planeH,
       pixels,
       rest,
+      ...(picks ? { picks } : {}),
     });
   }
   const active = intIn(row.active, 0, layers.length - 1);
@@ -431,6 +460,8 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
   const originId = origin && typeof origin.id === "string" && origin.id.trim() ? origin.id.trim().slice(0, 80) : null;
   const originName = origin && typeof origin.name === "string" ? origin.name.trim().slice(0, 120) : "";
   if (origin != null && typeof origin !== "object") fail(BROKEN);
+  const reduced = "reduced" in row && row.reduced != null ? parseReducedPalette(row.reduced) : null;
+  if ("reduced" in row && row.reduced != null && !reduced) fail(BROKEN);
   return {
     version: 1,
     name: typeof row.name === "string" ? row.name.trim().slice(0, PIXEL_TAB_NAME_MAX) : "",
@@ -449,6 +480,9 @@ export async function decodePixelProject(bytes: Uint8Array): Promise<PixelProjec
     selection,
     originName,
     originId,
+    picksBasis: readPickBasis(row.picksBasis),
+    reduced,
+    reducedOn: row.reducedOn === true,
     layers,
   };
 }

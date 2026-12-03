@@ -1,14 +1,20 @@
-import * as Dialog from "@radix-ui/react-dialog";
-import { ChevronLeft, ChevronRight, Droplet, Eye, EyeOff, Heart, Pencil, Play, Star, Volume2, VolumeX, Waves } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { ChevronLeft, ChevronRight, Droplet, Eye, EyeOff, Heart, Pencil, Play, Star, Waves } from "lucide-react";
+import { createPortal } from "react-dom";
 import { ImageInk, settledInk } from "@/components/portfolio/ink-layer";
 import { LiquidLayer, type LiquidHandle } from "@/components/portfolio/liquid-layer";
+import { DotWarpView } from "@/components/portfolio/dot-warp-view";
+import { DotPickOverlay, type DotPickTool } from "@/components/portfolio/dot-pick-overlay";
+import { DotPickArrows } from "@/components/portfolio/dot-pick-arrows";
 import { PuruMesh } from "@/components/portfolio/puru-mesh";
+import { logicalGridFromCols, type LogicalDots } from "@/lib/portfolio/dot-deform";
+import { createPickMarker, nextPickId, normalizeDotPicks, PICK_BRUSH_MAX, PICK_BRUSH_MIN, PICK_DIRECTIONS, PICK_SPAN_DEFAULT, PICK_SPAN_MAX, PICK_SPAN_MIN, clampPickBrush, clampPickSpan, createPickArrow, duplicatePickMarker, pickDirectionLabel, pickDirectionMark, stepPickSpan, withPickCells, type DotPickMarker } from "@/lib/portfolio/dot-pick";
 import { VectorField } from "@/components/portfolio/vector-field";
 import { EffectField } from "@/components/portfolio/effect-field";
 import { Button } from "@/components/ui/button";
 import { readPixels } from "@/lib/portfolio/db";
-import { cachedOriginal, beginOwnFileDrag, endOwnFileDrag, hideNativeDragImage, offerOriginal, writeOriginalDrag } from "@/lib/portfolio/export-file";
+import { cachedExternalUrl, cachedOriginal, beginOwnFileDrag, endOwnFileDrag, hideNativeDragImage, offerOriginal, rememberExternalUrl, writeLibraryDrag, writeOriginalDrag } from "@/lib/portfolio/export-file";
 import {
   DOUBLE_TAP_MS,
   DRAG_REST,
@@ -50,7 +56,7 @@ import { THUMB_REST, thumbFollow, thumbTiltFromPointer, thumbUnit, type ThumbTil
 import { rubberDragTilt, rubberOffset, rubberRelease, rubberResting, rubberStep, type RubberState } from "@/lib/portfolio/pc-rubber";
 import type { DisplayCopyLive } from "@/lib/portfolio/display-copy";
 import type { ImageMeta, ImagePlay, Tag } from "@/lib/portfolio/types";
-import { clearImagePlay, copyDisplayState, addDotStill, notify, setImageDot, setInkVisible, saveImagePlay, saveImagePuru, saveImageVectors, saveImageEffects, usePortfolio, type GalleryPlate } from "@/lib/portfolio/store";
+import { clearImagePlay, copyDisplayState, addCroppedImage, addDotStill, notify, setImageDot, setInkVisible, saveImagePlay, saveImagePuru, saveImageVectors, saveImageEffects, saveImageDotPicks, usePortfolio, type GalleryPlate } from "@/lib/portfolio/store";
 import { animationCycle, animationFrame, animPhase, carryForPhase, twistCycle, zoomOptionCycle, type AnimKind, type AnimSpeed, type AnimTilt, type OptionPace } from "@/lib/portfolio/image-animation";
 import {
   liquidHideCircle,
@@ -83,7 +89,6 @@ import { stopLiquidSounds, unlockLiquidAudio } from "@/lib/portfolio/liquid-sfx-
 import { kitReady, kitSnapshot, loadKit } from "@/lib/portfolio/media-ready";
 import { loadPercent } from "@/lib/portfolio/load-deadline";
 import { failureLabel } from "@/lib/portfolio/load-report";
-import { VOICE_TRACKS } from "@/lib/portfolio/voice-catalog";
 import { autoFavoriteMode, favoriteAskCopy, normalizeImagePlay, type FavoriteAsk } from "@/lib/portfolio/image-play";
 import { DotFilter } from "@/components/portfolio/dot-filter";
 import { DotMarkerLayer, DotMarkerList, DotPreview, DotStudioBar, rasterDotStill, type DotPlate } from "@/components/portfolio/dot-studio";
@@ -95,7 +100,6 @@ import { renderFavoriteGif, type GifProgress } from "@/lib/portfolio/gif-export"
 import { GIF_EXPORT_COUNTS, type GifExportCount } from "@/lib/portfolio/gif-record";
 import { canSaveGif, gifSavePicker, isSaveCancel, runGifExportSave } from "@/lib/portfolio/gif-save";
 import { hiddenArrowCommand, favoritePlaybackLive } from "@/lib/portfolio/hidden-keys";
-import { applyVoiceRate, volumeToGain, VOICE_RATES, voiceRateLabel, type VoiceRate } from "@/lib/portfolio/voice-library";
 import {
   PURU_KINDS,
   PURU_RADIUS,
@@ -105,13 +109,13 @@ import {
   clampView,
   enqueueHit,
   imagePoint,
+  pointerIsClick,
   imagePointFromPose,
   markerView,
   normalizePuruMarkers,
   nextPuruId,
   pickMarker,
   pinchRadius,
-  pointerIsClick,
   puruEditHit,
   puruHaloBackground,
   puruKindFace,
@@ -195,6 +199,21 @@ function mediaStyle(
     else if (animateZoom) style.transition = `transform ${ZOOM_ANIM_MS}ms ease-out`;
   }
   return style;
+}
+
+function cropRect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  natW: number,
+  natH: number,
+): { x: number; y: number; w: number; h: number } {
+  const x0 = Math.max(0, Math.min(natW, Math.round(Math.min(ax, bx))));
+  const y0 = Math.max(0, Math.min(natH, Math.round(Math.min(ay, by))));
+  const x1 = Math.max(0, Math.min(natW, Math.round(Math.max(ax, bx))));
+  const y1 = Math.max(0, Math.min(natH, Math.round(Math.max(ay, by))));
+  return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
 }
 
 function MemoLine({ text }: { text: string }) {
@@ -576,23 +595,6 @@ export function Lightbox({
   const sensorOpenRef = useRef(false);
   sensorOpenRef.current = Boolean(item) && phone;
   const animLive = !animHold && (animKind !== null || animZoom || animTwist);
-  const [voiceMenu, setVoiceMenu] = useState(false);
-  const [voiceRateOpen, setVoiceRateOpen] = useState(false);
-  const [voiceRate, setVoiceRate] = useState<VoiceRate>(1);
-  const [voiceId, setVoiceId] = useState<string | null>(null);
-  const [volume, setVolume] = useState(50);
-  const [voiceError, setVoiceError] = useState<string | null>(null);
-  const voiceIdRef = useRef<string | null>(null);
-  const voiceRateRef = useRef<VoiceRate>(1);
-  const volumeRef = useRef(50);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const voiceGen = useRef(0);
-  const voiceWaitRef = useRef<(() => void) | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const gainRef = useRef<GainNode | null>(null);
-  const voiceBoundRef = useRef<HTMLAudioElement | null>(null);
-  voiceIdRef.current = voiceId;
-  voiceRateRef.current = voiceRate;
   const [puruEdit, setPuruEdit] = useState(false);
   const [puruMarkers, setPuruMarkers] = useState<PuruMarker[]>(() => (normalizePuruMarkers(item?.puru) ?? []).map((marker) => ({ ...marker })));
   const [puruSelected, setPuruSelected] = useState<number | null>(null);
@@ -625,6 +627,29 @@ export function Lightbox({
   const [effectGhost, setEffectGhost] = useState<{ kind: EffectKind; pace: EffectPace; x: number; y: number; inside: boolean; w: number; h: number } | null>(null);
   const vectorMarkersRef = useRef<VectorMarker[]>(vectorMarkers);
   const vectorSavedRef = useRef(JSON.stringify(normalizeVectorMarkers(item?.vectors) ?? []));
+  const [pickMarkers, setPickMarkers] = useState<DotPickMarker[]>(() => normalizeDotPicks(item?.dotPicks) ?? []);
+  const [pickSelected, setPickSelected] = useState<number | null>(null);
+  const [pickTool, setPickTool] = useState<DotPickTool | null>(null);
+  const [pickBrush, setPickBrush] = useState(PICK_BRUSH_MIN);
+  const [pickArrow, setPickArrow] = useState<{ markerId: number; arrowId: number } | null>(null);
+  const [pickMenu, setPickMenu] = useState<
+    | { kind: "list"; markerId: number; x: number; y: number }
+    | { kind: "arrow"; markerId: number; arrowId: number; x: number; y: number }
+    | null
+  >(null);
+  const [pickGhost, setPickGhost] = useState<{ x: number; y: number } | null>(null);
+  const pickPlaceRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const pickArrowHostRef = useRef<HTMLDivElement>(null);
+  const [pickPlay, setPickPlay] = useState(false);
+  const [pickEdit, setPickEdit] = useState(false);
+  const pickMarkersRef = useRef<DotPickMarker[]>(pickMarkers);
+  const pickOriginRef = useRef(0);
+  const pickEditRef = useRef(false);
+  const pickDriveRef = useRef<{ playing: boolean; origin: number; markers: DotPickMarker[] }>({
+    playing: false,
+    origin: 0,
+    markers: pickMarkers,
+  });
   const [effectEdit, setEffectEdit] = useState(false);
   const [effectMarkers, setEffectMarkers] = useState<EffectMarker[]>(() => {
     if (item?.effects) return normalizeEffectMarkers(item.effects) ?? [];
@@ -682,6 +707,8 @@ export function Lightbox({
   const [gifJob, setGifJob] = useState<GifProgress | null>(null);
   const [gifFrames, setGifFrames] = useState<GifExportCount>(128);
   const [gifDotByDot, setGifDotByDot] = useState(false);
+  const [dotWarp, setDotWarp] = useState(false);
+  const [logicalNow, setLogicalNow] = useState<LogicalDots | null>(null);
   const [playAsk, setPlayAsk] = useState<FavoriteAsk | null>(null);
   const [playAskSaved, setPlayAskSaved] = useState(false);
   const playAskRef = useRef<ImagePlay | null>(null);
@@ -766,6 +793,7 @@ export function Lightbox({
     flushVectorsRef.current();
     flushEffectsRef.current();
     const loaded = (normalizeVectorMarkers(item?.vectors) ?? []).map((marker) => ({ ...marker }));
+    const loadedPicks = (normalizeDotPicks(item?.dotPicks) ?? []).map((marker) => ({ ...marker, cells: marker.cells.map((cell) => ({ ...cell })) }));
     const loadedPuru = (normalizePuruMarkers(item?.puru) ?? []).map((marker) => ({ ...marker }));
     const loadedEffects = item?.effects
       ? (normalizeEffectMarkers(item.effects) ?? []).map((marker) => ({ ...marker }))
@@ -776,11 +804,15 @@ export function Lightbox({
     vectorMarkersRef.current = loaded;
     puruMarkersRef.current = loadedPuru;
     effectMarkersRef.current = loadedEffects;
+    pickMarkersRef.current = loadedPicks;
+    pickOriginRef.current = 0;
+    pickDriveRef.current = { playing: false, origin: 0, markers: loadedPicks };
     puruFailedRef.current = false;
     vectorFailedRef.current = false;
     effectFailedRef.current = false;
     const nextId = item?.id ?? null;
     setPuruItemId(nextId);
+    setLogicalNow(null);
     setPuruMarkers(loadedPuru);
     setPuruSelected(null);
     setPuruEdit(false);
@@ -795,6 +827,16 @@ export function Lightbox({
     setVectorPlay(false);
     setVectorShown(false);
     setVectorNote("");
+    setPickMarkers(loadedPicks);
+    setPickSelected(loadedPicks.length > 0 ? (loadedPicks[loadedPicks.length - 1]?.id ?? null) : null);
+    setPickTool(null);
+    setPickPlay(false);
+    setPickEdit(false);
+    setPickArrow(null);
+    setPickMenu(null);
+    setPickGhost(null);
+    pickPlaceRef.current = null;
+    pickEditRef.current = false;
     setEffectMarkers(loadedEffects);
     setEffectSelected(null);
     setEffectEdit(false);
@@ -852,19 +894,6 @@ export function Lightbox({
       if (animTwist) setAnimTwist(false);
       if (animTilt !== null) setAnimTilt(null);
       if (animHold) setAnimHold(false);
-      voiceGen.current += 1;
-      voiceIdRef.current = null;
-      setVoiceId(null);
-      setVoiceError(null);
-      const audio = audioRef.current;
-      if (audio) {
-        audio.pause();
-        try {
-          audio.currentTime = 0;
-        } catch {
-          /* the next image starts its own sound */
-        }
-      }
     }
     if (item && !acceptsLiquidImage(item)) {
       liquidModeRef.current = false;
@@ -882,6 +911,19 @@ export function Lightbox({
   puruSelectedRef.current = puruSelected;
   if ((item?.id ?? null) === puruItemId) vectorMarkersRef.current = vectorMarkers;
   if ((item?.id ?? null) === puruItemId) effectMarkersRef.current = effectMarkers;
+  if ((item?.id ?? null) === puruItemId) {
+    pickMarkersRef.current = pickMarkers;
+    pickDriveRef.current.playing = pickPlay;
+    pickDriveRef.current.origin = pickOriginRef.current;
+    pickDriveRef.current.markers = pickMarkers;
+  }
+  pickEditRef.current = pickEdit;
+  const commitPicks = (next: DotPickMarker[]) => {
+    pickMarkersRef.current = next;
+    pickDriveRef.current.markers = next;
+    setPickMarkers(next);
+    if (item?.id) void saveImageDotPicks(item.id, next);
+  };
   vectorEditRef.current = vectorEdit;
   effectEditRef.current = effectEdit;
   effectPaceRef.current = effectPace;
@@ -945,6 +987,14 @@ export function Lightbox({
   const [drag, setDrag] = useState<Drag>(DRAG_REST);
   const [dragAnim, setDragAnim] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [cropOn, setCropOn] = useState(false);
+  const [cropBox, setCropBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [cropLive, setCropLive] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [cropPop, setCropPop] = useState<{ x: number; y: number } | null>(null);
+  const cropOnRef = useRef(false);
+  cropOnRef.current = cropOn;
+  const cropDragRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const cropBusy = useRef(false);
   const [photoOpacity, setPhotoOpacity] = useState(1);
   const [pinchFades, setPinchFades] = useState(false);
   const canPrev = total > 1;
@@ -1046,6 +1096,13 @@ export function Lightbox({
     if (zoom !== IDENTITY_ZOOM) setZoom(IDENTITY_ZOOM);
     if (infoOpen !== nextInfo) setInfoOpen(nextInfo);
     if (zoomAnim) setZoomAnim(false);
+    if (cropOn) {
+      setCropOn(false);
+      setCropBox(null);
+      setCropLive(null);
+      setCropPop(null);
+      cropDragRef.current = null;
+    }
     if (enter) {
       dragRef.current = enter;
       shownDrag = enter;
@@ -1212,12 +1269,12 @@ export function Lightbox({
   }, [item?.id]);
 
   useEffect(() => {
-    if (!puruEdit && !vectorEdit && !effectEdit) return;
+    if (!puruEdit && !vectorEdit && !effectEdit && !pickEdit) return;
     setDotMenu(false);
     setDotStudio(false);
     setDotAnchor(0);
     setDotRange(null);
-  }, [puruEdit, vectorEdit, effectEdit]);
+  }, [puruEdit, vectorEdit, effectEdit, pickEdit]);
 
   useEffect(() => {
     if (!dotMenu || phone) return;
@@ -1311,31 +1368,7 @@ export function Lightbox({
     hiddenKeys.current.clear();
     setLiquidMode(false);
     liquidRef.current?.clear();
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
-    voiceIdRef.current = null;
-    setVoiceId(null);
-    setVoiceError(null);
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.pause();
-    try {
-      audio.currentTime = 0;
-    } catch {
-      /* not seekable yet */
-    }
   }, [item !== null]);
-
-  useEffect(() => {
-    return () => {
-      audioRef.current?.pause();
-      const ctx = audioCtxRef.current;
-      audioCtxRef.current = null;
-      gainRef.current = null;
-      voiceBoundRef.current = null;
-      if (ctx) void ctx.close();
-    };
-  }, []);
 
   useEffect(() => {
     if (!sensorMenu) return;
@@ -1369,18 +1402,6 @@ export function Lightbox({
     window.addEventListener("pointerdown", close, true);
     return () => window.removeEventListener("pointerdown", close, true);
   }, [animMenu]);
-
-  useEffect(() => {
-    if (!voiceMenu) return;
-    const close = (event: PointerEvent) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (target?.closest(".lightbox-voice, .lightbox-anim-anchor.is-voice")) return;
-      setVoiceMenu(false);
-      setVoiceRateOpen(false);
-    };
-    window.addEventListener("pointerdown", close, true);
-    return () => window.removeEventListener("pointerdown", close, true);
-  }, [voiceMenu]);
 
   useEffect(() => {
     const now = performance.now();
@@ -1635,7 +1656,7 @@ export function Lightbox({
           }
           if (!urls.current.has(id)) urls.current.set(id, URL.createObjectURL(blob));
           const meta = itemRef.current;
-          if (meta && meta.id === id && meta.mime.startsWith("image/")) offerOriginal(meta, blob);
+          if (meta && meta.id === id && meta.mime.startsWith("image/")) void rememberExternalUrl(offerOriginal(meta, blob));
           if (!cancelled) setUrlTick((tick) => tick + 1);
         })
         .catch(() => {
@@ -1650,7 +1671,7 @@ export function Lightbox({
 
   const step = (delta: number) => {
     if (frameListRef.current) return;
-    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || liquidRangeModeRef.current) return;
+    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || liquidRangeModeRef.current || pickEditRef.current || cropOnRef.current) return;
     if (delta < 0 && !canPrev) return;
     if (delta > 0 && !canNext) return;
     pendingEnter.current = null;
@@ -1661,6 +1682,145 @@ export function Lightbox({
   };
   const stepRef = useRef(step);
   stepRef.current = step;
+
+  const clearCrop = () => {
+    cropDragRef.current = null;
+    setCropOn(false);
+    setCropBox(null);
+    setCropLive(null);
+    setCropPop(null);
+  };
+  const toggleCrop = () => {
+    if (cropOnRef.current) {
+      clearCrop();
+      return;
+    }
+    setCropOn(true);
+    setCropBox(null);
+    setCropLive(null);
+    setCropPop(null);
+  };
+  const cropNatural = () => {
+    const image = mediaRef.current;
+    const meta = itemRef.current;
+    if (image instanceof HTMLImageElement && image.naturalWidth > 0 && image.naturalHeight > 0) return { w: image.naturalWidth, h: image.naturalHeight };
+    if (meta && meta.width > 0 && meta.height > 0) return { w: meta.width, h: meta.height };
+    return null;
+  };
+  const cropPoint = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const nat = cropNatural();
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!nat || rect.width < 1 || rect.height < 1) return null;
+    const u = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    const v = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    return { x: u * nat.w, y: v * nat.h, nat };
+  };
+  const onCropDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const point = cropPoint(event);
+    if (!point) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    cropDragRef.current = { pointerId: event.pointerId, x: point.x, y: point.y };
+    setCropBox(null);
+    setCropPop(null);
+    setCropLive({ x: point.x, y: point.y, w: 0, h: 0 });
+  };
+  const onCropMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = cropDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const point = cropPoint(event);
+    if (!point) return;
+    setCropLive(cropRect(drag.x, drag.y, point.x, point.y, point.nat.w, point.nat.h));
+  };
+  const onCropUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = cropDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    cropDragRef.current = null;
+    const point = cropPoint(event);
+    const nat = point?.nat ?? cropNatural();
+    if (!point || !nat) {
+      setCropLive(null);
+      return;
+    }
+    const box = cropRect(drag.x, drag.y, point.x, point.y, nat.w, nat.h);
+    setCropLive(null);
+    if (box.w < 1 || box.h < 1) {
+      setCropBox(null);
+      setCropPop(null);
+      return;
+    }
+    setCropBox(box);
+    const host = event.currentTarget.getBoundingClientRect();
+    const popW = 168;
+    const popH = 40;
+    let x = host.left + ((box.x + box.w) / nat.w) * host.width + 8;
+    let y = host.top + ((box.y + box.h) / nat.h) * host.height + 8;
+    if (x + popW > window.innerWidth - 8) x = host.left + (box.x / nat.w) * host.width;
+    if (y + popH > window.innerHeight - 8) y = host.top + (box.y / nat.h) * host.height - popH - 8;
+    setCropPop({
+      x: Math.max(8, Math.min(x, window.innerWidth - popW - 8)),
+      y: Math.max(8, Math.min(y, window.innerHeight - popH - 8)),
+    });
+  };
+  const runCrop = () => {
+    const box = cropBox;
+    const meta = itemRef.current;
+    if (!box || !meta || cropBusy.current) return;
+    cropBusy.current = true;
+    void (async () => {
+      let bitmap: ImageBitmap | null = null;
+      try {
+        const blob = await readPixels(meta.id, "original");
+        if (!blob) {
+          notify("元画像を読めなかったため、切り出していません。");
+          return;
+        }
+        bitmap = await createImageBitmap(blob, { imageOrientation: "from-image" });
+        const image = mediaRef.current;
+        const natW = image instanceof HTMLImageElement && image.naturalWidth > 0 ? image.naturalWidth : meta.width;
+        const natH = image instanceof HTMLImageElement && image.naturalHeight > 0 ? image.naturalHeight : meta.height;
+        const scaleX = natW > 0 ? bitmap.width / natW : 1;
+        const scaleY = natH > 0 ? bitmap.height / natH : 1;
+        let sx0 = Math.round(box.x * scaleX);
+        let sy0 = Math.round(box.y * scaleY);
+        let sw = Math.round(box.w * scaleX);
+        let sh = Math.round(box.h * scaleY);
+        sx0 = Math.max(0, Math.min(bitmap.width - 1, sx0));
+        sy0 = Math.max(0, Math.min(bitmap.height - 1, sy0));
+        sw = Math.max(1, Math.min(sw, bitmap.width - sx0));
+        sh = Math.max(1, Math.min(sh, bitmap.height - sy0));
+        const canvas = document.createElement("canvas");
+        canvas.width = sw;
+        canvas.height = sh;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          notify("切り出し画像を作れなかったため、追加していません。");
+          return;
+        }
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(bitmap, sx0, sy0, sw, sh, 0, 0, sw, sh);
+        const png = await new Promise<Blob | null>((resolve) => canvas.toBlob((file) => resolve(file), "image/png"));
+        if (!png) {
+          notify("切り出し画像を作れなかったため、追加していません。");
+          return;
+        }
+        const added = await addCroppedImage(meta.id, png);
+        if (added) clearCrop();
+      } catch {
+        notify("切り出し画像を作れなかったため、追加していません。");
+      } finally {
+        try {
+          bitmap?.close();
+        } catch {
+          /* already released */
+        }
+        cropBusy.current = false;
+      }
+    })();
+  };
 
   useEffect(() => {
     if (!contained || !item) return;
@@ -2047,7 +2207,7 @@ export function Lightbox({
   };
 
   const engageTilt = () => {
-    if (tiltHold.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current) return;
+    if (tiltHold.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current || pickEditRef.current) return;
     const stage = stageRef.current;
     let current: Tilt = TILT_REST;
     if (stage?.classList.contains("is-settling") || stage?.classList.contains("is-recoil")) {
@@ -2063,7 +2223,7 @@ export function Lightbox({
   };
 
   const followTilt = (dx: number, dy: number) => {
-    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current) return;
+    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current || pickEditRef.current) return;
     engageTilt();
     const stage = stageRef.current;
     const base = tiltHold.current;
@@ -2567,7 +2727,7 @@ export function Lightbox({
   };
 
   const beginSwipe = (event: ReactPointerEvent<HTMLElement>) => {
-    if (liquidRangeModeRef.current) return;
+    if (liquidRangeModeRef.current || pickEditRef.current) return;
     if (event.button !== 0 || event.pointerType === "mouse") return;
     const target = event.target as Element | null;
     if (target?.closest("button, a, input, textarea")) return;
@@ -2760,7 +2920,7 @@ export function Lightbox({
   };
 
   const onPcHover = (event: ReactPointerEvent<HTMLElement>) => {
-    if (dotStudioRef.current || liquidModeRef.current || event.pointerType !== "mouse" || phoneRef.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current) return;
+    if (dotStudioRef.current || liquidModeRef.current || event.pointerType !== "mouse" || phoneRef.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current || pickEditRef.current) return;
     lastPointer.current = { x: event.clientX, y: event.clientY };
     if (rubberMode.current !== "idle" || motionReduced()) return;
     hoverTarget.current = overFrame(lastPointer.current) ? tiltAtPoint(lastPointer.current) : THUMB_REST;
@@ -2778,10 +2938,10 @@ export function Lightbox({
   const beginPcTilt = (event: ReactPointerEvent<HTMLElement>) => {
     if (liquidModeRef.current) return;
     if (event.button !== 0 || event.pointerType === "touch") return;
-    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current) return;
+    if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current || pickEditRef.current) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.closest("button, a, input, textarea, .lightbox-nav, .lightbox-bar, .lightbox-info, .lightbox-anim, .lightbox-voice, .puru-edit, .puru-panel, .vector-field, .ink-tools, .phone-menu")) return;
+    if (target.closest("button, a, input, textarea, .lightbox-nav, .lightbox-bar, .lightbox-info, .lightbox-anim, .puru-edit, .puru-panel, .vector-field, .ink-tools, .phone-menu")) return;
     const onPicture = pictureHit(event.clientX, event.clientY);
     if (!onPicture && !target.closest(".lightbox-tilt, img, video, .lightbox-gesture")) return;
     // Reduced motion skips the tilt, but a still image can still leave as a file.
@@ -2925,6 +3085,7 @@ export function Lightbox({
       }, 80);
     };
     const stop = () => {
+      document.body.classList.remove("is-lightbox-file-drag");
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
@@ -2947,6 +3108,7 @@ export function Lightbox({
       return { x: ev.screenX - window.screenX, y: ev.screenY - window.screenY };
     }
     function onDrag(ev: DragEvent) {
+      if (exportLive) document.body.classList.add("is-lightbox-file-drag");
       if (reduced || !exportLive || !mouse) return;
       const point = dragPoint(ev);
       if (!point) return;
@@ -2957,20 +3119,24 @@ export function Lightbox({
     function onDragStart(ev: DragEvent) {
       const node = ev.target;
       if (!(node instanceof Node) || !stage?.contains(node)) return;
-      if (!mouse || phoneRef.current || editingRef.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current) {
+      if (!mouse || phoneRef.current || editingRef.current || puruEditRef.current || vectorEditRef.current || effectEditRef.current || pickEditRef.current) {
         ev.preventDefault();
         return;
       }
       const meta = itemRef.current;
       const transfer = ev.dataTransfer;
-      const file = meta && meta.mime.startsWith("image/") ? cachedOriginal(meta.id) : null;
-      if (!meta || !file || !transfer) {
+      if (!meta || !meta.mime.startsWith("image/") || !transfer) {
         ev.preventDefault();
         return;
       }
+      const file = cachedOriginal(meta.id);
       try {
-        const shownUrl = image instanceof HTMLImageElement ? image.currentSrc || image.src : "";
-        writeOriginalDrag(transfer, meta.id, file, shownUrl);
+        if (file) {
+          const shown = cachedExternalUrl(file);
+          writeOriginalDrag(transfer, meta.id, file, shown ?? undefined);
+        } else {
+          writeLibraryDrag(transfer, meta.id, meta.name);
+        }
         if (!reduced) hideNativeDragImage(transfer);
       } catch {
         ev.preventDefault();
@@ -2981,6 +3147,9 @@ export function Lightbox({
       suppressClick.current = true;
       beginOwnFileDrag();
       stage?.setAttribute("data-file-drag", "1");
+      window.requestAnimationFrame(() => {
+        if (exportLive) document.body.classList.add("is-lightbox-file-drag");
+      });
       if (reduced) return;
       rubberMode.current = "pull";
       const point = dragPoint(ev);
@@ -3022,7 +3191,7 @@ export function Lightbox({
     !armed.current || event.timeStamp < openedAt.current;
 
   const beginPhone = (event: ReactPointerEvent<HTMLElement>) => {
-    if (puruEditRef.current || liquidRangeModeRef.current) {
+    if (puruEditRef.current || liquidRangeModeRef.current || pickEditRef.current) {
       event.stopPropagation();
       return;
     }
@@ -3032,7 +3201,7 @@ export function Lightbox({
       return;
     }
     const target = event.target as Element | null;
-    if (target?.closest("button, a, input, textarea, .lightbox-info, .lightbox-anim, .lightbox-voice, .puru-edit, .puru-panel, .phone-menu, .liquid-stick, .liquid-side")) return;
+    if (target?.closest("button, a, input, textarea, .lightbox-info, .lightbox-anim, .puru-edit, .puru-panel, .phone-menu, .liquid-stick, .liquid-side")) return;
     const point = localPoint(event);
     const held = stopDragMotion();
     if (abortLeave()) return;
@@ -3337,146 +3506,9 @@ export function Lightbox({
     animTwistPaceRef.current = pace;
     setAnimTwistPace(pace);
   };
-  const applyVolume = (percent: number) => {
-    const next = Math.round(Math.min(100, Math.max(0, percent)));
-    volumeRef.current = next;
-    setVolume(next);
-    const gain = volumeToGain(next);
-    const audio = audioRef.current;
-    if (gainRef.current) {
-      gainRef.current.gain.value = gain;
-      if (audio) audio.volume = 1;
-      return;
-    }
-    if (audio) audio.volume = gain;
-  };
-  const ensureVoiceGraph = () => {
-    const audio = audioRef.current;
-    if (!audio) return null;
-    if (audioCtxRef.current && voiceBoundRef.current === audio) return audioCtxRef.current;
-    if (audioCtxRef.current) {
-      void audioCtxRef.current.close();
-      audioCtxRef.current = null;
-      gainRef.current = null;
-    }
-    const Ctx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!Ctx) return null;
-    try {
-      const ctx = new Ctx();
-      const source = ctx.createMediaElementSource(audio);
-      const gainNode = ctx.createGain();
-      gainNode.gain.value = volumeToGain(volumeRef.current);
-      source.connect(gainNode);
-      gainNode.connect(ctx.destination);
-      audio.volume = 1;
-      audioCtxRef.current = ctx;
-      gainRef.current = gainNode;
-      voiceBoundRef.current = audio;
-      return ctx;
-    } catch {
-      return null;
-    }
-  };
-  const playVoice = (id: string, force = false) => {
-    if (dotStudioRef.current) return;
-    const audio = audioRef.current;
-    const track = VOICE_TRACKS.find((entry) => entry.id === id);
-    if (!audio || !track) {
-      setVoiceError("この音声は再生できませんでした");
-      return;
-    }
-    if (!force && voiceIdRef.current === id && audio.src && !audio.paused) return;
-    voiceWaitRef.current?.();
-    voiceWaitRef.current = null;
-    const gen = ++voiceGen.current;
-    setVoiceError(null);
-    const switching = voiceIdRef.current !== id || force || !audio.src;
-    voiceIdRef.current = id;
-    setVoiceId(id);
-    audio.loop = true;
-    const ctx = ensureVoiceGraph();
-    applyVolume(volumeRef.current);
-    applyVoiceRate(audio, voiceRateRef.current);
-    if (ctx) void ctx.resume().catch(() => undefined);
-    let began = false;
-    const detach = () => {
-      audio.removeEventListener("canplay", onReady);
-      audio.removeEventListener("error", onMiss);
-      if (voiceWaitRef.current === detach) voiceWaitRef.current = null;
-    };
-    const start = () => {
-      if (began) return;
-      began = true;
-      detach();
-      if (voiceGen.current !== gen) return;
-      void audio.play().then(
-        () => {
-          if (voiceGen.current !== gen) return;
-        },
-        () => {
-          if (voiceGen.current !== gen) return;
-          setVoiceError("再生できませんでした。もう一度選んでください");
-        },
-      );
-    };
-    const onReady = () => start();
-    const onMiss = () => {
-      if (began) return;
-      began = true;
-      detach();
-      if (voiceGen.current !== gen) return;
-      setVoiceError("再生できませんでした。もう一度選んでください");
-    };
-    voiceWaitRef.current = detach;
-    audio.addEventListener("canplay", onReady);
-    audio.addEventListener("error", onMiss);
-    if (switching) {
-      audio.pause();
-      audio.preload = "auto";
-      audio.src = track.src;
-      try {
-        audio.load();
-      } catch {
-        /* the element still loads from the src assignment */
-      }
-      try {
-        audio.currentTime = 0;
-      } catch {
-        /* the new file starts at the beginning once it loads */
-      }
-    }
-    if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) start();
-  };
-  const chooseVoiceRate = (rate: VoiceRate) => {
-    voiceRateRef.current = rate;
-    setVoiceRate(rate);
-    setVoiceRateOpen(false);
-    const audio = audioRef.current;
-    if (!audio) return;
-    applyVoiceRate(audio, rate);
-  };
-  const stopVoice = () => {
-    voiceWaitRef.current?.();
-    voiceWaitRef.current = null;
-    voiceGen.current += 1;
-    voiceIdRef.current = null;
-    setVoiceId(null);
-    setVoiceError(null);
-    const audio = audioRef.current;
-    if (!audio) return;
-    audio.pause();
-    try {
-      audio.currentTime = 0;
-    } catch {
-      /* ignore */
-    }
-  };
   const stopTogether = () => {
     if (!dotStudioRef.current) studioHoldRef.current = false;
     noteRangeStop("both");
-    voiceWaitRef.current?.();
-    voiceWaitRef.current = null;
-    voiceGen.current += 1;
     animHoldRef.current = true;
     setAnimHold(true);
     const stage = stageRef.current;
@@ -3486,15 +3518,6 @@ export function Lightbox({
       stage.style.removeProperty("--fx-y");
       stage.style.removeProperty("--fx-s");
       stage.style.removeProperty("--fx-r");
-    }
-    const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      try {
-        audio.currentTime = 0;
-      } catch {
-        /* ignore */
-      }
     }
     vectorHoldRef.current = false;
     const recall = vectorRecallRef.current;
@@ -3670,6 +3693,7 @@ export function Lightbox({
     gifAbort.current = controller;
     cancelFavorite();
     setGifJob({ stage: "保存先を選択", percent: 0 });
+    let unresolved = false;
     const pending = runGifExportSave({
       suggestedName: name,
       open,
@@ -3695,11 +3719,16 @@ export function Lightbox({
             dotCols: activeDot(current.dot).cols,
             dotColors: activeDot(current.dot).colors,
             frames: gifFrames,
-            dotByDot: gifDotByDot,
+            dotWarp,
+            dotWarpCols: dotWarp ? activeDot(current.dot).cols : null,
+            dotWarpManual: dotWarp ? current.dot?.logicCols ?? null : null,
+            dotPicks: dotWarp ? pickMarkersRef.current : [],
+            dotByDot: dotWarp ? false : gifDotByDot,
             dotByDotCols: gifDotByDot ? dotView(current.dot).cols : null,
             dotByDotColors: gifDotByDot && dotView(current.dot).colorOn ? dotView(current.dot).colors : null,
             dotRecipe: gifDotByDot ? dotRecipe(current.dot) : null,
             onProgress: (progress) => {
+              if (progress.stage === "論理幅が未指定") unresolved = true;
               if (!controller.signal.aborted) setGifJob(progress);
             },
           });
@@ -3710,7 +3739,7 @@ export function Lightbox({
     });
     void pending.then(
       (result) => {
-        if (result === "saved") setPlayNote("GIFを保存しました");
+        if (result === "saved") setPlayNote(unresolved ? "論理幅が未指定のため、変形せず書き出しました" : "GIFを保存しました");
         else if (result === "cancelled") setPlayNote("保存をやめました");
         else setPlayNote("この環境では保存ダイアログを開けません");
       },
@@ -3741,22 +3770,17 @@ export function Lightbox({
       vector: vectorPlayRef.current && vectorMarkersRef.current.length > 0,
       effect: effectPlayRef.current && effectMarkersRef.current.length > 0,
       effects: effectMarkersRef.current.map((marker) => ({ ...marker })),
-      voiceId: voiceIdRef.current,
-      rate: voiceRateRef.current,
-      volume: volumeRef.current,
       liquid: liquidRangesRef.current.map((range) => ({ ...range })),
       liquidHide: liquidHidesRef.current.map((hide) => ({ ...hide })),
     };
-    const voice = play.voiceId ? (VOICE_TRACKS.find((track) => track.id === play.voiceId)?.label ?? play.voiceId) : null;
     playAskRef.current = play;
     playAskIdRef.current = item.id;
     setPlayAskSaved(saved);
-    setPlayAsk(favoriteAskCopy(play, voice));
+    setPlayAsk(favoriteAskCopy(play));
   };
   const silencePlayback = () => {
     rangeHoldRef.current = null;
     stopAnimation();
-    stopVoice();
     vectorRecallRef.current = false;
     vectorPlayRef.current = false;
     effectPlayRef.current = false;
@@ -3770,15 +3794,6 @@ export function Lightbox({
   };
   const startSavedPlay = (play: NonNullable<ReturnType<typeof normalizeImagePlay>>, quiet: boolean, restoreEffects = false) => {
     if (dotStudioRef.current) return;
-    const audio = audioRef.current;
-    if (audio) {
-      audio.pause();
-      try {
-        audio.currentTime = 0;
-      } catch {
-        /* the next voice starts clean */
-      }
-    }
     animKindRef.current = play.kind;
     animSpeedRef.current = play.speed;
     animReverseRef.current = play.reverse;
@@ -3806,30 +3821,6 @@ export function Lightbox({
     setAnimTwistPace(play.twistPace);
     setAnimTilt(play.tilt);
     setAnimMenu(false);
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
-    volumeRef.current = play.volume;
-    setVolume(play.volume);
-    voiceRateRef.current = play.rate;
-    setVoiceRate(play.rate);
-    voiceIdRef.current = null;
-    setVoiceId(null);
-    setVoiceError(null);
-    if (play.voiceId && VOICE_TRACKS.some((track) => track.id === play.voiceId)) {
-      const voiceId = play.voiceId;
-      const launch = () => {
-        if (audioRef.current) playVoice(voiceId, true);
-        else {
-          const gen = voiceGen.current;
-          const imageId = shownIdRef.current;
-          window.requestAnimationFrame(() => {
-            if (voiceGen.current !== gen || shownIdRef.current !== imageId) return;
-            playVoice(voiceId, true);
-          });
-        }
-      };
-      launch();
-    } else if (play.voiceId) setVoiceError("この音声は再生できませんでした");
     if (restoreEffects) {
       const restored = play.effects.map((marker) => ({ ...marker }));
       effectMarkersRef.current = restored;
@@ -3993,6 +3984,7 @@ export function Lightbox({
     );
   };
   const openPuru = () => {
+    closePickEdit();
     flushVectors();
     flushEffects();
     pauseVectorForEdit();
@@ -4023,8 +4015,6 @@ export function Lightbox({
     puruDriveRef.current = { x: 0, y: 0, scale: 1, t: 0 };
     puruEditRef.current = true;
     setAnimMenu(false);
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
     setHot(null);
     setPuruEdit(true);
   };
@@ -4046,6 +4036,7 @@ export function Lightbox({
   };
   const openVector = () => {
     if (phoneRef.current) return;
+    closePickEdit();
     const wasPlaying = vectorPlayRef.current || effectPlayRef.current;
     if (wasPlaying) pauseVectorForEdit();
     if (vectorEditRef.current && !wasPlaying) {
@@ -4081,8 +4072,6 @@ export function Lightbox({
     setVectorArmed({ kind: "orbit", pace: "normal" });
     setVectorEdit(true);
     setAnimMenu(false);
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
     setHot(null);
   };
   const settleMarkerFrame = () => {
@@ -4110,12 +4099,11 @@ export function Lightbox({
       stage.style.setProperty("--fx-r", "0deg");
     }
     setAnimMenu(false);
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
     setHot(null);
   };
   const openEffect = () => {
     if (phoneRef.current) return;
+    closePickEdit();
     const wasPlaying = vectorPlayRef.current || effectPlayRef.current;
     if (wasPlaying) pauseVectorForEdit();
     if (effectEditRef.current && !wasPlaying) {
@@ -4130,6 +4118,118 @@ export function Lightbox({
     settleMarkerFrame();
     void primeEffectAssets();
     setEffectEdit(true);
+  };
+  const closePickEdit = () => {
+    pickEditRef.current = false;
+    setPickEdit(false);
+    setPickTool(null);
+    setPickMenu(null);
+    setPickGhost(null);
+    pickPlaceRef.current = null;
+  };
+  const openPickEdit = () => {
+    if (phoneRef.current || pickEditRef.current) return;
+    closePuru(true);
+    closeVector(true);
+    closeEffect(true);
+    pickEditRef.current = true;
+    setPickEdit(true);
+    setDotWarp(true);
+    setPickTool(null);
+    settleMarkerFrame();
+    if (pickSelected === null) {
+      const first = pickMarkersRef.current[0];
+      if (first) setPickSelected(first.id);
+    }
+  };
+  const addPickMarker = () => {
+    const marker = createPickMarker(nextPickId(pickMarkersRef.current));
+    setPickSelected(marker.id);
+    setPickTool("pen");
+    commitPicks([...pickMarkersRef.current, marker]);
+  };
+  const removePickMarker = (id: number) => {
+    const next = pickMarkersRef.current.filter((marker) => marker.id !== id);
+    setPickSelected((current) => (current === id ? (next[next.length - 1]?.id ?? null) : current));
+    if (next.length === 0) setPickTool(null);
+    commitPicks(next);
+  };
+  const patchActivePick = (patch: Partial<Pick<DotPickMarker, "angle" | "span">>) => {
+    if (pickSelected === null) return;
+    const selectedId = pickSelected;
+    const arrowId = pickArrow?.markerId === selectedId ? pickArrow.arrowId : null;
+    commitPicks(
+      pickMarkersRef.current.map((marker) => {
+        if (marker.id !== selectedId) return marker;
+        const arrows = marker.arrows ?? [];
+        const target = arrowId ?? (arrows.length === 1 ? arrows[0]?.id : arrows.length > 0 ? arrows[arrows.length - 1]?.id : undefined);
+        return {
+          ...marker,
+          ...patch,
+          arrows:
+            target == null
+              ? marker.arrows
+              : arrows.map((arrow) =>
+                  arrow.id === target
+                    ? { ...arrow, ...(patch.angle != null ? { angle: patch.angle } : {}), ...(patch.span != null ? { span: patch.span } : {}) }
+                    : arrow,
+                ),
+        };
+      }),
+    );
+  };
+  const patchPickArrow = (markerId: number, arrowId: number, patch: { angle?: number; span?: number }) => {
+    setPickArrow({ markerId, arrowId });
+    setPickSelected(markerId);
+    commitPicks(
+      pickMarkersRef.current.map((marker) => {
+        if (marker.id !== markerId || !marker.arrows) return marker;
+        return {
+          ...marker,
+          ...(patch.angle != null ? { angle: patch.angle } : {}),
+          arrows: marker.arrows.map((arrow) => (arrow.id === arrowId ? { ...arrow, ...patch } : arrow)),
+        };
+      }),
+    );
+  };
+  const addPickArrow = (u: number, v: number) => {
+    const markerId = pickSelected;
+    if (markerId === null) return;
+    let created = 0;
+    const next = pickMarkersRef.current.map((marker) => {
+      if (marker.id !== markerId) return marker;
+      const arrow = createPickArrow(marker, u, v);
+      created = arrow.id;
+      return { ...marker, arrows: [...(marker.arrows ?? []), arrow] };
+    });
+    if (!created) return;
+    setPickArrow({ markerId, arrowId: created });
+    setPickTool("arrow");
+    setPickMenu(null);
+    commitPicks(next);
+  };
+  const removePickArrow = (markerId: number, arrowId: number) => {
+    setPickArrow((current) => (current?.markerId === markerId && current.arrowId === arrowId ? null : current));
+    setPickMenu(null);
+    commitPicks(
+      pickMarkersRef.current.map((marker) => {
+        if (marker.id !== markerId || !marker.arrows) return marker;
+        const gone = marker.arrows.find((arrow) => arrow.id === arrowId);
+        const arrows = marker.arrows.filter((arrow) => arrow.id !== arrowId);
+        if (arrows.length === 0) {
+          return { ...marker, arrows: undefined, angle: gone?.angle ?? marker.angle, span: gone?.span ?? marker.span };
+        }
+        return { ...marker, arrows };
+      }),
+    );
+  };
+  const duplicatePick = (id: number) => {
+    const copy = duplicatePickMarker(pickMarkersRef.current, id);
+    if (!copy) return;
+    setPickSelected(copy.id);
+    setPickArrow(null);
+    setPickMenu(null);
+    commitPicks([...pickMarkersRef.current, copy]);
   };
   const patchVector = (id: number, patch: Partial<Pick<VectorMarker, "u" | "v" | "view" | "angle" | "span">>) => {
     setVectorMarkers((list) => list.map((marker) => (marker.id === id ? { ...marker, ...patch } : marker)));
@@ -4726,15 +4826,6 @@ export function Lightbox({
   const liquidListen = liquidMode && !phone && liquidImage && !puruEdit && !vectorEdit && !effectEdit && !editing && !liquidRangeMode && !dotStudio;
   const primePlayback = () => {
     unlockLiquidAudio();
-    const audio = audioRef.current;
-    if (!audio || voiceIdRef.current) return;
-    audio.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=";
-    void audio.play().then(() => {
-      if (voiceIdRef.current) return;
-      if (!audio.src.startsWith("data:audio/wav")) return;
-      audio.pause();
-      audio.removeAttribute("src");
-    }).catch(() => undefined);
   };
   const paintGate = (title: string, note: string, job: { done: number; total: number; failed: string[]; active?: { id: string; stage: string }[] }, busy: boolean) => {
     setMediaGate({ title, note, done: job.done, total: job.total, failed: job.failed, active: job.active ?? [], busy });
@@ -5209,8 +5300,6 @@ export function Lightbox({
   };
   const openPhoneAnim = () => {
     setAnimMenu(false);
-    setVoiceMenu(false);
-    setVoiceRateOpen(false);
     setSensorMenu(false);
     setShakeMenu(false);
     primePlayback();
@@ -5260,7 +5349,7 @@ export function Lightbox({
     <Button
       variant="quiet"
       className="lightbox-fav"
-      aria-label="アニメーションと音声を停止"
+      aria-label="アニメーションを停止"
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => {
         event.preventDefault();
@@ -5286,7 +5375,7 @@ export function Lightbox({
     const onDown = (event: KeyboardEvent) => {
       if (frameListRef.current) return;
       const upDown = event.key === "ArrowUp" || event.key === "ArrowDown";
-      const editing = puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current;
+      const editing = puruEditRef.current || vectorEditRef.current || effectEditRef.current || editingRef.current || pickEditRef.current;
       const active = !phoneRef.current && pcToolsRef.current && !typingTarget(event) && !editing;
       if (!upDown || !active) return;
       event.preventDefault();
@@ -5294,13 +5383,10 @@ export function Lightbox({
       if (event.repeat || hiddenKeys.current.has(event.key)) return;
       hiddenKeys.current.add(event.key);
       const play = normalizeImagePlay(itemRef.current?.play);
-      const audio = audioRef.current;
       const favoriteLive = favoritePlaybackLive({
         hasFavorite: play !== null,
         savedAnim: !!play && (play.kind !== null || play.zoom || play.twist),
         animRunning: !animHoldRef.current && (animKindRef.current !== null || animZoomRef.current || animTwistRef.current),
-        savedVoice: !!play?.voiceId,
-        voiceRunning: !!play?.voiceId && voiceIdRef.current === play.voiceId && !!audio && !audio.paused,
         savedVector: !!play?.vector,
         vectorRunning: !!play?.vector && vectorPlayRef.current,
         savedEffect: !!play?.effect,
@@ -5352,22 +5438,17 @@ export function Lightbox({
   useEffect(() => {
     const current = itemRef.current;
     const auto = autoFavoriteMode(phone, pcTools) && current !== null;
-    if (!auto) {
+    if (!auto || current === null) {
       if (autoArmed.current) {
         autoArmed.current = false;
         silencePlayback();
       }
-      return () => {
-        voiceGen.current += 1;
-      };
+      return;
     }
     autoArmed.current = true;
     const play = normalizeImagePlay(current.play);
     if (!play) silencePlayback();
     else startSavedPlay(play, true);
-    return () => {
-      voiceGen.current += 1;
-    };
   }, [itemId, phone, pcTools]);
   const copyCurrentDisplay = () => {
     const current = itemRef.current;
@@ -5444,9 +5525,6 @@ export function Lightbox({
     const heldBefore = studioHoldRef.current;
     studioHoldRef.current = true;
     if (clock.frozen === null) clock.frozen = performance.now();
-    const audio = audioRef.current;
-    const audioWasPlaying = Boolean(audio && !audio.paused);
-    if (audioWasPlaying) audio?.pause();
     const node = mediaRef.current;
     const video = node instanceof HTMLVideoElement ? node : null;
     const videoWasPlaying = Boolean(video && !video.paused);
@@ -5466,9 +5544,7 @@ export function Lightbox({
       const media = event.currentTarget;
       if (media instanceof HTMLMediaElement && dotStudioRef.current) media.pause();
     };
-    const audioNode = audioRef.current;
     video?.addEventListener("play", halt);
-    audioNode?.addEventListener("play", halt);
     const paintStill = () => {
       const canvas = studioStillRef.current;
       const source = mediaRef.current;
@@ -5491,14 +5567,12 @@ export function Lightbox({
     return () => {
       image?.removeEventListener("load", paintStill);
       video?.removeEventListener("play", halt);
-      audioNode?.removeEventListener("play", halt);
       if (!itemRef.current) return;
       studioHoldRef.current = heldBefore;
       if (!heldBefore && clock.frozen !== null) {
         clock.origin += performance.now() - clock.frozen;
         clock.frozen = null;
       }
-      if (audioWasPlaying) void audio?.play().catch(() => undefined);
       if (videoWasPlaying) void video?.play().catch(() => undefined);
       syncGoldSound(
         goldSoundMode({
@@ -5511,13 +5585,37 @@ export function Lightbox({
     };
   }, [dotStudio]);
   if (contained && !container) return null;
+  const cropStill = Boolean(item && item.mime.startsWith("image/") && !item.animated);
+  const renderCropButton = () =>
+    cropStill ? (
+      <Button
+        variant="quiet"
+        className={cropOn ? "lightbox-fav lightbox-crop-toggle is-on" : "lightbox-fav lightbox-crop-toggle"}
+        aria-label={cropOn ? "トリミングを終了" : "トリミング"}
+        aria-pressed={cropOn}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleCrop();
+        }}
+      >
+        ✂
+      </Button>
+    ) : null;
+  const cropModeBar = cropStill ? (
+    <div className="lightbox-crop-mode">
+      {renderCropButton()}
+      <p className="lightbox-crop-hint">範囲を指定してトリミングし、新規画像としてフォルダに追加します</p>
+    </div>
+  ) : null;
 
   return (
     <Dialog.Root
       open={item !== null}
       modal={!contained}
       onOpenChange={(open) => {
-        if (!open && (puruEditRef.current || vectorEditRef.current || effectEditRef.current)) return;
+        if (!open && (puruEditRef.current || vectorEditRef.current || effectEditRef.current || pickEditRef.current)) return;
         if (!open) onClose();
       }}
     >
@@ -5550,20 +5648,33 @@ export function Lightbox({
         )}
         <Dialog.Content
           ref={contentRef}
-          className={[phone ? "lightbox-content is-phone" : "lightbox-content", editing ? "is-inking" : "", contained ? "is-docked" : "", puruEdit ? "is-puru-open" : "", dotStudio ? "is-dot-still" : ""].filter(Boolean).join(" ")}
+          className={[phone ? "lightbox-content is-phone" : "lightbox-content", editing ? "is-inking" : "", contained ? "is-docked" : "", puruEdit ? "is-puru-open" : "", pickEdit ? "is-pick-open" : "", dotStudio ? "is-dot-still" : ""].filter(Boolean).join(" ")}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
           }}
           onInteractOutside={(event) => {
-            if (contained) event.preventDefault();
+            if (event.target instanceof Element && event.target.closest(".lightbox-crop-pop")) {
+              event.preventDefault();
+              return;
+            }
+            if (contained || cropOnRef.current) event.preventDefault();
           }}
           onPointerDownOutside={(event) => {
-            if (contained) event.preventDefault();
+            if (event.target instanceof Element && event.target.closest(".lightbox-crop-pop")) {
+              event.preventDefault();
+              return;
+            }
+            if (contained || cropOnRef.current) event.preventDefault();
           }}
           onFocusOutside={(event) => {
-            if (contained) event.preventDefault();
+            if (event.target instanceof Element && event.target.closest(".lightbox-crop-pop")) {
+              event.preventDefault();
+              return;
+            }
+            if (contained || cropOnRef.current) event.preventDefault();
           }}
           onPointerDown={(event) => {
+            if (cropOnRef.current) return;
             if (editing && event.target instanceof Element && event.target.closest(".ink-layer, .ink-select-host, .ink-tools, .ink-dock")) return;
             if (viewerPhone()) beginPhone(event);
           }}
@@ -5577,11 +5688,16 @@ export function Lightbox({
             if (viewerPhone()) cancelPhone(event);
           }}
           onKeyDown={(event) => {
-            if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || liquidRangeModeRef.current) return;
+            if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || liquidRangeModeRef.current || pickEditRef.current) return;
             if (event.key === "ArrowRight") step(1);
             if (event.key === "ArrowLeft") step(-1);
           }}
           onEscapeKeyDown={(event) => {
+            if (cropOnRef.current) {
+              event.preventDefault();
+              clearCrop();
+              return;
+            }
             const back = frameBackRef.current;
             if (!back) return;
             event.preventDefault();
@@ -5590,26 +5706,6 @@ export function Lightbox({
         >
           {item ? (
             <>
-              <audio
-                ref={audioRef}
-                className="lightbox-voice-audio"
-                preload="none"
-                loop
-                onEnded={() => {
-                  const audio = audioRef.current;
-                  if (!audio || !voiceIdRef.current || audio.loop) return;
-                  const gen = voiceGen.current;
-                  audio.currentTime = 0;
-                  void audio.play().catch(() => {
-                    if (voiceGen.current !== gen) return;
-                    setVoiceError("再生できませんでした。もう一度選んでください");
-                  });
-                }}
-                onError={() => {
-                  if (!voiceIdRef.current) return;
-                  setVoiceError("この音声は再生できませんでした");
-                }}
-              />
               {phone ? (
                 <>
                   <Dialog.Title className="sr-only">{item.name}</Dialog.Title>
@@ -5650,7 +5746,7 @@ export function Lightbox({
                       </label>
                     </div>
                   ) : null}
-                  {item.mime.startsWith("image/") ? (
+                  {!cropOn && item.mime.startsWith("image/") ? (
                     item.animated && item.mime === "image/gif" ? (
                       <Button
                         variant="quiet"
@@ -5680,20 +5776,22 @@ export function Lightbox({
                     </Button>
                     )
                   ) : null}
-                  {onPlate ? (
-                    <div className="seg lightbox-plate-seg" role="group" aria-label="透過背景" onPointerDown={(event) => event.stopPropagation()}>
-                      {(
-                        [
-                          ["clear", "透明"],
-                          ["white", "白"],
-                          ["green", "緑"],
-                        ] as const
-                      ).map(([id, label]) => (
-                        <button key={id} type="button" className={plate === id ? "is-on" : undefined} aria-pressed={plate === id} onClick={() => onPlate(id)}>
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                  {!cropOn && onPlate ? (
+                    <select
+                      className="plate-menu lightbox-plate-menu"
+                      aria-label="透過背景"
+                      value={plate}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        if (next === "clear" || next === "white" || next === "black" || next === "green") onPlate(next);
+                      }}
+                    >
+                      <option value="clear">透明</option>
+                      <option value="white">白</option>
+                      <option value="black">黒</option>
+                      <option value="green">緑</option>
+                    </select>
                   ) : null}
                   <Dialog.Close asChild>
                     <Button variant="quiet">閉じる</Button>
@@ -5702,9 +5800,9 @@ export function Lightbox({
               )}
               <div
                 ref={bindStage}
-                className={effectEdit ? "lightbox-stage is-effect-edit" : "lightbox-stage"}
+                className={[effectEdit ? "lightbox-stage is-effect-edit" : "lightbox-stage", cropOn ? "is-cropping" : ""].filter(Boolean).join(" ")}
                 onPointerDown={(event) => {
-                  if (editing) return;
+                  if (editing || pickEditRef.current || cropOnRef.current) return;
                   suppressClick.current = false;
                   if (viewerPhone()) return;
                   beginSwipe(event);
@@ -5737,7 +5835,7 @@ export function Lightbox({
                     event.preventDefault();
                     return;
                   }
-                  if (puruEditRef.current || vectorEditRef.current || effectEditRef.current) return;
+                  if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || pickEditRef.current || cropOnRef.current) return;
                   if (event.target === event.currentTarget) onClose();
                 }}
               >
@@ -5845,6 +5943,81 @@ export function Lightbox({
                                     if (puruEdit) removePuruMarker(entry.id);
                                     else if (effectEdit) removeEffectMarker(entry.id);
                                     else removeVectorMarker(entry.id);
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    )}
+                  </aside>
+                ) : null}
+                {!phone && pickEdit ? (
+                  <aside
+                    className="marker-list"
+                    aria-label="ドット専用マーカー一覧"
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onPointerMove={(event) => event.stopPropagation()}
+                    onPointerUp={(event) => event.stopPropagation()}
+                    onPointerCancel={(event) => event.stopPropagation()}
+                    onClick={(event) => event.stopPropagation()}
+                    onWheel={(event) => event.stopPropagation()}
+                  >
+                    <p className="marker-list-title">ドット</p>
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        addPickMarker();
+                      }}
+                    >
+                      マーカー追加
+                    </button>
+                    {pickMarkers.length === 0 ? (
+                      <p className="marker-list-empty">まだありません</p>
+                    ) : (
+                      <ol>
+                        {pickMarkers.map((marker, index) => {
+                          const selected = marker.id === pickSelected;
+                          return (
+                            <li key={marker.id}>
+                              <div className={marker.off ? "marker-list-row is-off" : "marker-list-row"}>
+                                <button
+                                  type="button"
+                                  className={selected ? "marker-list-pick is-on" : "marker-list-pick"}
+                                  aria-pressed={selected}
+                                  aria-label={`${index + 1} ドットマーカー ${pickDirectionMark(marker.angle)} ${marker.cells.length}ドット`}
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setPickSelected(marker.id);
+                                  }}
+                                  onContextMenu={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    setPickSelected(marker.id);
+                                    setPickMenu({ kind: "list", markerId: marker.id, x: event.clientX, y: event.clientY });
+                                  }}
+                                >
+                                  <span className="marker-list-index">{index + 1}</span>
+                                  <span className="marker-list-name">マーカー{index + 1}</span>
+                                  <span className="marker-list-pace marker-list-arrow" style={{ transform: `rotate(${marker.angle}rad)` }}>
+                                    →
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="marker-list-remove"
+                                  aria-label={`${index + 1} ドットマーカーを削除`}
+                                  onPointerDown={(event) => event.stopPropagation()}
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    removePickMarker(marker.id);
                                   }}
                                 >
                                   ×
@@ -6019,6 +6192,69 @@ export function Lightbox({
                         />
                         {dotStudio && !phone && item.animated ? <canvas ref={studioStillRef} className="dot-still-frame" style={fitted} aria-hidden="true" /> : null}
                         {meshOn ? (
+                          dotWarp ? (
+                          <>
+                          <DotWarpView
+                            sourceRef={mediaRef}
+                            width={frame.width}
+                            height={frame.height}
+                            markersRef={puruMarkersRef}
+                            driveRef={puruDriveRef}
+                            viewRef={!phone && puruMarkers.length > 0 ? puruViewRef : undefined}
+                            impulseRef={phone ? undefined : puruHitsRef}
+                            vectorRef={vectorDriveRef}
+                            pickRef={pickDriveRef}
+                            surfaceRef={meshSurfaceRef}
+                            onImpulse={setPokeOn}
+                            onReady={(ok) => {
+                              setPuruDrawn(ok);
+                              setMeshReady(ok);
+                            }}
+                            still={dotStudio}
+                            mosaicCols={activeDot(item.dot).cols}
+                            manualCols={item.dot?.logicCols ?? null}
+                            onLogical={setLogicalNow}
+                            style={{ ...fitted, opacity: studioFilterOn || (dotActive && meshShown) ? 0 : puruLive || handMesh ? 1 : 0 }}
+                          />
+                          {pickEdit ? (
+                          <DotPickOverlay
+                            sourceRef={mediaRef}
+                            logical={logicalNow}
+                            markers={pickMarkers}
+                            activeId={pickSelected}
+                            tool={pickTool}
+                            brush={pickBrush}
+                            blocking
+                            style={{ ...fitted, opacity: studioFilterOn || (dotActive && meshShown) ? 0 : 1 }}
+                            onPaint={(cells, mode) => {
+                              const marker = pickMarkersRef.current.find((entry) => entry.id === pickSelected);
+                              if (!marker) return;
+                              commitPicks(pickMarkersRef.current.map((entry) => (entry.id === marker.id ? withPickCells(entry, cells, mode) : entry)));
+                            }}
+                          />
+                          ) : null}
+                          <div ref={pickArrowHostRef} className="dot-pick-arrow-host" style={fitted}>
+                            {pickEdit ? (
+                              <DotPickArrows
+                                markers={pickMarkers}
+                                activeMarkerId={pickArrow?.markerId ?? null}
+                                activeArrowId={pickArrow?.arrowId ?? null}
+                                enabled={pickTool === "arrow"}
+                                style={{ position: "absolute", inset: 0 }}
+                                onAim={(markerId, arrowId, angle) => {
+                                  setPickMenu(null);
+                                  patchPickArrow(markerId, arrowId, { angle });
+                                }}
+                                onOpen={(markerId, arrowId, x, y) => {
+                                  setPickSelected(markerId);
+                                  setPickArrow({ markerId, arrowId });
+                                  setPickMenu({ kind: "arrow", markerId, arrowId, x, y });
+                                }}
+                              />
+                            ) : null}
+                          </div>
+                          </>
+                          ) : (
                           <PuruMesh
                             sourceRef={mediaRef}
                             width={frame.width}
@@ -6037,8 +6273,9 @@ export function Lightbox({
                             still={dotStudio}
                             style={{ ...fitted, opacity: studioFilterOn || (dotActive && meshShown) ? 0 : puruLive || handMesh ? 1 : 0 }}
                           />
+                          )
                         ) : null}
-                        {((dotActive && !dotStudio) || studioFilterOn) ? (
+                        {((dotActive && !dotStudio && !dotWarp) || studioFilterOn) ? (
                           <DotFilter
                             sourceRef={studioFilterOn || !meshShown ? mediaRef : meshSurfaceRef}
                             cols={dotStudio ? (dotMosaic ? dotCols : null) : dotPaintCols}
@@ -6292,7 +6529,55 @@ export function Lightbox({
                     </div>
                   </div>
                 ) : null}
-                {frame && !editing && !markerMode && !liquidRangeMode && !dotStudio ? (
+                {cropOn && frame && item && item.mime.startsWith("image/") && !item.animated ? (
+                  <div
+                    className="lightbox-crop"
+                    style={mediaStyle(frame, shown, phone, zoomAnim && sameImage, phone ? shownDrag : DRAG_REST, dragAnim && sameImage)}
+                    onPointerDown={onCropDown}
+                    onPointerMove={onCropMove}
+                    onPointerUp={onCropUp}
+                    onPointerCancel={(event) => {
+                      if (cropDragRef.current?.pointerId !== event.pointerId) return;
+                      cropDragRef.current = null;
+                      setCropLive(null);
+                    }}
+                    onLostPointerCapture={(event) => {
+                      if (!cropDragRef.current || cropDragRef.current.pointerId !== event.pointerId) return;
+                      onCropUp(event);
+                    }}
+                  >
+                    {(() => {
+                      const shownBox = cropLive ?? cropBox;
+                      const nat = cropNatural();
+                      if (!shownBox || !nat || shownBox.w < 1 || shownBox.h < 1) return null;
+                      return (
+                        <div
+                          className="lightbox-crop-rect"
+                          style={{
+                            left: `${(shownBox.x / nat.w) * 100}%`,
+                            top: `${(shownBox.y / nat.h) * 100}%`,
+                            width: `${(shownBox.w / nat.w) * 100}%`,
+                            height: `${(shownBox.h / nat.h) * 100}%`,
+                          }}
+                        />
+                      );
+                    })()}
+                  </div>
+                ) : null}
+                {cropOn && cropBox && cropPop
+                  ? createPortal(
+                      <div className="lightbox-crop-pop" style={{ left: cropPop.x, top: cropPop.y }} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+                        <button type="button" onClick={runCrop}>
+                          トリミング
+                        </button>
+                        <button type="button" onClick={clearCrop}>
+                          キャンセル
+                        </button>
+                      </div>,
+                      document.body,
+                    )
+                  : null}
+                {frame && !editing && !markerMode && !pickEdit && !liquidRangeMode && !dotStudio && !cropOn ? (
                   <div className="lightbox-hit" style={{ left: frame.left, top: frame.top, width: frame.width, height: frame.height }}>
                     <button
                       type="button"
@@ -6364,7 +6649,7 @@ export function Lightbox({
                     />
                   </>
                 ) : null}
-                {phone && infoOpen ? (
+                {phone && infoOpen && !cropOn ? (
                   <section
                     className="lightbox-info"
                     aria-label="画像情報"
@@ -6393,10 +6678,14 @@ export function Lightbox({
                   </section>
                 ) : null}
               </div>
-              {editing ? <div ref={setInkDock} className="ink-dock" /> : null}
+              {editing && !cropOn ? <div ref={setInkDock} className="ink-dock" /> : null}
               {phone ? (
                 <div className="lightbox-nav is-phone-dock phone-menu" onPointerDown={(event) => event.stopPropagation()}>
-                  {liquidMode && liquidImage ? (
+                  {cropOn ? (
+                    <div className="phone-dock-row is-crop" role="toolbar" aria-label="トリミング">
+                      {cropModeBar}
+                    </div>
+                  ) : liquidMode && liquidImage ? (
                     <div className="phone-effect-dock">
                       <div className="phone-dock-row is-liquid" role="toolbar" aria-label="液体演出">
                       <Button
@@ -6465,8 +6754,6 @@ export function Lightbox({
                           aria-pressed={animLive}
                           onPointerDown={(event) => event.stopPropagation()}
                           onClick={() => {
-                            setVoiceMenu(false);
-                            setVoiceRateOpen(false);
                             setSensorMenu(false);
                             setShakeMenu(false);
                             setAnimMenu((open) => !open);
@@ -6564,75 +6851,11 @@ export function Lightbox({
                           </div>
                         ) : null}
                       </span>
-                      <span className="lightbox-anim-anchor is-voice">
-                        <Button
-                          variant="quiet"
-                          className={voiceId ? "lightbox-fav is-voice is-on" : "lightbox-fav is-voice"}
-                          aria-label="音声再生"
-                          aria-haspopup="dialog"
-                          aria-expanded={voiceMenu}
-                          aria-pressed={voiceId !== null}
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onClick={() => {
-                            setAnimMenu(false);
-                            setSensorMenu(false);
-                            setShakeMenu(false);
-                            setVoiceMenu((open) => {
-                              if (open) setVoiceRateOpen(false);
-                              return !open;
-                            });
-                          }}
-                        >
-                          {volume === 0 ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-                        </Button>
-                        {voiceMenu ? (
-                          <div className="lightbox-anim lightbox-voice" role="dialog" aria-label="音声再生" onPointerDown={(event) => event.stopPropagation()}>
-                            <p className="lightbox-anim-title">音声再生</p>
-                            {VOICE_TRACKS.length === 0 ? (
-                              <p className="lightbox-voice-empty">音声はまだありません</p>
-                            ) : (
-                              <>
-                                <button type="button" className={voiceId === null ? "is-on" : ""} aria-pressed={voiceId === null} onClick={stopVoice}>
-                                  停止
-                                </button>
-                                <div className="lightbox-voice-list">
-                                  {VOICE_TRACKS.map((track) => (
-                                    <button key={track.id} type="button" className={voiceId === track.id ? "is-on" : ""} aria-pressed={voiceId === track.id} onClick={() => playVoice(track.id)}>
-                                      {track.label}
-                                    </button>
-                                  ))}
-                                </div>
-                              </>
-                            )}
-                            <div className="lightbox-voice-rate">
-                              <p className="lightbox-anim-label">再生速度</p>
-                              <button type="button" aria-label="再生速度" aria-haspopup="listbox" aria-expanded={voiceRateOpen} onClick={() => setVoiceRateOpen((open) => !open)}>
-                                {voiceRateLabel(voiceRate)}
-                              </button>
-                              {voiceRateOpen ? (
-                                <div className="lightbox-voice-rates" role="listbox" aria-label="再生速度">
-                                  {VOICE_RATES.map((rate) => (
-                                    <button key={rate} type="button" role="option" className={voiceRate === rate ? "is-on" : ""} aria-selected={voiceRate === rate} onClick={() => chooseVoiceRate(rate)}>
-                                      {voiceRateLabel(rate)}
-                                    </button>
-                                  ))}
-                                </div>
-                              ) : null}
-                            </div>
-                            <label className="lightbox-voice-volume">
-                              <span>音量</span>
-                              <input type="range" min={0} max={100} step={1} value={volume} aria-label="音量" onChange={(event) => applyVolume(Number(event.target.value))} />
-                              <span className="tabular-nums">{volume}%</span>
-                            </label>
-                            {voiceError ? <p className="lightbox-voice-error">{voiceError}</p> : null}
-                          </div>
-                        ) : null}
-                      </span>
                       <span className="lightbox-play-pair">
                         <Button
                           variant="quiet"
                           className="lightbox-fav"
-                          aria-label="お気に入りのアニメーションと音声を呼び出す"
+                          aria-label="お気に入りのアニメーションを呼び出す"
                           onPointerDown={(event) => event.stopPropagation()}
                           onClick={recallPlay}
                         >
@@ -6654,8 +6877,6 @@ export function Lightbox({
                         onClick={() => {
                           setPhonePlay(false);
                           setAnimMenu(false);
-                          setVoiceMenu(false);
-                          setVoiceRateOpen(false);
                           setSensorMenu(false);
                           setShakeMenu(false);
                         }}
@@ -6668,6 +6889,22 @@ export function Lightbox({
                       <Button variant="quiet" onClick={() => step(-1)} disabled={!canPrev}>
                         前へ
                       </Button>
+                      {item && item.mime.startsWith("image/") && !item.animated ? (
+                        <Button
+                          variant="quiet"
+                          className={cropOn ? "lightbox-fav lightbox-crop-toggle is-on" : "lightbox-fav lightbox-crop-toggle"}
+                          aria-label={cropOn ? "トリミングを終了" : "トリミング"}
+                          aria-pressed={cropOn}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            toggleCrop();
+                          }}
+                        >
+                          ✂
+                        </Button>
+                      ) : null}
                       <Button
                         variant="quiet"
                         className={infoOpen ? "lightbox-fav is-on" : "lightbox-fav"}
@@ -6718,8 +6955,6 @@ export function Lightbox({
                         onPointerDown={(event) => event.stopPropagation()}
                         onClick={() => {
                           setAnimMenu(false);
-                          setVoiceMenu(false);
-                          setVoiceRateOpen(false);
                           setSensorMenu(false);
                           setShakeMenu(false);
                           openPhoneAnim();
@@ -6742,9 +6977,10 @@ export function Lightbox({
                   />
                 </div>
               ) : (
-              <div className="lightbox-nav">
+              <div className={cropOn ? "lightbox-nav is-cropping" : "lightbox-nav"}>
+                {cropOn ? cropModeBar : null}
                 {total > 1 ? (
-                  <Button variant="quiet" onClick={() => step(-1)} disabled={!canPrev}>
+                  <Button variant="quiet" onClick={() => step(-1)} disabled={!canPrev || pickEdit}>
                     前へ
                   </Button>
                 ) : (
@@ -6764,7 +7000,192 @@ export function Lightbox({
                       : undefined
                   }
                 >
-                  {!phone && puruEdit ? (
+                  {!phone && pickEdit ? (
+                    <div
+                      className="dot-pick-bar"
+                      role="toolbar"
+                      aria-label="ドット専用マーカー"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onPointerUp={(event) => event.stopPropagation()}
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <label>
+                        論理幅
+                        <input
+                          key={`${item.id}:${item.dot?.logicCols ?? "auto"}`}
+                          defaultValue={item.dot?.logicCols ?? ""}
+                          inputMode="numeric"
+                          aria-label="論理ドットの横幅"
+                          placeholder={logicalNow ? String(logicalNow.width) : "横幅"}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onBlur={(event) => {
+                            const raw = event.currentTarget.value.trim();
+                            const image = mediaRef.current;
+                            const width = image instanceof HTMLImageElement ? image.naturalWidth : 0;
+                            const height = image instanceof HTMLImageElement ? image.naturalHeight : 0;
+                            if (raw === "") {
+                              void setImageDot(item.id, { logicCols: null });
+                              return;
+                            }
+                            const cols = Number(raw);
+                            if (!logicalGridFromCols(width, height, cols)) {
+                              event.currentTarget.value = item.dot?.logicCols != null ? String(item.dot.logicCols) : "";
+                              return;
+                            }
+                            void setImageDot(item.id, { logicCols: cols });
+                          }}
+                        />
+                      </label>
+                      <span className="lightbox-logic-note">
+                        {item.dot?.logicCols != null
+                          ? logicalNow?.source === "manual"
+                            ? `手動 · 縦${logicalNow.height}`
+                            : "手動"
+                          : logicalNow
+                            ? `自動 · 横${logicalNow.width} 縦${logicalNow.height}`
+                            : "論理幅の指定が必要です"}
+                      </span>
+                      {item.dot?.logicCols != null ? (
+                        <button type="button" onClick={() => void setImageDot(item.id, { logicCols: null })}>
+                          自動に戻す
+                        </button>
+                      ) : null}
+                      <span className="dot-pick-span">
+                        サイズ
+                        <button
+                          type="button"
+                          aria-label="ペンサイズを下げる"
+                          disabled={pickBrush <= PICK_BRUSH_MIN}
+                          onClick={() => setPickBrush((size) => clampPickBrush(size - 1))}
+                        >
+                          −
+                        </button>
+                        <span>{pickBrush}</span>
+                        <button
+                          type="button"
+                          aria-label="ペンサイズを上げる"
+                          disabled={pickBrush >= PICK_BRUSH_MAX}
+                          onClick={() => setPickBrush((size) => clampPickBrush(size + 1))}
+                        >
+                          ＋
+                        </button>
+                      </span>
+                      {(["pen", "eraser", "rect"] as const).map((tool) => (
+                        <button
+                          key={tool}
+                          type="button"
+                          aria-pressed={pickTool === tool}
+                          className={pickTool === tool ? "is-on" : undefined}
+                          disabled={!logicalNow || pickSelected === null}
+                          onClick={() => setPickTool(pickTool === tool ? null : tool)}
+                        >
+                          {tool === "pen" ? "ペン" : tool === "eraser" ? "消しゴム" : "矩形"}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        aria-label="矢印"
+                        aria-pressed={pickTool === "arrow"}
+                        className={pickTool === "arrow" ? "dot-pick-arrow-tool is-on" : "dot-pick-arrow-tool"}
+                        disabled={!logicalNow || pickSelected === null}
+                        onPointerDown={(event) => {
+                          if (!logicalNow || pickSelected === null) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          event.currentTarget.setPointerCapture(event.pointerId);
+                          pickPlaceRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+                        }}
+                        onPointerMove={(event) => {
+                          const place = pickPlaceRef.current;
+                          if (!place || place.pointerId !== event.pointerId) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (pointerIsClick(event.clientX - place.x, event.clientY - place.y)) return;
+                          setPickGhost({ x: event.clientX, y: event.clientY });
+                        }}
+                        onPointerUp={(event) => {
+                          const place = pickPlaceRef.current;
+                          if (!place || place.pointerId !== event.pointerId) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          pickPlaceRef.current = null;
+                          setPickGhost(null);
+                          if (pointerIsClick(event.clientX - place.x, event.clientY - place.y)) {
+                            setPickTool((tool) => (tool === "arrow" ? null : "arrow"));
+                            return;
+                          }
+                          const host = pickArrowHostRef.current;
+                          if (!host) return;
+                          const point = imagePoint(event.clientX, event.clientY, host.getBoundingClientRect());
+                          if (!point.inside) return;
+                          addPickArrow(point.u, point.v);
+                        }}
+                        onPointerCancel={() => {
+                          pickPlaceRef.current = null;
+                          setPickGhost(null);
+                        }}
+                      >
+                        <svg viewBox="0 0 48 48" aria-hidden="true">
+                          <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      </button>
+                      {PICK_DIRECTIONS.map((direction) => {
+                        const active = pickMarkers.find((marker) => marker.id === pickSelected);
+                        const lit = active != null && pickDirectionLabel(active.angle) === direction.label;
+                        return (
+                          <button
+                            key={direction.label}
+                            type="button"
+                            aria-pressed={lit}
+                            className={lit ? "is-on" : undefined}
+                            disabled={pickSelected === null}
+                            onClick={() => patchActivePick({ angle: direction.angle })}
+                          >
+                            {direction.label}
+                          </button>
+                        );
+                      })}
+                      <span className="dot-pick-span">
+                        <button
+                          type="button"
+                          aria-label="強さを下げる"
+                          disabled={pickSelected === null || clampPickSpan(pickMarkers.find((marker) => marker.id === pickSelected)?.span ?? PICK_SPAN_DEFAULT) <= PICK_SPAN_MIN}
+                          onClick={() => patchActivePick({ span: stepPickSpan(pickMarkersRef.current.find((marker) => marker.id === pickSelected)?.span ?? PICK_SPAN_DEFAULT, -1) })}
+                        >
+                          −
+                        </button>
+                        <span>
+                          {clampPickSpan(pickMarkers.find((marker) => marker.id === pickSelected)?.span ?? PICK_SPAN_DEFAULT).toFixed(2)}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="強さを上げる"
+                          disabled={pickSelected === null || clampPickSpan(pickMarkers.find((marker) => marker.id === pickSelected)?.span ?? PICK_SPAN_DEFAULT) >= PICK_SPAN_MAX}
+                          onClick={() => patchActivePick({ span: stepPickSpan(pickMarkersRef.current.find((marker) => marker.id === pickSelected)?.span ?? PICK_SPAN_DEFAULT, 1) })}
+                        >
+                          ＋
+                        </button>
+                      </span>
+                      <button
+                        type="button"
+                        aria-pressed={pickPlay}
+                        className={pickPlay ? "is-on" : undefined}
+                        disabled={!pickMarkers.some((marker) => marker.cells.length > 0)}
+                        onClick={() => {
+                          const next = !pickPlay;
+                          if (next) pickOriginRef.current = performance.now();
+                          pickDriveRef.current.playing = next;
+                          pickDriveRef.current.origin = pickOriginRef.current;
+                          setPickPlay(next);
+                        }}
+                      >
+                        {pickPlay ? "停止" : "再生"}
+                      </button>
+                      <button type="button" onClick={closePickEdit}>
+                        終了
+                      </button>
+                    </div>
+                  ) : !phone && puruEdit ? (
                     <div className="puru-kind-row" role="toolbar" aria-label="マーカーの種類">
                       {(
                         [
@@ -6869,6 +7290,7 @@ export function Lightbox({
                     effectKindRow
                   ) : (
                     <>
+                  {renderCropButton()}
                   {phone ? null : item.animated ? (
                     <span />
                   ) : (
@@ -6932,7 +7354,7 @@ export function Lightbox({
                     <Button
                       variant="quiet"
                       className="lightbox-fav"
-                      aria-label="アニメーションと音声を停止"
+                      aria-label="アニメーションを停止"
                       onPointerDown={(event) => event.stopPropagation()}
                       onClick={(event) => {
                         event.preventDefault();
@@ -7039,8 +7461,6 @@ export function Lightbox({
                         onClick={() => {
                           puruEditRef.current = false;
                           setPuruEdit(false);
-                          setVoiceMenu(false);
-                          setVoiceRateOpen(false);
                           setAnimMenu((open) => !open);
                         }}
                       >
@@ -7168,97 +7588,7 @@ export function Lightbox({
                     {vectorNote ? <span className="play-note">{vectorNote}</span> : null}
                     </span>
                   ) : null}
-                  {(phone ? phonePlay : pcTools) ? (
-                  <span className="lightbox-anim-anchor is-voice">
-                    <Button
-                      variant="quiet"
-                      className={voiceId ? "lightbox-fav is-voice is-on" : "lightbox-fav is-voice"}
-                      aria-label="音声再生"
-                      aria-haspopup="dialog"
-                      aria-expanded={voiceMenu}
-                      aria-pressed={voiceId !== null}
-                      onPointerDown={(event) => event.stopPropagation()}
-                      onClick={() => {
-                        setAnimMenu(false);
-                        setVoiceMenu((open) => {
-                          if (open) setVoiceRateOpen(false);
-                          return !open;
-                        });
-                      }}
-                    >
-                      {volume === 0 ? <VolumeX aria-hidden="true" /> : <Volume2 aria-hidden="true" />}
-                    </Button>
-                    {voiceMenu ? (
-                      <div className="lightbox-anim lightbox-voice" role="dialog" aria-label="音声再生" onPointerDown={(event) => event.stopPropagation()}>
-                        <p className="lightbox-anim-title">音声再生</p>
-                        {VOICE_TRACKS.length === 0 ? (
-                          <p className="lightbox-voice-empty">音声はまだありません</p>
-                        ) : (
-                          <>
-                            <button type="button" className={voiceId === null ? "is-on" : ""} aria-pressed={voiceId === null} onClick={stopVoice}>
-                              停止
-                            </button>
-                            <div className="lightbox-voice-list">
-                              {VOICE_TRACKS.map((track) => (
-                                <button
-                                  key={track.id}
-                                  type="button"
-                                  className={voiceId === track.id ? "is-on" : ""}
-                                  aria-pressed={voiceId === track.id}
-                                  onClick={() => playVoice(track.id)}
-                                >
-                                  {track.label}
-                                </button>
-                              ))}
-                            </div>
-                          </>
-                        )}
-                        <div className="lightbox-voice-rate">
-                          <p className="lightbox-anim-label">再生速度</p>
-                          <button
-                            type="button"
-                            aria-label="再生速度"
-                            aria-haspopup="listbox"
-                            aria-expanded={voiceRateOpen}
-                            onClick={() => setVoiceRateOpen((open) => !open)}
-                          >
-                            {voiceRateLabel(voiceRate)}
-                          </button>
-                          {voiceRateOpen ? (
-                            <div className="lightbox-voice-rates" role="listbox" aria-label="再生速度">
-                              {VOICE_RATES.map((rate) => (
-                                <button
-                                  key={rate}
-                                  type="button"
-                                  role="option"
-                                  className={voiceRate === rate ? "is-on" : ""}
-                                  aria-selected={voiceRate === rate}
-                                  onClick={() => chooseVoiceRate(rate)}
-                                >
-                                  {voiceRateLabel(rate)}
-                                </button>
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
-                        <label className="lightbox-voice-volume">
-                          <span>音量</span>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            step={1}
-                            value={volume}
-                            aria-label="音量"
-                            onChange={(event) => applyVolume(Number(event.target.value))}
-                          />
-                          <span className="tabular-nums">{volume}%</span>
-                        </label>
-                        {voiceError ? <p className="lightbox-voice-error">{voiceError}</p> : null}
-                      </div>
-                    ) : null}
-                  </span>
-                  ) : phone ? null : (
+                  {phone || pcTools ? null : (
                     <Button
                       variant="quiet"
                       className="lightbox-fav lightbox-tool-lock"
@@ -7316,6 +7646,30 @@ export function Lightbox({
                           <circle cx="12" cy="12" r="2.15" fill="currentColor" />
                         </svg>
                       </Button>
+                      <span className="lightbox-warp-switch" role="group" aria-label="変形の方式">
+                        <Button
+                          variant="quiet"
+                          aria-pressed={!dotWarp}
+                          className={dotWarp ? "lightbox-fav" : "lightbox-fav is-on"}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={() => {
+                            closePickEdit();
+                            setDotWarp(false);
+                          }}
+                        >
+                          通常変形
+                        </Button>
+                        <Button
+                          variant="quiet"
+                          aria-pressed={dotWarp}
+                          className={dotWarp ? "lightbox-fav is-on" : "lightbox-fav"}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={() => openPickEdit()}
+                        >
+                          ドット専用変形
+                          {pickMarkers.length > 0 ? <span className="dot-pick-count">{pickMarkers.length}</span> : null}
+                        </Button>
+                      </span>
                     </span>
                   ) : null}
                   {(phone ? phonePlay : pcTools) ? (
@@ -7323,7 +7677,7 @@ export function Lightbox({
                       <Button
                         variant="quiet"
                         className={normalizeImagePlay(item.play) ? "lightbox-fav is-play-saved" : "lightbox-fav"}
-                        aria-label={normalizeImagePlay(item.play) ? "アニメーションと音声のお気に入りを確認" : "アニメーションと音声をお気に入り登録"}
+                        aria-label={normalizeImagePlay(item.play) ? "アニメーションのお気に入りを確認" : "アニメーションをお気に入り登録"}
                         aria-pressed={normalizeImagePlay(item.play) !== null}
                         onPointerDown={(event) => event.stopPropagation()}
                         onClick={askFavorite}
@@ -7333,7 +7687,7 @@ export function Lightbox({
                       <Button
                         variant="quiet"
                         className="lightbox-fav"
-                        aria-label="お気に入りのアニメーションと音声を呼び出す"
+                        aria-label="お気に入りのアニメーションを呼び出す"
                         onPointerDown={(event) => event.stopPropagation()}
                         onClick={recallPlay}
                       >
@@ -7353,7 +7707,7 @@ export function Lightbox({
                   )}
                 </div>
                 {total > 1 ? (
-                  <Button variant="quiet" onClick={() => step(1)} disabled={!canNext}>
+                  <Button variant="quiet" onClick={() => step(1)} disabled={!canNext || pickEdit}>
                     次へ
                   </Button>
                 ) : (
@@ -7362,6 +7716,71 @@ export function Lightbox({
               </div>
               )}
             </>
+          ) : null}
+          {pickEdit && !phone ? (
+            <div
+              className="puru-shield"
+              onPointerDown={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+              onPointerMove={(event) => event.stopPropagation()}
+              onPointerUp={(event) => event.stopPropagation()}
+              onPointerCancel={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            />
+          ) : null}
+          {pickMenu ? (
+            <button type="button" className="dot-pick-menu-back" aria-label="メニューを閉じる" onClick={() => setPickMenu(null)} />
+          ) : null}
+          {pickMenu?.kind === "list" ? (
+            <div className="dot-pick-popover" style={{ left: pickMenu.x, top: pickMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+              <button type="button" onClick={() => duplicatePick(pickMenu.markerId)}>
+                複製
+              </button>
+            </div>
+          ) : null}
+          {pickMenu?.kind === "arrow"
+            ? (() => {
+                const marker = pickMarkers.find((entry) => entry.id === pickMenu.markerId);
+                const arrow = marker?.arrows?.find((entry) => entry.id === pickMenu.arrowId);
+                const span = clampPickSpan(arrow?.span ?? marker?.span ?? PICK_SPAN_DEFAULT);
+                return (
+                  <div className="dot-pick-popover" style={{ left: pickMenu.x, top: pickMenu.y }} onPointerDown={(event) => event.stopPropagation()}>
+                    <span>強さ {span.toFixed(2)}</span>
+                    <button
+                      type="button"
+                      aria-label="矢印の強さを下げる"
+                      disabled={span <= PICK_SPAN_MIN}
+                      onClick={() => patchPickArrow(pickMenu.markerId, pickMenu.arrowId, { span: stepPickSpan(span, -1) })}
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="矢印の強さを上げる"
+                      disabled={span >= PICK_SPAN_MAX}
+                      onClick={() => patchPickArrow(pickMenu.markerId, pickMenu.arrowId, { span: stepPickSpan(span, 1) })}
+                    >
+                      ＋
+                    </button>
+                    <button type="button" onClick={() => removePickArrow(pickMenu.markerId, pickMenu.arrowId)}>
+                      削除
+                    </button>
+                  </div>
+                );
+              })()
+            : null}
+          {pickGhost ? (
+            <div className="dot-pick-arrow is-ghost" style={{ left: pickGhost.x, top: pickGhost.y }}>
+              <svg viewBox="0 0 48 48" aria-hidden="true">
+                <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="#1c1408" strokeWidth="8" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="#ffe14a" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </div>
           ) : null}
           {puruEdit && puruAvailable ? (
             <>

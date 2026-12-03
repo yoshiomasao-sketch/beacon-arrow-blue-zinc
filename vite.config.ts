@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Plugin } from "vite";
 import { defineConfig } from "vite";
@@ -8,6 +8,8 @@ import tailwindcss from "@tailwindcss/vite";
 import { nitro } from "nitro/vite";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { grokPwaPlugin } from "./scripts/grok-pwa-plugin.mjs";
+// @ts-expect-error JS module alongside the TS vite config
+import { rewriteVercelAssetRoutes } from "./scripts/asset-cache-routes.mjs";
 // @ts-expect-error JS plugin alongside the TS vite config
 import { appEnvPlugin } from "./scripts/app-env-plugin.mjs";
 import { isMigrationFile } from "./scripts/migration-plan.mjs";
@@ -175,6 +177,21 @@ export default defineConfig(({ command, isPreview }) => ({
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
             serverDir: "./server",
+            // Do not set `hooks.compiled` here. That replaces the Vercel preset
+            // hook, so `.vercel/output/config.json` is never written and Vercel
+            // looks for a `dist` folder that this app does not produce.
+            modules: [
+              (nitroApp: { hooks: { hook: (name: string, fn: (built: { options: { output: { dir: string } } }) => void) => void } }) => {
+                nitroApp.hooks.hook("compiled", (built) => {
+                  const file = join(built.options.output.dir, "config.json");
+                  if (!existsSync(file)) {
+                    throw new Error("Vercel build output config.json was not written");
+                  }
+                  const config = JSON.parse(readFileSync(file, "utf8")) as { routes?: unknown[] };
+                  writeFileSync(file, JSON.stringify(rewriteVercelAssetRoutes(config), null, 2));
+                });
+              },
+            ],
           }),
         ]
       : []),

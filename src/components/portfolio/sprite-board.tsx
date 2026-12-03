@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { readKvString, readPixels, writeKv } from "@/lib/portfolio/db";
+import { createEdgeScroller } from "@/lib/portfolio/drag-scroll";
 import { browserFramePainter } from "@/lib/portfolio/gif-frame-paint";
 import { GIF_FRAME_DRAG, openGifFrameSession, readGifFrameDrag } from "@/lib/portfolio/gif-frame-session";
 import { gifSavePicker } from "@/lib/portfolio/gif-save";
@@ -22,6 +23,7 @@ import {
   frameSizeReason,
   fpsHoldMs,
   framePivot,
+  frameHidden,
   holdMs,
   integerPixelFit,
   moveSlice,
@@ -78,7 +80,7 @@ import {
   type SheetLayout,
   type SpriteBackground,
 } from "@/lib/portfolio/sprite-sheet";
-import { notify } from "@/lib/portfolio/store";
+import { notify, addSpriteGif } from "@/lib/portfolio/store";
 import { OWN_FILE_DRAG, SHOT_DRAG } from "@/lib/portfolio/export-file";
 import { TAG_DRAG } from "@/lib/portfolio/types";
 
@@ -267,6 +269,8 @@ export function SpriteBoard() {
   const playRef = useRef({ cursor: 0, acc: 0, loops: 0 });
   const playOrderRef = useRef(doc.order);
   const suppressClick = useRef(false);
+  const reorderDrag = useRef(false);
+  const stageRef = useRef<HTMLDivElement>(null);
   const selectedRef = useRef(selected);
   const anchorRef = useRef(anchorId);
   const editRef = useRef(editId);
@@ -320,6 +324,7 @@ export function SpriteBoard() {
           durationMs: frame.durationMs,
           flipX: frame.flipX,
           flipY: frame.flipY,
+          ...(frame.hidden ? { hidden: true } : {}),
           origin: frame.origin ?? null,
           ...(frame.pivot ? { pivot: { x: frame.pivot.x, y: frame.pivot.y } } : {}),
         });
@@ -385,7 +390,7 @@ export function SpriteBoard() {
       let next = emptySpriteDoc();
       if (raw) {
         try {
-          const parsed = JSON.parse(raw) as Partial<SpriteDoc> & { frames?: { id?: string; width?: number; height?: number; png?: string; durationMs?: number | null; flipX?: boolean; flipY?: boolean; origin?: string | null; pivot?: unknown }[]; slices?: unknown };
+          const parsed = JSON.parse(raw) as Partial<SpriteDoc> & { frames?: { id?: string; width?: number; height?: number; png?: string; durationMs?: number | null; flipX?: boolean; flipY?: boolean; hidden?: boolean; origin?: string | null; pivot?: unknown }[]; slices?: unknown };
           const frames: SpriteFrame[] = [];
           const fps = clampFps(Number(parsed.fps));
           const fallback = fpsHoldMs(fps);
@@ -401,6 +406,7 @@ export function SpriteBoard() {
               durationMs: typeof entry.durationMs === "number" ? clampHoldMs(entry.durationMs, fallback) : fallback,
               flipX: entry.flipX === true,
               flipY: entry.flipY === true,
+              ...(entry.hidden === true ? { hidden: true } : {}),
               origin: typeof entry.origin === "string" && entry.origin.trim() ? entry.origin.trim().slice(0, 40) : null,
               pivot: readPivot(entry.pivot) ?? null,
             });
@@ -688,7 +694,7 @@ export function SpriteBoard() {
     doc.loopCount,
     doc.startFrame,
     doc.endFrame,
-    doc.frames.map((frame) => `${frame.id}:${frame.durationMs ?? ""}:${frame.flipX ? 1 : 0}${frame.flipY ? 1 : 0}`).join("|"),
+    doc.frames.map((frame) => `${frame.id}:${frame.durationMs ?? ""}:${frame.flipX ? 1 : 0}${frame.flipY ? 1 : 0}${frame.hidden ? "h" : ""}`).join("|"),
   ].join("/");
 
   useEffect(() => {
@@ -769,9 +775,10 @@ export function SpriteBoard() {
   const durations = selectedFrames.map((frame) => frame.durationMs);
   const sameDuration = durations.length > 0 && durations.every((value) => value === durations[0]);
   const grid = sheetGrid(doc.frames.length, doc.layout, doc.columns);
-  const previewCell = cellSize(doc.frames);
   const previewIndex = doc.frames.length === 0 ? 0 : Math.min(Math.max(0, shown), doc.frames.length - 1);
   const previewFrame = doc.frames[previewIndex] ?? null;
+  const previewSources = doc.frames.filter((frame) => !frameHidden(frame) || frame.id === previewFrame?.id);
+  const previewCell = cellSize(previewSources.length > 0 ? previewSources : doc.frames);
   const activeNine = previewFrame ? (doc.nines ?? []).find((item) => item.frameId === previewFrame.id) ?? null : null;
   const shownNine = previewFrame && activeNine
     ? {
@@ -1133,16 +1140,17 @@ export function SpriteBoard() {
     await saveBlob(blob, fileName(doc.name, ".json"), "JSON", "application/json", ".json");
   };
 
-  const exportGif = async () => {
+  const makeGif = (): Blob | null => {
     if (playbackTimeline(doc).length === 0) {
       notify("再生するフレームがないため、GIFは書き出せません。");
-      return;
+      return null;
     }
     const scale = clampGifScale(gifScale);
-    const cell = cellSize(doc.frames);
+    const steps = playbackTimeline(doc);
+    const cell = cellSize(steps.map((step) => doc.frames[step.index]!));
     if (!spriteGifOutputSize(cell.width, cell.height, scale)) {
       notify("この倍率ではGIFが大きすぎます。倍率とスプライトはそのままです。");
-      return;
+      return null;
     }
     let bytes: Uint8Array | null = null;
     try {
@@ -1152,11 +1160,23 @@ export function SpriteBoard() {
     }
     if (!bytes) {
       notify("GIFにできませんでした。スプライトは変えていません。");
-      return;
+      return null;
     }
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    await saveBlob(new Blob([copy], { type: "image/gif" }), fileName(doc.name, ".gif"), "GIF", "image/gif", ".gif");
+    return new Blob([copy], { type: "image/gif" });
+  };
+
+  const exportGif = async () => {
+    const blob = makeGif();
+    if (!blob) return;
+    await saveBlob(blob, fileName(doc.name, ".gif"), "GIF", "image/gif", ".gif");
+  };
+
+  const addGifToFolder = async () => {
+    const blob = makeGif();
+    if (!blob) return;
+    await addSpriteGif({ gif: blob, baseName: doc.name });
   };
 
   const applyOrder = (next: SpriteFrame[]) => {
@@ -1173,6 +1193,8 @@ export function SpriteBoard() {
     const startY = event.clientY;
     let moved = false;
     let cancelled = false;
+    const scroller = event.currentTarget.closest(".sprite-stage");
+    const edge = createEdgeScroller();
     const picked = selectedRef.current;
     const group = picked.includes(id) && picked.length > 1;
     const movingIds = group ? docRef.current.frames.filter((frame) => picked.includes(frame.id)).map((frame) => frame.id) : [id];
@@ -1186,10 +1208,7 @@ export function SpriteBoard() {
       const place = pointer.clientX < rect.left + rect.width / 2 ? "before" : "after";
       return { id: target, place } as SpriteDropPlace;
     };
-    const move = (pointer: PointerEvent) => {
-      if (cancelled) return;
-      if (Math.hypot(pointer.clientX - startX, pointer.clientY - startY) > 4) moved = true;
-      if (!moved) return;
+    const markFromPoint = (pointer: { clientX: number; clientY: number }) => {
       if (group) {
         setInsertMark(placeFromPoint(pointer));
         setDropId(null);
@@ -1200,11 +1219,22 @@ export function SpriteBoard() {
       setDropId(next && next !== id ? next : null);
       setInsertMark(null);
     };
+    const move = (pointer: PointerEvent) => {
+      if (cancelled) return;
+      if (Math.hypot(pointer.clientX - startX, pointer.clientY - startY) > 4) moved = true;
+      if (!moved) return;
+      reorderDrag.current = true;
+      markFromPoint(pointer);
+      edge.track(scroller instanceof HTMLElement ? scroller : null, pointer.clientX, pointer.clientY, () => markFromPoint(pointer));
+    };
     const end = (pointer: PointerEvent) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
       window.removeEventListener("keydown", onKey);
-      if (cancelled) {
+      reorderDrag.current = false;
+      edge.stop();
+      if (cancelled || pointer.type === "pointercancel") {
         suppressClick.current = true;
         setDropId(null);
         setInsertMark(null);
@@ -1228,12 +1258,34 @@ export function SpriteBoard() {
       if (keyEvent.key !== "Escape") return;
       keyEvent.preventDefault();
       cancelled = true;
+      reorderDrag.current = false;
+      edge.stop();
       setDropId(null);
       setInsertMark(null);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
     window.addEventListener("keydown", onKey);
+  };
+
+  const toggleFrameHidden = (id: string) => {
+    const next = docRef.current.frames.map((frame) => (frame.id === id ? { ...frame, hidden: frame.hidden !== true } : frame));
+    replaceFrames(next);
+  };
+
+  const duplicateFrame = (id: string) => {
+    const current = docRef.current;
+    const shownId = current.frames[shownRef.current]?.id ?? editRef.current;
+    const copied = duplicateSpriteFrames(current.frames, [id], spriteId);
+    const copyId = copied.copyIds[0];
+    if (!copyId || !replaceFrames(copied.frames)) return;
+    const nine = (current.nines ?? []).find((item) => item.frameId === id);
+    if (nine) {
+      const nines = (docRef.current.nines ?? []).filter((item) => item.frameId !== copyId).concat({ ...nine, frameId: copyId });
+      commit({ ...docRef.current, nines });
+    }
+    placeEdit(docRef.current.frames, shownId);
   };
 
   const selectFrame = (id: string, event: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => {
@@ -1277,6 +1329,25 @@ export function SpriteBoard() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  useEffect(() => {
+    const node = stageRef.current;
+    if (!node) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || reorderDrag.current) return;
+      const target = event.target;
+      const element = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+      if (!element?.closest(".sprite-sheet")) return;
+      if (!(Math.abs(event.deltaY) > Math.abs(event.deltaX)) || event.deltaY === 0) return;
+      const max = node.scrollWidth - node.clientWidth;
+      if (max <= 1) return;
+      const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? node.clientWidth : 1;
+      event.preventDefault();
+      node.scrollLeft = Math.min(max, Math.max(0, node.scrollLeft + event.deltaY * unit));
+    };
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onWheel);
   }, []);
 
   const plan = split ? splitPlan(split.width, split.height, split.cols, split.rows) : null;
@@ -1372,7 +1443,7 @@ export function SpriteBoard() {
     >
       <div className="sprite-work">
         <div className="sprite-stage-wrap">
-        <div className="sprite-stage">
+        <div className="sprite-stage" ref={stageRef}>
           {gifOver ? <p className="sprite-drop-hint">ドロップすると新しいコマになります</p> : null}
           {doc.frames.length === 0 ? <p className="sprite-empty">左の一覧、またはGIFフレームをドロップ</p> : null}
           {atlas ? (
@@ -1424,6 +1495,7 @@ export function SpriteBoard() {
                 className={[
                   "sprite-frame",
                   selected.includes(frame.id) ? "is-on" : "",
+                  frame.hidden ? "is-hidden" : "",
                   frame.id === (doc.frames[previewIndex]?.id ?? null) ? "is-edit" : "",
                   dropId === frame.id ? "is-drop" : "",
                   insertMark?.id === frame.id && insertMark.place === "before" ? "is-insert-before" : "",
@@ -1442,6 +1514,43 @@ export function SpriteBoard() {
                 }}
               >
                 <span className="sprite-checker">
+                  <button
+                    type="button"
+                    className="sprite-copy"
+                    aria-label={`${index + 1}番を複製`}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      duplicateFrame(frame.id);
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <rect x="8" y="8" width="11" height="11" rx="1.5" />
+                      <path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className={frame.hidden ? "sprite-eye is-off" : "sprite-eye"}
+                    aria-label={frame.hidden ? `${index + 1}番を表示` : `${index + 1}番を非表示`}
+                    aria-pressed={frame.hidden !== true}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      toggleFrameHidden(frame.id);
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      {frame.hidden ? (
+                        <path d="M3 4l18 16M9.5 6.2A10 10 0 0 1 12 6c6.5 0 10 6 10 6a18 18 0 0 1-3.2 3.6M6.1 7.8A18 18 0 0 0 2 12s3.5 6 10 6a11 11 0 0 0 4.2-.8" />
+                      ) : (
+                        <>
+                          <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z" />
+                          <circle cx="12" cy="12" r="3" />
+                        </>
+                      )}
+                    </svg>
+                  </button>
                   <button
                     type="button"
                     className="sprite-remove"
@@ -2244,7 +2353,10 @@ export function SpriteBoard() {
             </select>
           </label>
           <button type="button" disabled={doc.frames.length === 0} onClick={() => void exportGif()}>
-            確認GIF
+            gifを保存する
+          </button>
+          <button type="button" disabled={doc.frames.length === 0} onClick={() => void addGifToFolder()}>
+            gifをフォルダに追加する
           </button>
         </span>
       </div>

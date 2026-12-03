@@ -1,4 +1,5 @@
 import type { EffectMarker } from "./effect-marker.ts";
+import type { DotPickMarker } from "./dot-pick.ts";
 import type { LiquidHide, LiquidRange } from "./liquid.ts";
 
 export const SUPPORTED_MIMES = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm"] as const;
@@ -49,7 +50,9 @@ export type ImageMeta = {
   vectors?: ImageVectors;
   /** Effect markers kept with this image id. Missing means none were saved. */
   effects?: ImageEffects;
-  /** Animation and voice preset for this image. Missing means none was saved. */
+  /** Dot-pick markers for dot-only warp. Missing means none were saved. Separate from vectors. */
+  dotPicks?: { markers: DotPickMarker[] };
+  /** Animation preset for this image. Missing means none was saved. */
   play?: ImagePlay;
 };
 
@@ -166,6 +169,11 @@ export type ImageDot = {
    */
   alphaOn?: boolean;
   markers?: DotMarker[];
+  /**
+   * Manual logical width for dot-only warp. Absent means automatic.
+   * Rows follow the picture. The mosaic column count is left alone.
+   */
+  logicCols?: number;
 };
 
 /** Marker layout for one image. Absent on older records, which start with no markers. */
@@ -201,7 +209,7 @@ export type ImageEffects = {
   markers: EffectMarker[];
 };
 
-/** Saved animation and voice for one image. Voice is a catalog id, not a playback URL. */
+/** Saved animation for one image. Older records may still contain voice fields; readers ignore them. */
 export type ImagePlay = {
   kind: "swayX" | "hitX" | "swayY" | "hitY" | "orbit" | "zoom" | "buzz" | null;
   speed: "slow" | "normal" | "fast" | "rapid" | "ultra";
@@ -218,9 +226,6 @@ export type ImagePlay = {
   effect: boolean;
   /** Splash and later image effects. Empty, or missing on older favorites, means none. */
   effects: EffectMarker[];
-  voiceId: string | null;
-  rate: 0.5 | 1 | 1.5 | 2;
-  volume: number;
   /** Launch boxes for this image. Empty, or missing on older favorites, uses the whole picture. */
   liquid: LiquidRange[];
   /** Holes in the liquid. Empty, or missing on older favorites, hides nothing. */

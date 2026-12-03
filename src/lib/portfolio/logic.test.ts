@@ -6,6 +6,7 @@ import {
   assignVisibleOrders,
   shuffleIds,
   addedDateOrder,
+  stampFolderMove,
   boxesInRect,
   classifyImageInput,
   exportFileName,
@@ -442,7 +443,7 @@ describe("normalizeMeta", () => {
       show: true,
       on: true,
       cols: 48,
-      colors: 32,
+      colors: 24,
       colorOn: true,
     });
     assert.equal(
@@ -484,8 +485,17 @@ describe("normalizeMeta", () => {
         id: "a",
         mime: "image/png",
         play: { kind: "swayX", speed: "fast", reverse: true, zoom: true, twist: false, tilt: "right", voiceId: "声1.wav", rate: 1.5, volume: 40 },
-      })?.play?.voiceId,
-      "声1.wav",
+      })?.play?.kind,
+      "swayX",
+    );
+    assert.equal(
+      "voiceId" in
+        (normalizeMeta({
+          id: "a",
+          mime: "image/png",
+          play: { kind: "swayX", speed: "fast", reverse: true, zoom: true, twist: false, tilt: "right", voiceId: "声1.wav", rate: 1.5, volume: 40 },
+        })?.play ?? {}),
+      false,
     );
     assert.equal(
       normalizeMeta({
@@ -936,6 +946,46 @@ describe("addedDateOrder", () => {
     assert.equal(next?.find((item) => item.id === "other")?.order, 2);
     assert.equal(next?.find((item) => item.id === "hidden")?.order, 4);
     assert.equal(next?.find((item) => item.id === "shown-unknown")?.addedAt, 0);
+  });
+});
+
+describe("stampFolderMove", () => {
+  const items = [
+    { id: "a", folderId: "from", addedAt: 10, order: 1, name: "a" },
+    { id: "b", folderId: "from", addedAt: 20, order: 2, name: "b" },
+    { id: "c", folderId: "to", addedAt: 30, order: 3, name: "c" },
+  ];
+
+  it("places moved images at the front and keeps the order the list was showing", () => {
+    const next = stampFolderMove(items, ["a", "b"], "to", 500, "desc", "desc");
+    assert.equal(next?.[0]?.folderId, "to");
+    assert.equal(next?.[1]?.folderId, "to");
+    assert.equal(next?.[0]?.addedAt, 500);
+    assert.equal(next?.[1]?.addedAt, 500);
+    assert.equal(next?.[0]?.name, "a");
+    assert.equal(next?.[2], items[2]);
+    assert.deepEqual(
+      readingSequence(next ?? [], "desc").map((item) => item.id),
+      ["b", "a", "c"],
+    );
+    assert.deepEqual(addedDateOrder(next ?? []), ["a", "b", "c"]);
+  });
+
+  it("keeps an ascending destination's existing order under the moved group", () => {
+    const next = stampFolderMove(items, ["b", "a"], "to", 800, "asc", "asc");
+    assert.deepEqual(
+      readingSequence((next ?? []).filter((item) => item.folderId === "to"), "asc").map((item) => item.id),
+      ["a", "b", "c"],
+    );
+    assert.equal(next?.find((item) => item.id === "c")?.order, 3);
+  });
+
+  it("does not stamp a same-folder drop or a move that does not happen", () => {
+    assert.equal(stampFolderMove(items, ["c"], "to", 500, "desc", "desc"), null);
+    assert.equal(stampFolderMove(items, ["a"], "from", 500, "desc", "desc"), null);
+    assert.equal(stampFolderMove(items, ["missing"], "to", 500, "asc", "desc"), null);
+    assert.equal(items[0]?.addedAt, 10);
+    assert.equal(items[0]?.order, 1);
   });
 });
 

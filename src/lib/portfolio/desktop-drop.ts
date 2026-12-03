@@ -152,3 +152,38 @@ export async function startDesktopFileDrops(onDrop: (drop: DesktopDrop) => void)
     return () => {};
   }
 }
+
+export function desktopJoin(dir: string, name: string): string {
+  const file = name.split(/[/\\]/).pop()?.trim() ?? "";
+  if (!file || file === "." || file === "..") throw new Error("name");
+  const sep = dir.includes("\\") && !dir.includes("/") ? "\\" : "/";
+  if (dir.endsWith("/") || dir.endsWith("\\")) return dir + file;
+  return `${dir}${sep}${file}`;
+}
+
+/** Folder the desktop shell's own dialog returns. Null means the person cancelled. */
+export async function pickDesktopDirectory(): Promise<string | null> {
+  const api = internals();
+  if (!api) throw new Error("desktop");
+  const picked = await api.invoke("plugin:dialog|open", {
+    options: { directory: true, multiple: false, title: "GIFの保存先" },
+  });
+  if (typeof picked === "string" && picked.trim()) return picked;
+  if (Array.isArray(picked) && typeof picked[0] === "string" && picked[0].trim()) return picked[0];
+  return null;
+}
+
+export async function desktopFileExists(path: string): Promise<boolean> {
+  const api = internals();
+  if (!api) throw new Error("desktop");
+  const found = await api.invoke("plugin:fs|exists", { path });
+  if (typeof found === "boolean") return found;
+  throw new Error("exists");
+}
+
+export async function desktopWriteBytes(path: string, bytes: Uint8Array): Promise<void> {
+  const api = internals();
+  if (!api) throw new Error("desktop");
+  const data = Array.from(bytes);
+  await api.invoke("plugin:fs|write_file", { path, data });
+}

@@ -218,6 +218,11 @@ export type SpriteFrame = {
   durationMs: number | null;
   flipX: boolean;
   flipY: boolean;
+  /**
+   * Left out of animation preview, playback, and GIF.
+   * The frame stays in the list. Absent means shown, so older saves stay visible.
+   */
+  hidden?: boolean;
   /** Source label such as `GIF 3`. Absent on frames that were not dragged from a GIF. */
   origin?: string | null;
   /**
@@ -421,6 +426,10 @@ export function fpsHoldMs(fps: number): number {
   return clampHoldMs(1000 / clampFps(fps));
 }
 
+export function frameHidden(frame: { hidden?: boolean } | null | undefined): boolean {
+  return frame?.hidden === true;
+}
+
 /** Milliseconds both the preview and the GIF use. GIF delays are centiseconds, so this snaps to 10ms. */
 export function holdMs(frame: { durationMs: number | null }, fps: number, speed: number): number {
   const base = frame.durationMs != null && frame.durationMs > 0 ? frame.durationMs : 1000 / clampFps(fps);
@@ -448,7 +457,7 @@ export function orderedIndexes(range: readonly number[], order: SpriteOrder): nu
 }
 
 export function playbackTimeline(doc: Pick<SpriteDoc, "frames" | "fps" | "speed" | "order" | "startFrame" | "endFrame">): SpriteStep[] {
-  const range = rangeIndexes(doc.frames.length, doc.startFrame, doc.endFrame);
+  const range = rangeIndexes(doc.frames.length, doc.startFrame, doc.endFrame).filter((index) => !frameHidden(doc.frames[index]));
   return orderedIndexes(range, doc.order).map((index) => ({
     index,
     ms: holdMs(doc.frames[index]!, doc.fps, doc.speed),
@@ -650,7 +659,7 @@ export function composeOnionPreview(
   const display = new Uint8ClampedArray(cellW * cellH * 4);
   for (const layer of onionLayers(frames.length, current, skin.before, skin.after)) {
     const source = frames[layer.index];
-    if (!source) continue;
+    if (!source || frameHidden(source)) continue;
     const base = layer.side === "before" ? skin.beforeOpacity : skin.afterOpacity;
     const scale = onionAlphaScale(base, layer.distance);
     if (scale <= 0) continue;
@@ -719,12 +728,17 @@ export function composeSheet(doc: Pick<SpriteDoc, "frames" | "layout" | "columns
 }
 
 export function playbackFrames(doc: SpriteDoc): { width: number; height: number; steps: { rgba: Uint8ClampedArray; ms: number }[] } {
-  const cell = cellSize(doc.frames);
-  const steps = playbackTimeline(doc).map((step) => ({
-    rgba: cellRgba(doc.frames[step.index]!, cell.width, cell.height),
-    ms: step.ms,
-  }));
-  return { width: cell.width, height: cell.height, steps };
+  const steps = playbackTimeline(doc);
+  const shown = steps.map((step) => doc.frames[step.index]).filter((frame): frame is SpriteFrame => !!frame);
+  const cell = cellSize(shown.length > 0 ? shown : doc.frames.filter((frame) => !frameHidden(frame)));
+  return {
+    width: cell.width,
+    height: cell.height,
+    steps: steps.map((step) => ({
+      rgba: cellRgba(doc.frames[step.index]!, cell.width, cell.height),
+      ms: step.ms,
+    })),
+  };
 }
 
 export type SpriteSettings = {
@@ -749,6 +763,7 @@ export type SpriteSettings = {
     playbackMs: number;
     flipX: boolean;
     flipY: boolean;
+    hidden: boolean;
     origin: string | null;
     pivot: SpritePivot;
     sheetPivot: SpritePivot;
@@ -804,6 +819,7 @@ export function spriteSettings(doc: SpriteDoc): SpriteSettings {
         playbackMs: holdMs(frame, doc.fps, doc.speed),
         flipX: frame.flipX,
         flipY: frame.flipY,
+        hidden: frame.hidden === true,
         origin: frame.origin ?? null,
         pivot,
         sheetPivot: frameSheetPivot(frame, col, row, sheet.cellW, sheet.cellH),
@@ -936,6 +952,7 @@ export function duplicateSpriteFrames(
     ...frame,
     id: nextId(),
     rgba: new Uint8ClampedArray(frame.rgba),
+    ...(frame.pivot ? { pivot: { x: frame.pivot.x, y: frame.pivot.y } } : {}),
   }));
   const next = frames.slice();
   next.splice(last + 1, 0, ...copies);
@@ -966,6 +983,7 @@ export function sameSpriteFrames(a: readonly SpriteFrame[], b: readonly SpriteFr
       && frame.durationMs === other.durationMs
       && frame.flipX === other.flipX
       && frame.flipY === other.flipY
+      && frameHidden(frame) === frameHidden(other)
       && (frame.origin ?? null) === (other.origin ?? null)
       && frame.pivot?.x === other.pivot?.x
       && frame.pivot?.y === other.pivot?.y

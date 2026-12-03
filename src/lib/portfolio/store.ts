@@ -67,6 +67,7 @@ import {
   planTagFolderRemoval,
   parseActiveTagIds,
   sortByOrder,
+  stampFolderMove,
   storageErrorMessage,
   type ImportStats,
   type TagMatch,
@@ -81,11 +82,14 @@ import { activeDot, dotView } from "./dot-filter.ts";
 import { dotRecipe, mergeDot, sameDot, type DotPatch } from "./dot-recipe.ts";
 import { dotCopyFileName } from "./display-copy.ts";
 import { pixelExportFileName } from "./pixel-board.ts";
+import { markerGifFileName } from "./pixel-marker-play.ts";
+import { spriteGifFileName } from "./sprite-gif.ts";
 import { cloneDisplayEdits, composeDisplayPng, displayCopyFileName, inkCopyPlan, type ClonedDisplayEdits, type DisplayCopyLive } from "./display-copy.ts";
 import { normalizeImagePlay } from "./image-play.ts";
 import { normalizePuruMarkers, type PuruMarker } from "./purupuru.ts";
 import { normalizeVectorMarkers, VECTOR_VIBE, type VectorMarker } from "./vector-marker.ts";
 import { normalizeEffectMarkers, type EffectMarker } from "./effect-marker.ts";
+import { normalizeDotPicks, type DotPickMarker } from "./dot-pick.ts";
 
 export type PendingAdd = {
   files: File[];
@@ -96,10 +100,10 @@ export type PendingAdd = {
 export type SortDirection = "asc" | "desc";
 
 /** Plate behind transparent gallery pixels. Clear keeps the old transparent look. */
-export type GalleryPlate = "clear" | "white" | "green";
+export type GalleryPlate = "clear" | "white" | "black" | "green";
 
 export function galleryPlateOf(value: unknown): GalleryPlate {
-  return value === "white" || value === "green" ? value : "clear";
+  return value === "white" || value === "black" || value === "green" ? value : "clear";
 }
 
 export type Notice = {
@@ -242,6 +246,17 @@ export function dismissNotice(id: string): void {
 export function dismissNotices(): void {
   if (state.notices.length === 0) return;
   setState((current) => ({ ...current, notices: [] }));
+}
+
+/** Drop notices that were already on screen. A message posted by the same click stays. */
+export function dismissNoticeIds(ids: readonly string[]): void {
+  if (ids.length === 0 || state.notices.length === 0) return;
+  const drop = new Set(ids);
+  if (!state.notices.some((notice) => drop.has(notice.id))) return;
+  setState((current) => ({
+    ...current,
+    notices: current.notices.filter((notice) => !drop.has(notice.id)),
+  }));
 }
 
 let viewerLock = false;
@@ -512,6 +527,22 @@ function inboxFolderId(): string {
   return state.folders.find((folder) => folder.name === INITIAL_FOLDER_NAME)?.id ?? state.folders[0]?.id ?? "";
 }
 
+function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("slow")), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Numbers that put this batch at the front of the list on screen. Other folders keep their numbers. */
 function nextImageOrders(folderId: string, count: number): number[] {
   const existing = state.items.filter((item) => item.folderId === folderId).map((item) => item.order);
@@ -576,7 +607,7 @@ async function importBatch(files: File[], source: ImageSource, folderId = inboxF
         stats.failedSave += 1;
       } else {
         try {
-          const prepared = await prepareImage(file, mime);
+          const prepared = await within(60_000, prepareImage(file, mime));
           const meta: ImageMeta = {
             id: crypto.randomUUID(),
             name: baseName(file.name),
@@ -594,7 +625,7 @@ async function importBatch(files: File[], source: ImageSource, folderId = inboxF
             animated: prepared.animated,
             memo: "",
           };
-          await saveImage(meta, prepared.original, prepared.thumb);
+          await within(60_000, saveImage(meta, prepared.original, prepared.thumb));
           stats.added += 1;
           publishImage(meta);
         } catch (error) {
@@ -709,11 +740,11 @@ export async function moveImagesToFolder(ids: readonly string[], folderId: strin
     return;
   }
   const wanted = new Set(ids);
-  const moving = state.items.filter((item) => wanted.has(item.id) && item.folderId !== folderId);
-  if (moving.length === 0) return;
-  const movingIds = new Set(moving.map((item) => item.id));
+  const destinationDirection = (state.views[folderId] ?? DEFAULT_FOLDER_VIEW).direction;
+  const nextItems = stampFolderMove(state.items, [...wanted], folderId, Date.now(), state.direction, destinationDirection);
+  if (!nextItems) return;
+  const movingIds = new Set(nextItems.flatMap((item, index) => (item !== state.items[index] ? [item.id] : [])));
   const previous = state.items;
-  const nextItems = state.items.map((item) => (movingIds.has(item.id) ? { ...item, folderId } : item));
   setState((current) => ({ ...current, items: nextItems }));
   try {
     for (const item of nextItems) {
@@ -788,7 +819,7 @@ export async function setImageMemo(id: string, memo: string): Promise<void> {
   }
 }
 
-type MetaKind = "puru" | "vectors" | "effects" | "play";
+type MetaKind = "puru" | "vectors" | "effects" | "play" | "dotPicks";
 
 type MetaJob = {
   kind: MetaKind;
@@ -928,6 +959,18 @@ export async function saveImageVectors(id: string, markers: readonly VectorMarke
   });
 }
 
+/** Writes this image's dot-pick markers. Vector markers, puru markers, and the picture stay as they are. */
+export async function saveImageDotPicks(id: string, markers: readonly DotPickMarker[]): Promise<boolean> {
+  if (!userWritesOpen()) return false;
+  if (!state.items.some((entry) => entry.id === id)) return false;
+  const saved = normalizeDotPicks({ markers }) ?? [];
+  return enqueueImageMeta(id, "dotPicks", (item) => {
+    const current = normalizeDotPicks(item.dotPicks) ?? [];
+    if (JSON.stringify(current) === JSON.stringify(saved)) return null;
+    return { ...item, dotPicks: { markers: saved } };
+  });
+}
+
 /** Writes this image's effect markers. Vector markers and the picture itself stay as they are. */
 export async function saveImageEffects(id: string, markers: readonly EffectMarker[]): Promise<boolean> {
   if (!userWritesOpen()) return false;
@@ -940,7 +983,7 @@ export async function saveImageEffects(id: string, markers: readonly EffectMarke
   });
 }
 
-/** Writes this image's animation and voice preset. Other images, and this image's markers, stay as they are. */
+/** Writes this image's animation preset. Other images, and this image's markers, stay as they are. */
 export async function saveImagePlay(id: string, play: ImagePlay): Promise<boolean> {
   if (!userWritesOpen()) return false;
   if (!state.items.some((entry) => entry.id === id)) return false;
@@ -952,7 +995,7 @@ export async function saveImagePlay(id: string, play: ImagePlay): Promise<boolea
   });
 }
 
-/** Clears this image's animation and voice preset. Markers on this image stay as they are. */
+/** Clears this image's animation preset. Markers on this image stay as they are. */
 export async function clearImagePlay(id: string): Promise<boolean> {
   if (!userWritesOpen()) return false;
   if (!state.items.some((entry) => entry.id === id)) return false;
@@ -1318,6 +1361,121 @@ async function writeDotStill(snap: ImageMeta, png: Blob): Promise<string | null>
   }
 }
 
+let cropBusy = false;
+
+function cropFileName(name: string, taken: readonly string[]): string {
+  const used = new Set(taken);
+  const trimmed = name.trim() || "無題";
+  const dot = trimmed.lastIndexOf(".");
+  const stem = dot > 0 ? trimmed.slice(0, dot) : trimmed;
+  const first = `${stem}_トリミング.png`;
+  if (!used.has(first)) return first;
+  for (let index = 2; index < 10000; index += 1) {
+    const next = `${stem}_トリミング_${index}.png`;
+    if (!used.has(next)) return next;
+  }
+  return `${stem}_トリミング_${used.size + 2}.png`;
+}
+
+/** Add a cropped PNG beside the source image. The source file is not changed. */
+export async function addCroppedImage(sourceId: string, png: Blob): Promise<string | null> {
+  if (cropBusy) {
+    notify("トリミング画像を作成しています。");
+    return null;
+  }
+  if (viewerLock || !userWritesOpen()) return null;
+  const item = state.items.find((entry) => entry.id === sourceId);
+  if (!item || !item.mime.startsWith("image/")) {
+    notify("この画像は切り出せません。");
+    return null;
+  }
+  const folder = state.folders.find((entry) => entry.id === item.folderId);
+  if (!item.folderId || !folder) {
+    notify("元画像のフォルダが分からないので、切り出していません。");
+    return null;
+  }
+  if (folder.isParent) {
+    notify("親フォルダには画像を入れられないので、切り出していません。");
+    return null;
+  }
+  if (!png || png.size < 1) {
+    notify("切り出し画像を作れなかったので、追加していません。");
+    return null;
+  }
+  cropBusy = true;
+  let snap: ImageMeta;
+  try {
+    snap = structuredClone(item);
+  } catch {
+    cropBusy = false;
+    notify("元画像を読み取れなかったので、切り出していません。");
+    return null;
+  }
+  const job = queue.then(() => writeCroppedImage(snap, png));
+  queue = job.then(
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    return await job;
+  } finally {
+    cropBusy = false;
+  }
+}
+
+async function writeCroppedImage(snap: ImageMeta, png: Blob): Promise<string | null> {
+  try {
+    if (viewerLock || !userWritesOpen()) return null;
+    const folder = state.folders.find((entry) => entry.id === snap.folderId);
+    if (!snap.folderId || !folder) {
+      notify("元画像のフォルダが分からないので、切り出していません。");
+      return null;
+    }
+    if (folder.isParent) {
+      notify("親フォルダには画像を入れられないので、切り出していません。");
+      return null;
+    }
+    let prepared;
+    try {
+      prepared = await prepareImage(png, "image/png");
+    } catch (error) {
+      if (error instanceof ImagePrepareError) {
+        notify("切り出し画像を登録できなかったので、追加していません。");
+        return null;
+      }
+      throw error;
+    }
+    const names = state.items.filter((entry) => entry.folderId === snap.folderId).map((entry) => entry.name);
+    const name = cropFileName(snap.name, names);
+    const order = nextImageOrders(snap.folderId, 1)[0] ?? 1;
+    const newId = crypto.randomUUID();
+    const meta: ImageMeta = {
+      id: newId,
+      name,
+      mime: "image/png",
+      width: prepared.width,
+      height: prepared.height,
+      byteSize: prepared.original.size,
+      addedAt: Date.now(),
+      order,
+      scale: 1,
+      source: "file",
+      folderId: snap.folderId,
+      favorite: false,
+      tagIds: [],
+      animated: false,
+      memo: "",
+    };
+    await saveImage(meta, prepared.original, prepared.thumb);
+    publishImage(meta);
+    notify("トリミングした画像を同じフォルダに追加しました。元の画像はそのままです。");
+    return newId;
+  } catch (error) {
+    notify(storageErrorMessage(error, "save"));
+    return null;
+  }
+}
+
 let pixelExportBusy = false;
 
 /**
@@ -1404,6 +1562,277 @@ async function writePixelScaled(input: { png: Blob; sourceId: string | null; bas
     await saveImage(meta, prepared.original, prepared.thumb);
     publishImage(meta);
     notify(`「${name}」をフォルダに追加しました。編集中のキャンバスはそのままです。`);
+    return newId;
+  } catch (error) {
+    notify(storageErrorMessage(error, "save"));
+    return null;
+  }
+}
+
+let pixelDotsBusy = false;
+
+/**
+ * File 1× dot pictures into the folder open on screen.
+ * Display zoom is ignored. The pixel tabs are not changed.
+ * A parent folder is refused. Each tab in the batch is added once.
+ */
+export async function addPixelDots(inputs: { png: Blob; baseName: string }[]): Promise<number> {
+  if (pixelDotsBusy) {
+    notify("画像を追加しています。");
+    return 0;
+  }
+  if (viewerLock || !userWritesOpen()) return 0;
+  if (inputs.length === 0) {
+    notify("追加するドット絵がありません。");
+    return 0;
+  }
+  pixelDotsBusy = true;
+  const job = queue.then(() => writePixelDots(inputs));
+  queue = job.then(
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    return await job;
+  } finally {
+    pixelDotsBusy = false;
+  }
+}
+
+async function writePixelDots(inputs: { png: Blob; baseName: string }[]): Promise<number> {
+  try {
+    if (viewerLock || !userWritesOpen()) return 0;
+    const folderId = inboxFolderId();
+    const folder = state.folders.find((entry) => entry.id === folderId);
+    if (!folder) {
+      notify("追加先のフォルダが分からないので、画像は追加していません。");
+      return 0;
+    }
+    if (folder.isParent) {
+      notify("親フォルダには画像を入れられないので、追加していません。");
+      return 0;
+    }
+    const ready: { png: Blob; baseName: string; prepared: Awaited<ReturnType<typeof prepareImage>> }[] = [];
+    for (const input of inputs) {
+      if (!input.png || input.png.size < 1) continue;
+      try {
+        const prepared = await prepareImage(input.png, "image/png");
+        ready.push({ png: input.png, baseName: input.baseName, prepared });
+      } catch (error) {
+        if (error instanceof ImagePrepareError) continue;
+        throw error;
+      }
+    }
+    if (ready.length === 0) {
+      notify("ドット絵を登録できなかったので、フォルダには追加していません。");
+      return 0;
+    }
+    const taken = new Set(state.items.filter((entry) => entry.folderId === folderId).map((entry) => entry.name));
+    const orders = nextImageOrders(folderId, ready.length);
+    const metas: ImageMeta[] = [];
+    for (let index = 0; index < ready.length; index += 1) {
+      const item = ready[index];
+      if (!item) continue;
+      const name = pixelExportFileName(item.baseName, 1, [...taken]);
+      taken.add(name);
+      const prepared = item.prepared;
+      const meta: ImageMeta = {
+        id: crypto.randomUUID(),
+        name,
+        mime: "image/png",
+        width: prepared.width,
+        height: prepared.height,
+        byteSize: prepared.original.size,
+        addedAt: Date.now(),
+        order: orders[index] ?? index + 1,
+        scale: 1,
+        source: "file",
+        folderId,
+        favorite: false,
+        tagIds: [],
+        animated: false,
+        memo: "",
+      };
+      await saveImage(meta, prepared.original, item.prepared.thumb);
+      metas.push(meta);
+    }
+    setState((current) => ({ ...current, items: sortByOrder([...current.items, ...metas]) }));
+    if (metas.length === 1) notify(`「${metas[0]?.name ?? "画像"}」をフォルダに追加しました。ピクセルのタブはそのままです。`);
+    else notify(`${metas.length}枚を現在のフォルダに追加しました。ピクセルのタブはそのままです。`);
+    return metas.length;
+  } catch (error) {
+    notify(storageErrorMessage(error, "save"));
+    return 0;
+  }
+}
+
+let markerGifBusy = false;
+
+/**
+ * File a marker-animation GIF into the folder open on screen.
+ * The canvas, its layers, and its markers are not changed.
+ * A parent folder is refused. An existing file is never replaced.
+ */
+export async function addMarkerGif(input: { gif: Blob; baseName: string; scale: number; layerName?: string }): Promise<string | null> {
+  if (markerGifBusy) {
+    notify("GIFを追加しています。");
+    return null;
+  }
+  if (viewerLock || !userWritesOpen()) return null;
+  if (!input.gif || input.gif.size < 1 || !Number.isInteger(input.scale) || input.scale < 1) {
+    notify("GIFを作れなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+    return null;
+  }
+  markerGifBusy = true;
+  const job = queue.then(() => writeMarkerGif(input));
+  queue = job.then(
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    return await job;
+  } finally {
+    markerGifBusy = false;
+  }
+}
+
+async function writeMarkerGif(input: { gif: Blob; baseName: string; scale: number; layerName?: string }): Promise<string | null> {
+  try {
+    if (viewerLock || !userWritesOpen()) return null;
+    const folderId = inboxFolderId();
+    const folder = state.folders.find((entry) => entry.id === folderId);
+    if (!folder) {
+      notify("追加先のフォルダが分からないので、GIFは追加していません。キャンバスとマーカーはそのままです。");
+      return null;
+    }
+    if (folder.isParent) {
+      notify("親フォルダには画像を入れられないので、GIFは追加していません。キャンバスとマーカーはそのままです。");
+      return null;
+    }
+    let prepared;
+    try {
+      prepared = await prepareImage(input.gif, "image/gif");
+    } catch (error) {
+      if (error instanceof ImagePrepareError) {
+        notify("GIFを登録できなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+        return null;
+      }
+      throw error;
+    }
+    const names = state.items.filter((entry) => entry.folderId === folderId).map((entry) => entry.name);
+    const name = markerGifFileName(input.baseName, input.scale, names, input.layerName);
+    const order = nextImageOrders(folderId, 1)[0] ?? 1;
+    const newId = crypto.randomUUID();
+    const meta: ImageMeta = {
+      id: newId,
+      name,
+      mime: "image/gif",
+      width: prepared.width,
+      height: prepared.height,
+      byteSize: prepared.original.size,
+      addedAt: Date.now(),
+      order,
+      scale: 1,
+      source: "file",
+      folderId,
+      favorite: false,
+      tagIds: [],
+      animated: prepared.animated,
+      memo: "",
+    };
+    await saveImage(meta, prepared.original, prepared.thumb);
+    publishImage(meta);
+    notify(`「${name}」を現在のフォルダに追加しました。キャンバスとマーカーはそのままです。`);
+    return newId;
+  } catch (error) {
+    notify(storageErrorMessage(error, "save"));
+    return null;
+  }
+}
+
+let spriteGifBusy = false;
+
+/**
+ * File a sprite GIF into the folder open on screen.
+ * The sprite document is not changed. An existing image is never replaced.
+ */
+export async function addSpriteGif(input: { gif: Blob; baseName: string }): Promise<string | null> {
+  if (spriteGifBusy) {
+    notify("GIFを追加しています。");
+    return null;
+  }
+  if (viewerLock || !userWritesOpen()) return null;
+  if (!input.gif || input.gif.size < 1) {
+    notify("GIFを作れなかったので、フォルダには追加していません。スプライトは変えていません。");
+    return null;
+  }
+  spriteGifBusy = true;
+  const job = queue.then(() => writeSpriteGif(input));
+  queue = job.then(
+    () => undefined,
+    () => undefined,
+  );
+  try {
+    return await job;
+  } finally {
+    spriteGifBusy = false;
+  }
+}
+
+async function writeSpriteGif(input: { gif: Blob; baseName: string }): Promise<string | null> {
+  try {
+    if (viewerLock || !userWritesOpen()) return null;
+    if (state.phase !== "ready") {
+      notify("画像一覧の準備ができていないので、GIFは追加していません。");
+      return null;
+    }
+    if (state.folderId === ALL_FOLDERS) {
+      notify("すべての画像を表示中です。追加したいフォルダを開いてから、もう一度追加してください。");
+      return null;
+    }
+    const folder = state.folders.find((entry) => entry.id === state.folderId);
+    if (!folder) {
+      notify("追加先のフォルダが分からないので、GIFは追加していません。");
+      return null;
+    }
+    if (folder.isParent) {
+      notify("親フォルダには画像を入れられないので、GIFは追加していません。子フォルダを開いてください。");
+      return null;
+    }
+    let prepared;
+    try {
+      prepared = await prepareImage(input.gif, "image/gif");
+    } catch (error) {
+      if (error instanceof ImagePrepareError) {
+        notify("GIFを登録できなかったので、フォルダには追加していません。スプライトは変えていません。");
+        return null;
+      }
+      throw error;
+    }
+    const names = state.items.filter((entry) => entry.folderId === folder.id).map((entry) => entry.name);
+    const name = spriteGifFileName(input.baseName, names);
+    const order = nextImageOrders(folder.id, 1)[0] ?? 1;
+    const newId = crypto.randomUUID();
+    const meta: ImageMeta = {
+      id: newId,
+      name,
+      mime: "image/gif",
+      width: prepared.width,
+      height: prepared.height,
+      byteSize: prepared.original.size,
+      addedAt: Date.now(),
+      order,
+      scale: 1,
+      source: "file",
+      folderId: folder.id,
+      favorite: false,
+      tagIds: [],
+      animated: prepared.animated,
+      memo: "",
+    };
+    await saveImage(meta, prepared.original, prepared.thumb);
+    publishImage(meta);
+    notify(`「${name}」を現在のフォルダに追加しました。スプライトは変えていません。`);
     return newId;
   } catch (error) {
     notify(storageErrorMessage(error, "save"));

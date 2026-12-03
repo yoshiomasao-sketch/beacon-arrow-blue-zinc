@@ -6,6 +6,13 @@ import {
   PIXEL_PALETTE,
   PIXEL_SIZES,
   blitContain,
+  composeImportedDots,
+  trimStampPixels,
+  paintStamp,
+  stampOrigin,
+  nextStampName,
+  parseStampList,
+  encodeStampList,
   bresenham,
   containFit,
   createPixels,
@@ -17,9 +24,10 @@ import {
   importCanvasSize,
   floodFill,
   isPixelSize,
+  type InkPick,
+  pixelBackdrop,
   nearestAlphaPercent,
   paletteIndex,
-  pixelBackdrop,
   pixelRect,
   placeSlice,
   readPixel,
@@ -37,6 +45,7 @@ import {
   floodAlpha,
   floodRgb,
   hasPartialAlpha,
+  clearTransparencyEdits,
   isPaletteMono,
   movePixels,
   lassoMask,
@@ -44,6 +53,7 @@ import {
   colorSelectMask,
   replaceRgb,
   commitPerfectPixel,
+  notePerfectStep,
   applyPixelGradient,
   gradientSpanCells,
   selectionGridEdges,
@@ -54,22 +64,38 @@ import {
   moveSelectionPixels,
   selectionHas,
   invertPixelSelection,
+  selectDrawnPixels,
   clampFollowMenu,
   moveTabOrder,
+  movePixelTab,
+  nextPixelFolderName,
+  normalizePixelTabs,
+  orderedPixelTabIds,
+  placeNewPixelTab,
   notePixelHistory,
   panAfterZoom,
+  viewCellToLogical,
+  viewPointToLogical,
+  viewSpanLeft,
   PIXEL_PALETTE_ORDER,
   previewAlpha,
   redoPixelHistory,
   rememberColor,
   rememberDrop,
+  rememberUsedColor,
   inkKey,
   parsePixelInk,
   encodePixelInk,
   ellipseOutline,
+  ellipseFill,
+  rectOutline,
+  rectFill,
+  shapeCells,
+  paintShape,
   paintEllipse,
   reflectPixel,
   clipAxisLine,
+  symmetryGuidePath,
   symmetricStampCells,
   symmetryAxisOf,
   flipSelectionHorizontal,
@@ -82,15 +108,30 @@ import {
   stampPixelClip,
   commitFloatMove,
   undoPixelHistory,
+  historyRedoChangedIds,
+  restoreHistoryLayerPixels,
+  historyPixelDiff,
+  historyPixelDiffBytes,
+  historyPixelDiffSize,
+  historyPixelDiffPrefersFull,
+  countChangedPixels,
+  applyHistoryPixelDiff,
+  invertHistoryPixelDiff,
+  PIXEL_HISTORY_LIMIT,
+  type HistoryPixelDiff,
   warpPixels,
   warpEdge,
   warpCorners,
   warpRotateHandles,
+  warpHandleAtPoint,
   warpLockedScales,
   warpSetWidth,
+  dotWarpScale,
   canvasAnchorOffset,
   canvasPreviewFrame,
   clampCanvasEdge,
+  canvasSizeChoices,
+  PIXEL_CANVAS_LIMIT,
   resizePixelCanvas,
   shiftPixelSelection,
   opaquePixelBounds,
@@ -108,11 +149,17 @@ import {
   encodeRgbaPng,
   isPixelExportScale,
   compositePixelLayers,
+  compositePixelRect,
+  unionPixelRect,
+  singleOpaquePixelBuffer,
   mergeVisiblePair,
   stampLayerPixels,
   nextPixelLayerName,
+  pixelOutline,
+  nextOutlineLayerName,
   unionOpaqueBounds,
   moveLayerIndex,
+  duplicateLayerBelow,
   blendPixelOverOpacity,
   projectImagePlane,
   stampGuideBrush,
@@ -123,7 +170,38 @@ import {
   pixelLayerPlane,
   shiftContentPlane,
   rebasePixelRest,
+  buildReducedPalette,
+  cloneReducedPalette,
+  normalPaletteColors,
+  parseReducedPalette,
+  planReducedImage,
+  applyReducedImage,
+  applyCheckerDither,
+  applyEdgePreserve,
+  gradeReducePixels,
+  opaqueFitsSlots,
+  fitReducedGradient,
+  constrainChangedRgb,
+  reducedCustomized,
+  replaceExactRgb,
+  restoreRemappedRgb,
+  rgbKey,
+  nearestReducedRgb,
+  snapChangedRgb,
+  applyRgbSwaps,
+  encodePaletteBank,
+  emptyPaletteBank,
+  paletteSlotSwaps,
+  parsePaletteBank,
+  putPaletteBank,
+  initialPaletteReady,
+  emptyRecolorTrail,
+  noteRecolorTrail,
+  redoRecolorTrail,
+  resetRecolorTrail,
+  undoRecolorTrail,
 } from "./pixel-board.ts";
+import { PALETTE_PRESETS } from "./pixel-presets.ts";
 
 function chebyshev(a: { x: number; y: number }, b: { x: number; y: number }): number {
   return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
@@ -251,6 +329,77 @@ describe("pixel board", () => {
     assert.equal(opaque, 100);
   });
 
+  it("fits a rectangle, keeps aspect, and refuses a short buffer in the composite", () => {
+    const portrait = containFit(40, 10, 32, 64);
+    assert.ok(portrait.scale < 1);
+    assert.equal(portrait.scale, 32 / 40);
+    assert.equal(portrait.dw, 32);
+    assert.equal(portrait.dh, 8);
+    assert.equal(portrait.ox, 0);
+    assert.equal(portrait.oy, 28);
+
+    const landscape = containFit(10, 40, 64, 32);
+    assert.equal(landscape.scale, 32 / 40);
+    assert.equal(landscape.dw, 8);
+    assert.equal(landscape.dh, 32);
+    assert.equal(landscape.ox, 28);
+    assert.equal(landscape.oy, 0);
+
+    const small = containFit(8, 4, 32, 64);
+    assert.equal(small.scale, 1);
+    assert.equal(small.dw, 8);
+    assert.equal(small.dh, 4);
+    assert.equal(small.ox, 12);
+    assert.equal(small.oy, 30);
+    assert.deepEqual(containFit(200, 100, 64), containFit(200, 100, 64, 64));
+
+    const red = { r: 200, g: 10, b: 10, a: 255 };
+    const src = solid(8, 4, red);
+    const fitted = blitContain(src, 8, 4, 16, 32);
+    assert.equal(fitted.length, 16 * 32 * 4);
+    const fit = containFit(8, 4, 16, 32);
+    assert.equal(fit.scale, 1);
+    const span = { width: 16, height: 32 };
+    assert.deepEqual(readPixel(fitted, span, fit.ox, fit.oy), red);
+    assert.equal(readPixel(fitted, span, 0, 0).a, 0);
+    assert.equal(readPixel(fitted, span, 15, 31).a, 0);
+    let opaque = 0;
+    for (let i = 3; i < fitted.length; i += 4) if ((fitted[i] ?? 0) > 0) opaque += 1;
+    assert.equal(opaque, 32);
+
+    const wideSrc = solid(20, 10, red);
+    const wide = blitContain(wideSrc, 20, 10, 8, 20);
+    assert.equal(wide.length, 8 * 20 * 4);
+    const placed = containFit(20, 10, 8, 20);
+    assert.ok(placed.scale < 1);
+    assert.equal(placed.dw, 8);
+    assert.equal(placed.dh, 4);
+    const wideSpan = { width: 8, height: 20 };
+    assert.equal(readPixel(wide, wideSpan, 0, 0).a, 0);
+    assert.equal(readPixel(wide, wideSpan, placed.ox, placed.oy).a, 255);
+    assert.equal(readPixel(wide, wideSpan, placed.ox + placed.dw - 1, placed.oy + placed.dh - 1).a, 255);
+
+    const squareOnly = blitContain(src, 8, 4, 16);
+    assert.equal(squareOnly.length, 16 * 16 * 4);
+    const shown = compositePixelLayers([{ id: "ink", visible: true, pixels: fitted }], 16, 32);
+    assert.equal(shown.length, 16 * 32 * 4);
+    assert.deepEqual(readPixel(shown, span, fit.ox, fit.oy), red);
+    const skipped = compositePixelLayers([{ id: "ink", visible: true, pixels: squareOnly }], 16, 32);
+    assert.equal(readPixel(skipped, span, fit.ox, fit.oy).a, 0);
+    const other = createPixels(16, 32);
+    writePixel(other, span, 1, 1, { r: 0, g: 0, b: 255, a: 255 });
+    const kept = compositePixelLayers(
+      [
+        { id: "ink", visible: true, pixels: fitted },
+        { id: "other", visible: true, pixels: other },
+      ],
+      16,
+      32,
+    );
+    assert.deepEqual(readPixel(kept, span, 1, 1), { r: 0, g: 0, b: 255, a: 255 });
+    assert.deepEqual(readPixel(kept, span, fit.ox, fit.oy), red);
+  });
+
   it("keeps a transparent source cell transparent and does not enlarge it", () => {
     const src = solid(2, 2, { r: 0, g: 180, b: 20, a: 255 });
     src[3] = 0;
@@ -354,6 +503,35 @@ describe("pixel board", () => {
     assert.equal(readPixel(data, 2, 0, 0).r, 40);
     assert.ok(readPixel(ghost, 2, 0, 0).b > readPixel(ghost, 2, 0, 0).r);
     assert.equal(readPixel(ghost, 2, 1, 1).a, 0);
+  });
+
+  it("clears transparency edits without changing the picture", () => {
+    const data = createPixels(2);
+    writePixel(data, 2, 0, 0, { r: 40, g: 50, b: 60, a: 255 });
+    writePixel(data, 2, 1, 0, { r: 9, g: 8, b: 7, a: 255 });
+    writePixel(data, 2, 0, 1, { r: 1, g: 2, b: 3, a: 0 });
+    assert.equal(writeAlpha(data, 2, 0, 0, alphaByte(50)), true);
+    const before = new Uint8ClampedArray(data);
+    const cleared = clearTransparencyEdits(data);
+    assert.ok(cleared);
+    assert.deepEqual(readPixel(cleared!, 2, 0, 0), { r: 40, g: 50, b: 60, a: 255 });
+    assert.deepEqual(readPixel(cleared!, 2, 1, 0), { r: 9, g: 8, b: 7, a: 255 });
+    assert.deepEqual(readPixel(cleared!, 2, 0, 1), { r: 1, g: 2, b: 3, a: 0 });
+    assert.equal(readPixel(cleared!, 2, 1, 1).a, 0);
+    assert.deepEqual(Array.from(data), Array.from(before));
+    assert.equal(hasPartialAlpha(cleared!), false);
+    assert.equal(clearTransparencyEdits(cleared!), null);
+    let inkBefore = 0;
+    let inkAfter = 0;
+    for (let index = 3; index < before.length; index += 4) {
+      if ((before[index] ?? 0) > 0) inkBefore += 1;
+      if ((cleared![index] ?? 0) > 0) inkAfter += 1;
+      assert.equal(cleared![index - 3], before[index - 3]);
+      assert.equal(cleared![index - 2], before[index - 2]);
+      assert.equal(cleared![index - 1], before[index - 1]);
+      if ((before[index] ?? 0) === 0 || (before[index] ?? 0) === 255) assert.equal(cleared![index], before[index]);
+    }
+    assert.equal(inkAfter, inkBefore);
   });
 
   it("snaps a selection to whole pixels and keeps edits inside it", () => {
@@ -549,12 +727,16 @@ describe("pixel board", () => {
     writePixel(clear, 3, 1, 0, { r: 9, g: 9, b: 9, a: 0 });
     writePixel(clear, 3, 2, 0, { r: 1, g: 2, b: 3, a: 255 });
     writePixel(clear, 3, 0, 1, { r: 1, g: 2, b: 3, a: 80 });
-    const empty = magicWandMask(clear, 3, 0, 0);
-    assert.equal(empty && selectionHas(empty, 0, 0, 3), true);
-    assert.equal(empty && selectionHas(empty, 1, 0, 3), true);
-    assert.equal(empty && selectionHas(empty, 2, 0, 3), false);
-    assert.equal(empty && selectionHas(empty, 0, 1, 3), false);
-    assert.equal(readPixel(clear, 3, 0, 0).r, 4);
+    const beforeClear = new Uint8ClampedArray(clear);
+    assert.equal(magicWandMask(clear, 3, 0, 0), null);
+    assert.deepEqual(clear, beforeClear);
+    const alone = magicWandMask(clear, 3, 0, 1);
+    assert.equal(alone && selectionHas(alone, 0, 1, 3), true);
+    assert.equal(alone && selectionHas(alone, 0, 0, 3), false);
+    assert.equal(alone && selectionHas(alone, 2, 0, 3), false);
+    const edgeDot = magicWandMask(clear, 3, 2, 0);
+    assert.equal(edgeDot && selectionHas(edgeDot, 2, 0, 3), true);
+    assert.equal(edgeDot && selectionHas(edgeDot, 1, 0, 3), false);
     if (!region) return;
     const edited = new Uint8ClampedArray(data);
     clearSelection(edited, size, region, "rgba");
@@ -767,6 +949,40 @@ describe("pixel board", () => {
     assert.equal(moveTabOrder([{ id: "a" }], "a", "missing"), null);
   });
 
+  it("stores tabs in folders without copying them or nesting folders", () => {
+    const loose = normalizePixelTabs(["a", "b"], [], []);
+    assert.deepEqual(orderedPixelTabIds(loose.folders, loose.order), ["a", "b"]);
+    assert.equal(nextPixelFolderName([]), "新しいフォルダ");
+    assert.equal(nextPixelFolderName(["新しいフォルダ"]), "新しいフォルダ2");
+    const folder = { id: "f1", name: "袋", collapsed: false, tabIds: [] as string[] };
+    const into = movePixelTab([folder], loose.order, "b", { kind: "into", folderId: "f1" });
+    assert.ok(into);
+    assert.deepEqual(into.folders[0]?.tabIds, ["b"]);
+    assert.deepEqual(orderedPixelTabIds(into.folders, into.order), ["a", "b"]);
+    const beside = placeNewPixelTab(into.folders, into.order, "c", "b");
+    assert.deepEqual(beside.folders[0]?.tabIds, ["b", "c"]);
+    const out = movePixelTab(beside.folders, beside.order, "b", { kind: "before", id: "a" });
+    assert.ok(out);
+    assert.deepEqual(out.folders[0]?.tabIds, ["c"]);
+    assert.deepEqual(
+      out.order.map((slot) => slot.id),
+      ["b", "a", "f1"],
+    );
+    const other = { id: "f2", name: "別", collapsed: true, tabIds: [] as string[] };
+    const moved = movePixelTab([out.folders[0]!, other], [...out.order, { kind: "folder" as const, id: "f2" }], "c", { kind: "into", folderId: "f2" });
+    assert.deepEqual(moved?.folders.find((entry) => entry.id === "f2")?.tabIds, ["c"]);
+    assert.deepEqual(moved?.folders.find((entry) => entry.id === "f1")?.tabIds, []);
+    const reorder = movePixelTab(moved!.folders, moved!.order, "a", { kind: "before", id: "c" });
+    assert.deepEqual(reorder?.folders.find((entry) => entry.id === "f2")?.tabIds, ["a", "c"]);
+    const nested = movePixelTab(reorder!.folders, [{ kind: "tab", id: "b" }, { kind: "folder", id: "f2" }, { kind: "folder", id: "f1" }], "f1", { kind: "into", folderId: "f2" });
+    assert.deepEqual(nested?.order.map((slot) => slot.id), ["b", "f1", "f2"]);
+    assert.deepEqual(nested?.folders.find((folder) => folder.id === "f2")?.tabIds, ["a", "c"]);
+    const kept = normalizePixelTabs(["a", "b"], [{ id: "f1", name: "  ", collapsed: true, tabIds: ["gone", "b", "b"] }], []);
+    assert.equal(kept.folders[0]?.name, "新しいフォルダ");
+    assert.deepEqual(kept.folders[0]?.tabIds, ["b"]);
+    assert.deepEqual(orderedPixelTabIds(kept.folders, kept.order), ["b", "a"]);
+  });
+
   it("zooms around the cursor without leaving the allowed range", () => {
     assert.equal(clampZoom(0), 1);
     assert.equal(clampZoom(40), 32);
@@ -776,6 +992,27 @@ describe("pixel board", () => {
     const center = panAfterZoom(0, 100, 80, 40, 80, 100);
     assert.equal(center, 0);
     assert.equal(PIXEL_PRIMARY_CAP, 256);
+  });
+
+  it("mirrors only the view column and puts chrome on the side the user sees", () => {
+    assert.deepEqual(viewCellToLogical(0, 4, 8, false), { x: 0, y: 4 });
+    assert.deepEqual(viewCellToLogical(0, 4, 8, true), { x: 7, y: 4 });
+    assert.deepEqual(viewCellToLogical(7, 4, 8, true), { x: 0, y: 4 });
+    assert.deepEqual(viewCellToLogical(3, 1, 8, true), { x: 4, y: 1 });
+    assert.deepEqual(viewCellToLogical(viewCellToLogical(2, 5, 64, true).x, 5, 64, true), { x: 2, y: 5 });
+    assert.deepEqual(viewPointToLogical(0, 3, 8, true), { x: 8, y: 3 });
+    assert.deepEqual(viewPointToLogical(8, 3, 8, true), { x: 0, y: 3 });
+    assert.deepEqual(viewPointToLogical(3.5, 1, 8, true), { x: 4.5, y: 1 });
+    assert.equal(viewPointToLogical(viewPointToLogical(1.25, 2, 8, true).x, 2, 8, true).x, 1.25);
+    assert.equal(viewSpanLeft(1, 2, 8, false), 1);
+    assert.equal(viewSpanLeft(1, 2, 8, true), 5);
+    assert.equal(viewSpanLeft(viewSpanLeft(1, 2, 8, true), 2, 8, true), 1);
+    const source = createPixels(4);
+    writePixel(source, 4, 0, 1, { r: 9, g: 0, b: 0, a: 255 });
+    const exported = exportFrame(source, 4);
+    assert.equal(exported.rgba, source);
+    assert.equal(readPixel(exported.rgba, 4, 0, 1).r, 9);
+    assert.equal(readPixel(exported.rgba, 4, 3, 1).a, 0);
   });
 
   it("builds 14 even steps to white and black around the current color", () => {
@@ -861,7 +1098,7 @@ describe("pixel board", () => {
     writePixel(data, 6, 2, 2, { r: 10, g: 10, b: 10, a: 0 });
     writePixel(data, 6, 3, 3, { r: 0, g: 0, b: 40, a: 255 });
     assert.equal(applyPixelGradient(data, 6, 1, 1, 3, 3), true);
-    assert.deepEqual(readPixel(data, 6, 2, 2), { r: 0, g: 0, b: 20, a: 0 });
+    assert.deepEqual(readPixel(data, 6, 2, 2), { r: 0, g: 0, b: 20, a: 255 });
     writePixel(data, 6, 0, 4, { r: 255, g: 0, b: 0, a: 255 });
     writePixel(data, 6, 0, 5, { r: 0, g: 255, b: 0, a: 40 });
     assert.equal(applyPixelGradient(data, 6, 0, 4, 0, 5), false);
@@ -910,6 +1147,41 @@ describe("pixel board", () => {
     assert.deepEqual(readPixel(limited, 6, 3, 1), { r: 0, g: 0, b: 0, a: 255 });
     assert.deepEqual(readPixel(limited, 6, 0, 1), { r: 0, g: 0, b: 0, a: 255 });
     assert.deepEqual(readPixel(limited, 6, 4, 1), { r: 255, g: 0, b: 0, a: 255 });
+  });
+
+  it("fills clear cells between gradient ends and keeps ink alpha", () => {
+    const data = createPixels(10);
+    writePixel(data, 10, 1, 3, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(data, 10, 8, 3, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(data, 10, 4, 3, { r: 1, g: 2, b: 3, a: 80 });
+    writePixel(data, 10, 1, 4, { r: 9, g: 8, b: 7, a: 255 });
+    writePixel(data, 10, 9, 3, { r: 4, g: 5, b: 6, a: 255 });
+    assert.equal(applyPixelGradient(data, 10, 1, 3, 8, 3), true);
+    assert.deepEqual(readPixel(data, 10, 1, 3), { r: 255, g: 0, b: 0, a: 255 });
+    assert.deepEqual(readPixel(data, 10, 8, 3), { r: 0, g: 0, b: 255, a: 255 });
+    assert.deepEqual(readPixel(data, 10, 1, 4), { r: 9, g: 8, b: 7, a: 255 });
+    assert.deepEqual(readPixel(data, 10, 9, 3), { r: 4, g: 5, b: 6, a: 255 });
+    const span = 7;
+    let previous = 256;
+    for (let x = 2; x <= 7; x += 1) {
+      const pixel = readPixel(data, 10, x, 3);
+      const t = (x - 1) / span;
+      const mix = (from: number, to: number) => Math.max(0, Math.min(255, Math.round(from + (to - from) * t)));
+      assert.equal(pixel.r, mix(255, 0));
+      assert.equal(pixel.g, 0);
+      assert.equal(pixel.b, mix(0, 255));
+      assert.equal(pixel.a, x === 4 ? 80 : 255);
+      assert.ok(pixel.r < previous);
+      previous = pixel.r;
+    }
+    const kept = createPixels(8);
+    writePixel(kept, 8, 0, 1, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(kept, 8, 5, 1, { r: 0, g: 0, b: 255, a: 255 });
+    const only = { kind: "rect" as const, rect: { x: 2, y: 1, w: 1, h: 1 } };
+    assert.equal(applyPixelGradient(kept, 8, 0, 1, 5, 1, only), true);
+    assert.equal(readPixel(kept, 8, 2, 1).a, 255);
+    assert.equal(readPixel(kept, 8, 1, 1).a, 0);
+    assert.equal(readPixel(kept, 8, 3, 1).a, 0);
   });
 
   it("removes a diagonal jaggy without eating corners, stairs, or old pixels", () => {
@@ -1016,6 +1288,23 @@ describe("pixel board", () => {
     assert.deepEqual(messy.drops, ["clear", { r: 1, g: 2, b: 3 }]);
   });
 
+  it("keeps painted colors unique, oldest-first, and capped at 25", () => {
+    const red = { r: 200, g: 10, b: 10 };
+    const blue = { r: 10, g: 20, b: 200 };
+    let history: InkPick[] = rememberUsedColor([], red);
+    history = rememberUsedColor(history, blue);
+    history = rememberUsedColor(history, "clear");
+    history = rememberUsedColor(history, red);
+    assert.deepEqual(history, [red, blue]);
+    let many: InkPick[] = [];
+    for (let index = 0; index < 26; index += 1) many = rememberUsedColor(many, { r: index, g: 1, b: 2 });
+    assert.equal(many.length, 25);
+    assert.deepEqual(many[0], { r: 1, g: 1, b: 2 });
+    assert.deepEqual(many[24], { r: 25, g: 1, b: 2 });
+    const again = rememberUsedColor(many, { r: 25, g: 1, b: 2 });
+    assert.equal(again, many);
+  });
+
   it("mirrors a cell across a vertical, horizontal, or diagonal ruler", () => {
     const vertical = { x0: 5, y0: 0, x1: 5, y1: 10 };
     const horizontal = { x0: 0, y0: 5, x1: 10, y1: 5 };
@@ -1050,6 +1339,19 @@ describe("pixel board", () => {
     assert.ok(Math.abs(clipped.x1 - 5.5) < 1e-6);
     assert.equal(Math.min(clipped.y0, clipped.y1), 0);
     assert.equal(Math.max(clipped.y0, clipped.y1), 16);
+    assert.equal(symmetryGuidePath(vertical, 16), `M${clipped.x0} ${clipped.y0}L${clipped.x1} ${clipped.y1}`);
+    const flat = clipAxisLine(horizontal, 16);
+    assert.ok(flat);
+    assert.equal(symmetryGuidePath(horizontal, 16), `M${flat.x0} ${flat.y0}L${flat.x1} ${flat.y1}`);
+    assert.ok(Math.abs(flat.y0 - 5.5) < 1e-6 && Math.abs(flat.y1 - 5.5) < 1e-6);
+    const slant = clipAxisLine(diagonal, 16);
+    assert.ok(slant);
+    const guide = symmetryGuidePath(diagonal, 16);
+    assert.equal(guide, `M${slant.x0} ${slant.y0}L${slant.x1} ${slant.y1}`);
+    assert.equal(guide.split("L").length, 2);
+    const obliqueGuide = symmetryGuidePath(oblique, 16);
+    assert.equal(obliqueGuide.split("L").length, 2);
+    assert.equal(symmetryGuidePath({ x0: 4, y0: 4, x1: 4, y1: 4 }, 16), "");
   });
 
   it("stamps a stroke once on each side and clips each side to the selection", () => {
@@ -1147,6 +1449,112 @@ describe("pixel board", () => {
     writePixel(erased, size, 2, 2, ink);
     assert.equal(paintEllipse(erased, size, 2, 2, 2, 2, { mode: "rgba", color: PIXEL_CLEAR }, null), 1);
     assert.equal(readPixel(erased, size, 2, 2).a, 0);
+  });
+
+  it("fills the same ellipse and paints rectangle edges or solids without holes", () => {
+    const setOf = (points: { x: number; y: number }[]) => new Set(points.map((point) => `${point.x},${point.y}`));
+    const outline = ellipseOutline(0, 0, 16, 16);
+    const disk = ellipseFill(0, 0, 16, 16);
+    const diskOn = setOf(disk);
+    for (const point of outline) assert.equal(diskOn.has(`${point.x},${point.y}`), true);
+    assert.equal(diskOn.has("8,8"), true);
+    assert.equal(diskOn.has("0,0"), false);
+    assert.equal(setOf(ellipseFill(16, 16, 0, 0)).size, diskOn.size);
+    for (let y = 0; y <= 16; y += 1) assert.equal(disk.some((point) => point.y === y), true);
+    const wide = ellipseFill(0, 2, 16, 6);
+    assert.equal(setOf(wide).has("8,4"), true);
+    for (let y = 2; y <= 6; y += 1) assert.equal(wide.some((point) => point.y === y), true);
+    assert.deepEqual(setOf(ellipseFill(1, 2, 5, 2)), setOf(ellipseOutline(1, 2, 5, 2)));
+    for (let w = 0; w <= 18; w += 1) {
+      for (let h = 0; h <= 12; h += 1) {
+        const rim = ellipseOutline(1, 3, 1 + w, 3 + h);
+        const fill = ellipseFill(1, 3, 1 + w, 3 + h);
+        const filled = setOf(fill);
+        for (const point of rim) assert.equal(filled.has(`${point.x},${point.y}`), true);
+        const top = Math.min(...rim.map((point) => point.y));
+        const bottom = Math.max(...rim.map((point) => point.y));
+        for (let y = top; y <= bottom; y += 1) {
+          const row = fill.filter((point) => point.y === y).map((point) => point.x);
+          assert.ok(row.length > 0);
+          const min = Math.min(...row);
+          const max = Math.max(...row);
+          assert.equal(new Set(row).size, max - min + 1);
+        }
+      }
+    }
+    const edge = rectOutline(0, 0, 4, 3);
+    const edgeOn = setOf(edge);
+    assert.equal(edge.length, 5 * 2 + 2 * 2);
+    assert.equal(edgeOn.has("1,1"), false);
+    assert.equal(edgeOn.has("0,0"), true);
+    assert.equal(edgeOn.has("4,3"), true);
+    assert.deepEqual(setOf(rectOutline(4, 3, 0, 0)), edgeOn);
+    assert.deepEqual(rectOutline(2, 2, 2, 5).map((point) => point.y), [2, 3, 4, 5]);
+    const solid = rectFill(0, 0, 4, 3);
+    assert.equal(solid.length, 5 * 4);
+    assert.equal(setOf(solid).has("1,1"), true);
+    assert.equal(setOf(rectFill(4, 3, 0, 0)).size, solid.length);
+    const ink = { r: 10, g: 20, b: 30, a: 255 };
+    const size = 18;
+    const filled = createPixels(size);
+    const painted = paintShape(filled, size, 0, 0, 16, 16, { mode: "rgba", color: ink }, null, "ellipseFill");
+    assert.equal(painted, disk.length);
+    assert.equal(readPixel(filled, size, 8, 8).a, 255);
+    assert.equal(readPixel(filled, size, 0, 0).a, 0);
+    const box = createPixels(size);
+    assert.equal(paintShape(box, size, 1, 1, 5, 4, { mode: "rgba", color: ink }, null, "rect"), 14);
+    assert.equal(readPixel(box, size, 2, 2).a, 0);
+    assert.equal(readPixel(box, size, 1, 1).r, 10);
+    const block = createPixels(size);
+    assert.equal(paintShape(block, size, 1, 1, 5, 4, { mode: "rgba", color: ink }, null, "rectFill"), 20);
+    assert.equal(readPixel(block, size, 2, 2).a, 255);
+    assert.equal(readPixel(block, size, 6, 2).a, 0);
+    const clipped = createPixels(size);
+    const selection = { kind: "rect" as const, rect: { x: 0, y: 0, w: 2, h: 18 } };
+    paintShape(clipped, size, 0, 0, 5, 3, { mode: "rgba", color: ink }, selection, "rectFill");
+    assert.equal(readPixel(clipped, size, 0, 0).a, 255);
+    assert.equal(readPixel(clipped, size, 3, 1).a, 0);
+    const alpha = createPixels(size);
+    writePixel(alpha, size, 2, 2, { r: 9, g: 8, b: 7, a: 200 });
+    assert.equal(paintShape(alpha, size, 1, 1, 4, 4, { mode: "alpha", alpha: 40 }, null, "rectFill"), 1);
+    assert.deepEqual(readPixel(alpha, size, 2, 2), { r: 9, g: 8, b: 7, a: 40 });
+    assert.equal(readPixel(alpha, size, 1, 1).a, 0);
+  });
+
+  it("paints an inclusive straight line and leaves the other shapes alone", () => {
+    const setOf = (points: { x: number; y: number }[]) => points.map((point) => `${point.x},${point.y}`);
+    const horizontal = shapeCells("line", 1, 4, 8, 4);
+    assert.deepEqual(setOf(horizontal), ["1,4", "2,4", "3,4", "4,4", "5,4", "6,4", "7,4", "8,4"]);
+    assert.deepEqual(setOf(shapeCells("line", 3, 6, 3, 1)), ["3,6", "3,5", "3,4", "3,3", "3,2", "3,1"]);
+    assert.deepEqual(shapeCells("line", 2, 2, 2, 2), [{ x: 2, y: 2 }]);
+    const diagonal = shapeCells("line", 0, 0, 7, 3);
+    assert.deepEqual(diagonal, bresenham(0, 0, 7, 3));
+    assert.equal(diagonal[0]?.x, 0);
+    assert.equal(diagonal.at(-1)?.y, 3);
+    for (let index = 1; index < diagonal.length; index += 1) assert.equal(chebyshev(diagonal[index - 1]!, diagonal[index]!), 1);
+    const long = shapeCells("line", 0, 63, 63, 0);
+    assert.equal(long.length > 63, true);
+    for (let index = 1; index < long.length; index += 1) assert.equal(chebyshev(long[index - 1]!, long[index]!), 1);
+    const ink = { r: 10, g: 20, b: 30, a: 255 };
+    const size = 12;
+    const data = createPixels(size);
+    assert.equal(paintShape(data, size, 0, 4, 11, 4, { mode: "rgba", color: ink }, null, "line"), 12);
+    assert.equal(readPixel(data, size, 11, 4).r, 10);
+    assert.equal(readPixel(data, size, 0, 5).a, 0);
+    const clipped = createPixels(size);
+    paintShape(clipped, size, 0, 0, 8, 0, { mode: "rgba", color: ink }, { kind: "rect", rect: { x: 0, y: 0, w: 3, h: 1 } }, "line");
+    assert.equal(readPixel(clipped, size, 2, 0).a, 255);
+    assert.equal(readPixel(clipped, size, 3, 0).a, 0);
+    const alpha = createPixels(size);
+    writePixel(alpha, size, 2, 2, { r: 9, g: 8, b: 7, a: 200 });
+    assert.equal(paintShape(alpha, size, 1, 2, 4, 2, { mode: "alpha", alpha: 40 }, null, "line"), 1);
+    assert.deepEqual(readPixel(alpha, size, 2, 2), { r: 9, g: 8, b: 7, a: 40 });
+    assert.equal(readPixel(alpha, size, 1, 2).a, 0);
+    writePixel(data, size, 1, 4, ink);
+    assert.equal(paintShape(data, size, 1, 4, 1, 4, { mode: "rgba", color: PIXEL_CLEAR }, null, "line"), 1);
+    assert.equal(readPixel(data, size, 1, 4).a, 0);
+    assert.equal(readPixel(data, size, 2, 4).r, 10);
+    assert.deepEqual(shapeCells("ellipse", 0, 0, 4, 4), ellipseOutline(0, 0, 4, 4));
   });
 
   it("flips a selection horizontally without touching the outside", () => {
@@ -1334,6 +1742,262 @@ describe("pixel board", () => {
     assert.deepEqual([...canvas], before);
   });
 
+  it("keeps right angles exact and rotates free angles in existing colors", () => {
+    assert.equal(dotWarpScale(8, 8), 8);
+    assert.equal(dotWarpScale(128, 64), 8);
+    assert.equal(dotWarpScale(200, 10), 4);
+    assert.equal(dotWarpScale(256, 256), 4);
+    assert.equal(dotWarpScale(600, 600), 1);
+    const size = 16;
+    const canvas = createPixels(size);
+    writePixel(canvas, size, 0, 0, { r: 1, g: 0, b: 0, a: 255 });
+    writePixel(canvas, size, 1, 0, { r: 2, g: 0, b: 0, a: 255 });
+    writePixel(canvas, size, 0, 1, { r: 3, g: 0, b: 0, a: 128 });
+    writePixel(canvas, size, 1, 1, { r: 0, g: 0, b: 0, a: 0 });
+    const clearAt = (1 * size + 1) * 4;
+    canvas[clearAt] = 8;
+    canvas[clearAt + 1] = 8;
+    canvas[clearAt + 2] = 8;
+    writePixel(canvas, size, 15, 15, { r: 9, g: 9, b: 9, a: 255 });
+    for (let x = 4; x <= 11; x += 1) writePixel(canvas, size, x, 8, { r: 255, g: 0, b: 0, a: 255 });
+    const before = [...canvas];
+    const clip = copyPixelSelection(canvas, size, { kind: "rect", rect: { x: 0, y: 0, w: 2, h: 2 } });
+    assert.ok(clip);
+    const right = { cx: 1, cy: 1, scaleX: 1, scaleY: 1, degrees: 90, filter: "dot" as const };
+    const turned = warpPixels(canvas, size, clip, 0, 0, right);
+    const nearest = warpPixels(canvas, size, clip, 0, 0, { ...right, filter: "nearest" });
+    assert.deepEqual([...turned.data], [...nearest.data]);
+    assert.deepEqual(readPixel(turned.data, size, 0, 0), { r: 3, g: 0, b: 0, a: 128 });
+    assert.deepEqual(readPixel(turned.data, size, 15, 15), { r: 9, g: 9, b: 9, a: 255 });
+    const grown = warpPixels(canvas, size, clip, 0, 0, { cx: 1, cy: 1, scaleX: 2, scaleY: 2, degrees: 0, filter: "dot" });
+    const grownNear = warpPixels(canvas, size, clip, 0, 0, { cx: 1, cy: 1, scaleX: 2, scaleY: 2, degrees: 0, filter: "nearest" });
+    assert.deepEqual([...grown.data], [...grownNear.data]);
+    const line = copyPixelSelection(canvas, size, { kind: "rect", rect: { x: 4, y: 8, w: 8, h: 1 } });
+    assert.ok(line);
+    const spin = { cx: 8, cy: 8.5, scaleX: 1, scaleY: 1, degrees: 45, filter: "dot" as const };
+    const dotted = warpPixels(canvas, size, line, 4, 8, spin, null, { quality: "final" });
+    const preview = warpPixels(canvas, size, line, 4, 8, spin, null, { quality: "preview" });
+    const again = warpPixels(canvas, size, line, 4, 8, spin, null, { quality: "final" });
+    assert.deepEqual([...dotted.data], [...again.data]);
+    assert.deepEqual([...canvas], before);
+    const seen = new Set<string>();
+    let opaque = 0;
+    const mask = new Uint8Array(size * size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(dotted.data, size, x, y);
+        const source = readPixel(canvas, size, x, y);
+        if (x === 15 && y === 15) {
+          assert.deepEqual(pixel, { r: 9, g: 9, b: 9, a: 255 });
+          continue;
+        }
+        const onLine = y === 8 && x >= 4 && x <= 11;
+        if (!onLine && pixel.r === source.r && pixel.g === source.g && pixel.b === source.b && pixel.a === source.a) continue;
+        if (pixel.a === 0) {
+          assert.equal(pixel.r, 0);
+          assert.equal(pixel.g, 0);
+          assert.equal(pixel.b, 0);
+          continue;
+        }
+        seen.add(`${pixel.r},${pixel.g},${pixel.b},${pixel.a}`);
+        opaque += 1;
+        mask[y * size + x] = 1;
+      }
+    }
+    assert.deepEqual([...seen], ["255,0,0,255"]);
+    assert.ok(opaque >= 8);
+    let start = -1;
+    for (let index = 0; index < mask.length; index += 1) {
+      if (mask[index] === 1) {
+        start = index;
+        break;
+      }
+    }
+    assert.ok(start >= 0);
+    const queue = [start];
+    const visited = new Uint8Array(size * size);
+    visited[start] = 1;
+    let reached = 0;
+    while (queue.length > 0) {
+      const index = queue.pop() ?? 0;
+      reached += 1;
+      const x = index % size;
+      const y = Math.floor(index / size);
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          const ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+          const next = ny * size + nx;
+          if (mask[next] !== 1 || visited[next] === 1) continue;
+          visited[next] = 1;
+          queue.push(next);
+        }
+      }
+    }
+    assert.equal(reached, opaque);
+    let previewOpaque = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(preview.data, size, x, y);
+        const source = readPixel(canvas, size, x, y);
+        if (x === 15 && y === 15) continue;
+        const onLine = y === 8 && x >= 4 && x <= 11;
+        if (!onLine && pixel.r === source.r && pixel.g === source.g && pixel.b === source.b && pixel.a === source.a) continue;
+        if (pixel.a === 0) continue;
+        assert.deepEqual(pixel, { r: 255, g: 0, b: 0, a: 255 });
+        previewOpaque += 1;
+      }
+    }
+    assert.ok(Math.abs(previewOpaque - opaque) <= 4);
+    const angled = warpPixels(canvas, size, clip, 0, 0, { cx: 1, cy: 1, scaleX: 1, scaleY: 1, degrees: 30, filter: "dot" });
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        if ((x === 15 && y === 15) || (y === 8 && x >= 4 && x <= 11)) continue;
+        const pixel = readPixel(angled.data, size, x, y);
+        if (pixel.a === 0) {
+          const source = readPixel(canvas, size, x, y);
+          const cleared = pixel.r === 0 && pixel.g === 0 && pixel.b === 0;
+          const untouched = pixel.r === source.r && pixel.g === source.g && pixel.b === source.b;
+          assert.ok(cleared || untouched);
+          continue;
+        }
+        assert.ok(pixel.a === 255 || pixel.a === 128);
+        assert.notEqual(`${pixel.r},${pixel.g},${pixel.b}`, "8,8,8");
+      }
+    }
+    const blue = createPixels(size);
+    for (let y = 6; y < 10; y += 1) {
+      for (let x = 6; x < 10; x += 1) writePixel(blue, size, x, y, { r: 0, g: 0, b: 255, a: 200 });
+    }
+    const block = copyPixelSelection(blue, size, { kind: "rect", rect: { x: 6, y: 6, w: 4, h: 4 } });
+    assert.ok(block);
+    const blueBefore = [...blue];
+    const snapped = warpPixels(blue, size, block, 6, 6, { cx: 8, cy: 8, scaleX: 1, scaleY: 1, degrees: 20, filter: "dot" }, null, {
+      palette: [{ r: 255, g: 0, b: 0 }, null, null, null],
+    });
+    let snappedCount = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(snapped.data, size, x, y);
+        if (pixel.a === 0) continue;
+        assert.deepEqual(pixel, { r: 255, g: 0, b: 0, a: 200 });
+        snappedCount += 1;
+      }
+    }
+    assert.ok(snappedCount > 0);
+    const shrunk = warpPixels(blue, size, block, 6, 6, { cx: 8, cy: 8, scaleX: 0.5, scaleY: 0.5, degrees: 0, filter: "dot" });
+    let shrinkCount = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(shrunk.data, size, x, y);
+        if (pixel.a === 0) continue;
+        assert.deepEqual(pixel, { r: 0, g: 0, b: 255, a: 200 });
+        shrinkCount += 1;
+      }
+    }
+    assert.ok(shrinkCount > 0 && shrinkCount < 16);
+    const enlarged = warpPixels(blue, size, block, 6, 6, { cx: 8, cy: 8, scaleX: 1.5, scaleY: 1.5, degrees: 0, filter: "dot" });
+    let growCount = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(enlarged.data, size, x, y);
+        if (pixel.a === 0) continue;
+        assert.deepEqual(pixel, { r: 0, g: 0, b: 255, a: 200 });
+        growCount += 1;
+      }
+    }
+    assert.ok(growCount > 16);
+    const row = createPixels(size);
+    const red = { r: 219, g: 36, b: 36, a: 255 };
+    for (let x = 6; x <= 9; x += 1) writePixel(row, size, x, 8, red);
+    writePixel(row, size, 2, 2, { r: 1, g: 2, b: 3, a: 255 });
+    const rowSelect = { kind: "rect" as const, rect: { x: 6, y: 8, w: 4, h: 1 } };
+    const rowClip = copyPixelSelection(row, size, rowSelect);
+    assert.ok(rowClip);
+    const turnedWarp = { cx: 8, cy: 8.5, scaleX: 1, scaleY: 1, degrees: 90, filter: "nearest" as const };
+    const fenced = warpPixels(row, size, rowClip, 6, 8, turnedWarp, rowSelect);
+    const floating = warpPixels(row, size, rowClip, 6, 8, turnedWarp, null);
+    const opaqueAt = (data: Uint8ClampedArray) => {
+      const cells: string[] = [];
+      for (let y = 0; y < size; y += 1) {
+        for (let x = 0; x < size; x += 1) {
+          if (readPixel(data, size, x, y).a > 0 && !(x === 2 && y === 2)) cells.push(`${x},${y}`);
+        }
+      }
+      return cells;
+    };
+    assert.ok(opaqueAt(fenced.data).every((cell) => cell.endsWith(",8")));
+    const freeCells = opaqueAt(floating.data);
+    assert.ok(freeCells.some((cell) => !cell.endsWith(",8")));
+    assert.equal(readPixel(row, size, 2, 2).r, 1);
+    assert.equal(readPixel(floating.data, size, 2, 2).r, 1);
+    assert.ok(floating.selection);
+    const turnedBox = floating.selection.kind === "rect" ? floating.selection.rect : floating.selection.bounds;
+    assert.ok(turnedBox.y < 8 || turnedBox.y + turnedBox.h > 9);
+    const grownWarp = { cx: 5, cy: 5, scaleX: 3, scaleY: 3, degrees: 0, filter: "nearest" as const };
+    const patch = createPixels(size);
+    writePixel(patch, size, 4, 4, { r: 0, g: 0, b: 255, a: 200 });
+    writePixel(patch, size, 5, 4, { r: 0, g: 0, b: 255, a: 200 });
+    writePixel(patch, size, 4, 5, { r: 0, g: 0, b: 255, a: 200 });
+    writePixel(patch, size, 5, 5, { r: 0, g: 0, b: 255, a: 200 });
+    const grownClip = copyPixelSelection(patch, size, { kind: "rect", rect: { x: 4, y: 4, w: 2, h: 2 } });
+    assert.ok(grownClip);
+    const outside = warpPixels(patch, size, grownClip, 4, 4, grownWarp, null);
+    let outsideCount = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const pixel = readPixel(outside.data, size, x, y);
+        if (pixel.a === 0) continue;
+        if (x < 4 || y < 4 || x > 5 || y > 5) outsideCount += 1;
+      }
+    }
+    assert.ok(outsideCount > 0);
+    assert.equal(readPixel(patch, size, 4, 4).b, 255);
+    const edge = createPixels(size);
+    writePixel(edge, size, 15, 8, red);
+    const edgeClip = copyPixelSelection(edge, size, { kind: "rect", rect: { x: 15, y: 8, w: 1, h: 1 } });
+    assert.ok(edgeClip);
+    const spilled = warpPixels(edge, size, edgeClip, 15, 8, { cx: 15.5, cy: 8.5, scaleX: 4, scaleY: 4, degrees: 0, filter: "nearest" }, null);
+    assert.equal(spilled.data.length, size * size * 4);
+    const shrunkAgain = warpPixels(patch, size, grownClip, 4, 4, { cx: 5, cy: 5, scaleX: 0.5, scaleY: 0.5, degrees: 0, filter: "nearest" });
+    let leftover = 0;
+    for (let y = 4; y <= 5; y += 1) {
+      for (let x = 4; x <= 5; x += 1) {
+        if (readPixel(shrunkAgain.data, size, x, y).a > 0) leftover += 1;
+      }
+    }
+    assert.ok(leftover < 4);
+    const diagonal = createPixels(size);
+    for (let i = 2; i < 12; i += 1) writePixel(diagonal, size, i, i, { r: 20, g: 30, b: 40, a: 255 });
+    const diagClip = copyPixelSelection(diagonal, size, { kind: "rect", rect: { x: 2, y: 2, w: 10, h: 10 } });
+    assert.ok(diagClip);
+    const diagBefore = [...diagonal];
+    const diagWarp = { cx: 7, cy: 7, scaleX: 1, scaleY: 1, degrees: 20, filter: "dot" as const };
+    const diagDot = warpPixels(diagonal, size, diagClip, 2, 2, diagWarp);
+    const diagNear = warpPixels(diagonal, size, diagClip, 2, 2, { ...diagWarp, filter: "nearest" });
+    let nearCount = 0;
+    let dotCount = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const dotPixel = readPixel(diagDot.data, size, x, y);
+        const nearPixel = readPixel(diagNear.data, size, x, y);
+        if (nearPixel.a > 0) {
+          nearCount += 1;
+          assert.deepEqual(dotPixel, nearPixel);
+        }
+        if (dotPixel.a === 0) continue;
+        dotCount += 1;
+        assert.deepEqual(dotPixel, { r: 20, g: 30, b: 40, a: 255 });
+      }
+    }
+    assert.ok(dotCount > nearCount);
+    assert.deepEqual([...diagonal], diagBefore);
+    assert.deepEqual([...blue], blueBefore);
+    assert.deepEqual([...canvas], before);
+  });
+
   it("keeps corner scales locked and parks rotate handles outside the corners", () => {
     const clip = { w: 10, h: 6, rgba: new Uint8ClampedArray(0), mask: new Uint8Array(0) };
     const warp = { cx: 20, cy: 15, scaleX: 2, scaleY: 1, degrees: 0, filter: "nearest" as const };
@@ -1353,6 +2017,18 @@ describe("pixel board", () => {
       const box = Math.hypot(corner.x - warp.cx, corner.y - warp.cy);
       assert.ok(out > box);
     });
+    const edge = { cx: 2, cy: 2, scaleX: 1, scaleY: 1, degrees: 0, filter: "nearest" as const };
+    const boxClip = { w: 4, h: 4, rgba: new Uint8ClampedArray(0), mask: new Uint8Array(0) };
+    assert.equal(warpHandleAtPoint({ x: -0.4, y: 2 }, 0.5, 2, boxClip, edge), "w");
+    assert.equal(warpHandleAtPoint({ x: 4.4, y: 2 }, 0.5, 2, boxClip, edge), "e");
+    assert.equal(warpHandleAtPoint({ x: 2, y: -0.4 }, 0.5, 2, boxClip, edge), "n");
+    assert.equal(warpHandleAtPoint({ x: 2, y: 4.4 }, 0.5, 2, boxClip, edge), "s");
+    assert.equal(warpHandleAtPoint({ x: 2, y: 2 }, 0.5, 2, boxClip, edge), "move");
+    const spin = warpRotateHandles(boxClip, edge, 2)[0];
+    assert.ok(spin);
+    assert.ok(spin.x < 0 && spin.y < 0);
+    assert.equal(warpHandleAtPoint(spin, 0.5, 2, boxClip, edge), "rotate");
+    assert.equal(warpHandleAtPoint({ x: -8, y: -8 }, 0.5, 2, boxClip, edge), null);
   });
 
   it("resizes the canvas without resampling and keeps the odd pixel on the end edge", () => {
@@ -1369,6 +2045,14 @@ describe("pixel board", () => {
     assert.equal(clampCanvasEdge(0), null);
     assert.equal(clampCanvasEdge(1.5), null);
     assert.equal(clampCanvasEdge(256), 256);
+    assert.equal(clampCanvasEdge(512), 512);
+    assert.equal(clampCanvasEdge(513), null);
+    assert.equal(PIXEL_CANVAS_LIMIT, 128);
+    assert.deepEqual(canvasSizeChoices(64), [16, 32, 48, 64, 80, 96, 112, 128]);
+    assert.equal(canvasSizeChoices(64).includes(256), false);
+    assert.equal(canvasSizeChoices(256).includes(256), true);
+    assert.equal(canvasSizeChoices(256).includes(512), false);
+    assert.equal(canvasSizeChoices(20).includes(20), true);
     const grown = resizePixelCanvas(canvas, oldW, oldH, 7, 2, 1, 0);
     assert.equal(grown.length, 7 * 2 * 4);
     assert.deepEqual(readPixel(grown, { width: 7, height: 2 }, 1, 0), { r: 1, g: 2, b: 3, a: 128 });
@@ -1559,6 +2243,23 @@ describe("pixel layers", () => {
     assert.deepEqual(readPixel(dest, size, 2, 0), { r: 0, g: 0, b: 255, a: 255 });
   });
 
+  it("keeps a pasted clip that lands outside the copy selection", () => {
+    const size = 6;
+    const source = createPixels(size);
+    writePixel(source, size, 1, 1, { r: 9, g: 1, b: 2, a: 255 });
+    writePixel(source, size, 2, 1, { r: 9, g: 3, b: 4, a: 255 });
+    const copied = { kind: "rect" as const, rect: { x: 1, y: 1, w: 2, h: 1 } };
+    const clip = copyPixelSelection(source, size, copied);
+    assert.ok(clip);
+    const dest = createPixels(size);
+    writePixel(dest, size, 0, 0, { r: 1, g: 1, b: 1, a: 255 });
+    stampPixelClip(dest, size, clip, 4, 4);
+    assert.deepEqual(readPixel(dest, size, 0, 0), { r: 1, g: 1, b: 1, a: 255 });
+    assert.deepEqual(readPixel(dest, size, 4, 4), { r: 9, g: 1, b: 2, a: 255 });
+    assert.deepEqual(readPixel(dest, size, 5, 4), { r: 9, g: 3, b: 4, a: 255 });
+    assert.deepEqual(readPixel(source, size, 1, 1), { r: 9, g: 1, b: 2, a: 255 });
+  });
+
   it("keeps a flood and a gradient inside an irregular selection", () => {
     const size = 4;
     const data = createPixels(size);
@@ -1614,6 +2315,982 @@ describe("pixel layers", () => {
     assert.equal(off.rest.pixels[at], 255);
     assert.equal(off.rest.pixels[at + 3], 255);
     assert.deepEqual(readPixel(base, size, 2, 0), { r: 0, g: 0, b: 255, a: 255 });
+  });
+
+  it("copies a layer under the source without sharing pixels, rest, or markers", () => {
+    const size = 2;
+    const top = createPixels(size);
+    const mid = createPixels(size);
+    const low = createPixels(size);
+    writePixel(mid, size, 0, 0, { r: 10, g: 20, b: 30, a: 255 });
+    const restPixels = new Uint8ClampedArray([1, 2, 3, 4]);
+    const layers = [
+      { id: "top", name: "上", visible: true, opacity: 100, kind: "pixel" as const, x: 0, y: 0, imgW: size, imgH: size, pixels: top, png: "keep", rest: null, restPng: "", picks: undefined },
+      {
+        id: "mid",
+        name: "本体",
+        visible: false,
+        opacity: 40,
+        kind: "pixel" as const,
+        x: 0,
+        y: 0,
+        imgW: size,
+        imgH: size,
+        pixels: mid,
+        png: "cached",
+        rest: { x: -1, y: 2, width: 1, height: 1, pixels: restPixels },
+        restPng: "rest-cached",
+        picks: [{ id: 3, kind: "push", pace: "steady", u: 0.2, v: 0.4, radius: 1, angle: 1.2, span: 0.3, cells: [{ x: 1, y: 0 }], arrows: [{ id: 1, u: 0.1, v: 0.2, angle: 0.5, span: 0.2 }] }],
+      },
+      { id: "low", name: "下", visible: true, opacity: 100, kind: "image" as const, x: 4, y: 5, imgW: size, imgH: size, pixels: low, png: "", rest: null, restPng: "", picks: undefined },
+    ];
+    assert.equal(duplicateLayerBelow(layers, "missing", "new"), null);
+    assert.equal(duplicateLayerBelow(layers, "mid", "mid"), null);
+    const placed = duplicateLayerBelow(layers, "mid", "copy");
+    assert.ok(placed);
+    assert.deepEqual(placed.layers.map((layer) => layer.id), ["top", "mid", "copy", "low"]);
+    const source = placed.layers[1]!;
+    const copy = placed.layers[2]!;
+    assert.equal(copy.id, "copy");
+    assert.equal(copy.name, "本体");
+    assert.equal(copy.visible, false);
+    assert.equal(copy.opacity, 40);
+    assert.equal(copy.kind, "pixel");
+    assert.equal(source.pixels, mid);
+    assert.notEqual(copy.pixels, mid);
+    assert.deepEqual([...copy.pixels], [...mid]);
+    assert.equal(source.png, "cached");
+    assert.equal(copy.png, "");
+    assert.ok(copy.rest);
+    assert.notEqual(copy.rest.pixels, restPixels);
+    assert.deepEqual([...copy.rest.pixels], [...restPixels]);
+    assert.equal(copy.rest.x, -1);
+    assert.notEqual(copy.picks, source.picks);
+    assert.notEqual(copy.picks?.[0], source.picks?.[0]);
+    assert.notEqual(copy.picks?.[0]?.cells, source.picks?.[0]?.cells);
+    assert.deepEqual(copy.picks?.[0]?.cells, [{ x: 1, y: 0 }]);
+    copy.pixels[0] = 99;
+    copy.rest.pixels[0] = 77;
+    copy.picks?.[0]?.cells.push({ x: 0, y: 1 });
+    assert.equal(mid[0], 10);
+    assert.equal(restPixels[0], 1);
+    assert.deepEqual(source.picks?.[0]?.cells, [{ x: 1, y: 0 }]);
+    assert.equal(layers.length, 3);
+    const last = duplicateLayerBelow(placed.layers, "low", "guide");
+    assert.deepEqual(last?.layers.map((layer) => layer.id), ["top", "mid", "copy", "low", "guide"]);
+    assert.equal(last?.layers[4]?.kind, "image");
+    assert.equal(last?.layers[4]?.x, 4);
+    assert.notEqual(last?.layers[4]?.pixels, low);
+    const shown = createPixels(size);
+    writePixel(shown, size, 1, 1, { r: 10, g: 20, b: 30, a: 255 });
+    const single = [{ id: "only", name: "本体", visible: true, opacity: 100, kind: "pixel" as const, x: 0, y: 0, imgW: size, imgH: size, pixels: shown, png: "", rest: null, restPng: "" }];
+    const before = compositePixelLayers(single, size, size);
+    const duplicated = duplicateLayerBelow(single, "only", "twin");
+    assert.ok(duplicated);
+    const after = compositePixelLayers(duplicated.layers, size, size);
+    assert.deepEqual([...before], [...after]);
+    assert.equal(single.length, 1);
+  });
+
+  it("draws a 1px outline outside opaque pixels and leaves the source alone", () => {
+    const width = 5;
+    const height = 5;
+    const source = createPixels(width, height);
+    writePixel(source, { width, height }, 2, 2, { r: 9, g: 8, b: 7, a: 200 });
+    writePixel(source, { width, height }, 3, 2, { r: 1, g: 2, b: 3, a: 255 });
+    source[0] = 4;
+    source[1] = 5;
+    source[2] = 6;
+    source[3] = 0;
+    const before = new Uint8ClampedArray(source);
+    const ink = { r: 11, g: 22, b: 33 };
+    const four = pixelOutline(source, width, height, ink, 4);
+    assert.deepEqual([...source], [...before]);
+    assert.notEqual(four, source);
+    assert.equal(readPixel(four, { width, height }, 2, 2).a, 0);
+    assert.equal(readPixel(four, { width, height }, 3, 2).a, 0);
+    for (const [x, y] of [
+      [2, 1],
+      [2, 3],
+      [1, 2],
+      [3, 1],
+      [3, 3],
+      [4, 2],
+    ] as const) {
+      assert.deepEqual(readPixel(four, { width, height }, x, y), { r: 11, g: 22, b: 33, a: 255 });
+    }
+    assert.equal(readPixel(four, { width, height }, 1, 1).a, 0);
+    assert.equal(readPixel(four, { width, height }, 4, 1).a, 0);
+    assert.equal(readPixel(four, { width, height }, 2, 0).a, 0);
+    assert.equal(readPixel(four, { width, height }, 0, 0).a, 0);
+    const eight = pixelOutline(source, width, height, ink, 8);
+    assert.deepEqual([...source], [...before]);
+    assert.deepEqual(readPixel(eight, { width, height }, 1, 1), { r: 11, g: 22, b: 33, a: 255 });
+    assert.deepEqual(readPixel(eight, { width, height }, 4, 1), { r: 11, g: 22, b: 33, a: 255 });
+    assert.equal(readPixel(eight, { width, height }, 0, 0).a, 0);
+    assert.equal(readPixel(eight, { width, height }, 2, 2).a, 0);
+    assert.deepEqual([...pixelOutline(source, width, height, ink, 4)], [...four]);
+    const hole = createPixels(3);
+    for (let y = 0; y < 3; y += 1) {
+      for (let x = 0; x < 3; x += 1) {
+        if (x === 1 && y === 1) continue;
+        writePixel(hole, 3, x, y, { r: 9, g: 0, b: 0, a: 255 });
+      }
+    }
+    const ring = pixelOutline(hole, 3, 3, { r: 0, g: 0, b: 0 }, 4);
+    assert.deepEqual(readPixel(ring, 3, 1, 1), { r: 0, g: 0, b: 0, a: 255 });
+    assert.equal(readPixel(hole, 3, 1, 1).a, 0);
+    assert.equal(readPixel(hole, 3, 0, 0).r, 9);
+    const edge = createPixels(2, 2);
+    writePixel(edge, { width: 2, height: 2 }, 0, 0, { r: 255, g: 0, b: 0, a: 1 });
+    const edged = pixelOutline(edge, 2, 2, { r: 0, g: 0, b: 0 }, 8);
+    assert.equal(readPixel(edge, { width: 2, height: 2 }, 0, 0).a, 1);
+    assert.equal(readPixel(edged, { width: 2, height: 2 }, 0, 0).a, 0);
+    assert.equal(readPixel(edged, { width: 2, height: 2 }, 1, 0).a, 255);
+    assert.equal(readPixel(edged, { width: 2, height: 2 }, 0, 1).a, 255);
+    assert.equal(readPixel(edged, { width: 2, height: 2 }, 1, 1).a, 255);
+    const cross = pixelOutline(edge, 2, 2, { r: 0, g: 0, b: 0 }, 4);
+    assert.equal(readPixel(cross, { width: 2, height: 2 }, 1, 0).a, 255);
+    assert.equal(readPixel(cross, { width: 2, height: 2 }, 0, 1).a, 255);
+    assert.equal(readPixel(cross, { width: 2, height: 2 }, 1, 1).a, 0);
+    assert.equal(readPixel(edge, { width: 2, height: 2 }, 0, 0).a, 1);
+    const full = createPixels(1);
+    writePixel(full, 1, 0, 0, { r: 1, g: 1, b: 1, a: 255 });
+    const none = pixelOutline(full, 1, 1, { r: 0, g: 0, b: 0 }, 8);
+    assert.equal(none[3], 0);
+    assert.equal(full[3], 255);
+    assert.equal(pixelOutline(createPixels(2), 0, 2, { r: 0, g: 0, b: 0 }, 4).length, 0);
+    assert.equal(nextOutlineLayerName([]), "アウトライン");
+    assert.equal(nextOutlineLayerName(["髪"]), "アウトライン");
+    assert.equal(nextOutlineLayerName(["アウトライン"]), "アウトライン（1）");
+    assert.equal(nextOutlineLayerName(["アウトライン", "アウトライン（1）"]), "アウトライン（2）");
+    assert.equal(nextOutlineLayerName(["  アウトライン  "]), "アウトライン（1）");
+  });
+
+  it("selects only drawn cells on one buffer, including partial alpha", () => {
+    const width = 4;
+    const height = 3;
+    const layer = createPixels(width, height);
+    const other = createPixels(width, height);
+    writePixel(layer, { width, height }, 0, 0, { r: 9, g: 1, b: 2, a: 255 });
+    writePixel(layer, { width, height }, 0, 1, { r: 3, g: 4, b: 5, a: 1 });
+    writePixel(layer, { width, height }, 1, 1, { r: 8, g: 8, b: 8, a: 128 });
+    layer[8] = 40;
+    layer[9] = 41;
+    layer[10] = 42;
+    layer[11] = 0;
+    writePixel(other, { width, height }, 3, 2, { r: 255, g: 0, b: 0, a: 255 });
+    const before = new Uint8ClampedArray(layer);
+    const picked = selectDrawnPixels(layer, { width, height });
+    assert.ok(picked);
+    assert.equal(picked.kind, "lasso");
+    assert.deepEqual([...layer], [...before]);
+    assert.equal(selectionHas(picked, 0, 0, { width, height }), true);
+    assert.equal(selectionHas(picked, 0, 1, { width, height }), true);
+    assert.equal(selectionHas(picked, 1, 1, { width, height }), true);
+    assert.equal(selectionHas(picked, 1, 0, { width, height }), false);
+    assert.equal(selectionHas(picked, 2, 0, { width, height }), false);
+    assert.equal(selectionHas(picked, 3, 2, { width, height }), false);
+    const block = createPixels(width, height);
+    writePixel(block, { width, height }, 1, 0, { r: 1, g: 0, b: 0, a: 255 });
+    writePixel(block, { width, height }, 2, 0, { r: 0, g: 1, b: 0, a: 255 });
+    writePixel(block, { width, height }, 1, 1, { r: 0, g: 0, b: 1, a: 255 });
+    writePixel(block, { width, height }, 2, 1, { r: 1, g: 1, b: 1, a: 10 });
+    const solid = selectDrawnPixels(block, { width, height });
+    assert.deepEqual(solid, { kind: "rect", rect: { x: 1, y: 0, w: 2, h: 2 } });
+    assert.equal(selectDrawnPixels(createPixels(width, height), { width, height }), null);
+    assert.equal(selectDrawnPixels(layer, { width: 0, height }), null);
+    const plane = projectImagePlane({ x: 2, y: 1, width: 1, height: 1, pixels: Uint8ClampedArray.of(7, 8, 9, 200) }, width, height);
+    const fromPlane = selectDrawnPixels(plane, { width, height });
+    assert.deepEqual(fromPlane, { kind: "rect", rect: { x: 2, y: 1, w: 1, h: 1 } });
+    assert.equal(selectionHas(fromPlane!, 0, 0, { width, height }), false);
+    const alphaPick = selectDrawnPixels(layer, { width, height }, "alpha");
+    assert.ok(alphaPick);
+    assert.equal(selectionHas(alphaPick, 0, 0, { width, height }), false);
+    assert.equal(selectionHas(alphaPick, 0, 1, { width, height }), true);
+    assert.equal(selectionHas(alphaPick, 1, 1, { width, height }), true);
+    assert.equal(selectionHas(alphaPick, 2, 0, { width, height }), false);
+    assert.deepEqual([...layer], [...before]);
+    const opaque = createPixels(width, height);
+    writePixel(opaque, { width, height }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(opaque, { width, height }, 1, 0, { r: 0, g: 0, b: 255, a: 128 });
+    opaque[11] = 0;
+    assert.equal(selectDrawnPixels(opaque, { width, height }, "alpha") && selectionHas(selectDrawnPixels(opaque, { width, height }, "alpha")!, 0, 0, { width, height }), false);
+    const partialOnly = selectDrawnPixels(opaque, { width, height }, "alpha");
+    assert.deepEqual(partialOnly, { kind: "rect", rect: { x: 1, y: 0, w: 1, h: 1 } });
+    assert.equal(selectDrawnPixels(createPixels(width, height), { width, height }, "alpha"), null);
+    const painted = createPixels(2);
+    writePixel(painted, 2, 0, 0, { r: 4, g: 5, b: 6, a: 255 });
+    writePixel(painted, 2, 1, 0, { r: 4, g: 5, b: 6, a: 255 });
+    assert.equal(writeAlpha(painted, 2, 1, 0, 50), true);
+    const edited = selectDrawnPixels(painted, 2, "alpha");
+    assert.deepEqual(edited, { kind: "rect", rect: { x: 1, y: 0, w: 1, h: 1 } });
+    assert.equal(readPixel(painted, 2, 0, 0).a, 255);
+    assert.equal(readPixel(painted, 2, 1, 0).a, 50);
+    assert.equal(selectionHas(selectDrawnPixels(painted, 2)!, 0, 0, 2), true);
+  });
+
+  it("reduces the normal palette without duplicates and leaves empty slots", () => {
+    const colors = [
+      { r: 255, g: 0, b: 0 },
+      { r: 0, g: 255, b: 0 },
+      { r: 0, g: 0, b: 255 },
+      { r: 255, g: 0, b: 0 },
+    ];
+    const palette = buildReducedPalette(colors, 8);
+    assert.equal(palette.count, 8);
+    assert.equal(palette.slots.length, 8);
+    assert.deepEqual(palette.slots.slice(0, 3), [
+      { r: 255, g: 0, b: 0 },
+      { r: 0, g: 255, b: 0 },
+      { r: 0, g: 0, b: 255 },
+    ]);
+    assert.equal(palette.slots.slice(3).every((slot) => slot == null), true);
+    assert.equal(reducedCustomized(palette), false);
+    assert.deepEqual(buildReducedPalette(colors.slice().reverse(), 8).slots, palette.slots);
+    const wide = buildReducedPalette(PIXEL_PALETTE, 16);
+    const filled = wide.slots.filter((slot): slot is { r: number; g: number; b: number } => slot != null);
+    assert.equal(filled.length, 16);
+    assert.equal(new Set(filled.map((color) => color.r * 65536 + color.g * 256 + color.b)).size, 16);
+    assert.deepEqual(buildReducedPalette(PIXEL_PALETTE, 16).slots, wide.slots);
+    assert.equal(normalPaletteColors(false, [{ r: 1, g: 2, b: 3, a: 255 }]).length, 512);
+    const used = normalPaletteColors(true, [
+      { r: 9, g: 0, b: 0, a: 255 },
+      { r: 9, g: 0, b: 0, a: 128 },
+      { r: 0, g: 8, b: 0, a: 255 },
+    ]);
+    assert.deepEqual(used, [
+      { r: 9, g: 0, b: 0 },
+      { r: 0, g: 8, b: 0 },
+    ]);
+    const edited = buildReducedPalette(colors, 8);
+    edited.slots[0] = { r: 1, g: 2, b: 3 };
+    edited.slots[0] = { r: 1, g: 2, b: 3 };
+    assert.equal(reducedCustomized(edited), true);
+    assert.equal(parseReducedPalette({ count: 3, slots: [] }), null);
+    assert.deepEqual(parseReducedPalette(palette), palette);
+    assert.deepEqual(nearestReducedRgb({ r: 250, g: 4, b: 4 }, palette.slots), { r: 255, g: 0, b: 0 });
+    assert.equal(nearestReducedRgb({ r: 1, g: 1, b: 1 }, [null, null]), null);
+  });
+
+  it("rewrites only the exact RGB and keeps alpha", () => {
+    const data = createPixels(3, 1);
+    writePixel(data, { width: 3, height: 1 }, 0, 0, { r: 200, g: 0, b: 0, a: 255 });
+    writePixel(data, { width: 3, height: 1 }, 1, 0, { r: 200, g: 0, b: 0, a: 80 });
+    data[8] = 200;
+    data[9] = 0;
+    data[10] = 0;
+    data[11] = 0;
+    const other = createPixels(1, 1);
+    writePixel(other, 1, 0, 0, { r: 200, g: 0, b: 0, a: 255 });
+    assert.equal(replaceExactRgb(data, { r: 200, g: 0, b: 0 }, { r: 0, g: 0, b: 40 }), 2);
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 0, 0), { r: 0, g: 0, b: 40, a: 255 });
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 1, 0), { r: 0, g: 0, b: 40, a: 80 });
+    assert.deepEqual([data[8], data[9], data[10], data[11]], [200, 0, 0, 0]);
+    assert.equal(readPixel(other, 1, 0, 0).r, 200);
+    const before = new Uint8ClampedArray(data);
+    writePixel(data, { width: 3, height: 1 }, 0, 0, { r: 9, g: 9, b: 9, a: 255 });
+    assert.equal(snapChangedRgb(data, before, [{ r: 0, g: 0, b: 40 }, null]), true);
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 0, 0), { r: 0, g: 0, b: 40, a: 255 });
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 1, 0), { r: 0, g: 0, b: 40, a: 80 });
+  });
+
+  it("remaps from the snapshot so a second preview does not stack", () => {
+    const source = createPixels(3, 1);
+    writePixel(source, { width: 3, height: 1 }, 0, 0, { r: 200, g: 0, b: 0, a: 128 });
+    writePixel(source, { width: 3, height: 1 }, 1, 0, { r: 0, g: 0, b: 200, a: 255 });
+    source[8] = 0;
+    source[9] = 255;
+    source[10] = 0;
+    source[11] = 0;
+    const data = createPixels(3, 1);
+    const swaps = new Map([[rgbKey(200, 0, 0), { r: 1, g: 2, b: 3 }]]);
+    assert.equal(restoreRemappedRgb(data, source, swaps), 1);
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 0, 0), { r: 1, g: 2, b: 3, a: 128 });
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 1, 0), { r: 0, g: 0, b: 200, a: 255 });
+    assert.deepEqual([data[8], data[9], data[10], data[11]], [0, 255, 0, 0]);
+    const again = new Map([[rgbKey(200, 0, 0), { r: 9, g: 9, b: 9 }]]);
+    restoreRemappedRgb(data, source, again);
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 0, 0), { r: 9, g: 9, b: 9, a: 128 });
+    restoreRemappedRgb(data, source, new Map());
+    assert.deepEqual(readPixel(data, { width: 3, height: 1 }, 0, 0), { r: 200, g: 0, b: 0, a: 128 });
+  });
+
+  it("reduces the dot image to the shared palette and keeps alpha", () => {
+    const width = 2;
+    const height = 1;
+    const front = createPixels(width, height);
+    const back = createPixels(width, height);
+    writePixel(front, { width, height }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(front, { width, height }, 1, 0, { r: 0, g: 255, b: 0, a: 80 });
+    writePixel(back, { width, height }, 0, 0, { r: 0, g: 0, b: 255, a: 255 });
+    back[4] = 9;
+    back[5] = 9;
+    back[6] = 9;
+    back[7] = 0;
+    const keptFront = new Uint8ClampedArray(front);
+    const keptBack = new Uint8ClampedArray(back);
+    const under = planReducedImage([front, back], 8);
+    assert.equal(under.slots.filter((slot) => slot != null).length, 3);
+    assert.equal(under.slots.slice(3).every((slot) => slot == null), true);
+    assert.equal(opaqueFitsSlots([front, back], under.slots), true);
+    assert.equal(applyReducedImage([front, back], under), false);
+    assert.deepEqual([...front], [...keptFront]);
+    assert.deepEqual([...back], [...keptBack]);
+    const crowded = createPixels(7, 1);
+    writePixel(crowded, { width: 7, height: 1 }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(crowded, { width: 7, height: 1 }, 1, 0, { r: 0, g: 255, b: 0, a: 40 });
+    writePixel(crowded, { width: 7, height: 1 }, 2, 0, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(crowded, { width: 7, height: 1 }, 3, 0, { r: 255, g: 255, b: 0, a: 255 });
+    writePixel(crowded, { width: 7, height: 1 }, 4, 0, { r: 255, g: 0, b: 255, a: 255 });
+    writePixel(crowded, { width: 7, height: 1 }, 5, 0, { r: 0, g: 255, b: 255, a: 255 });
+    crowded[24] = 1;
+    crowded[25] = 2;
+    crowded[26] = 3;
+    crowded[27] = 0;
+    const alphaBefore = crowded[7];
+    const clearBefore = [crowded[24], crowded[25], crowded[26], crowded[27]];
+    const other = createPixels(1, 1);
+    writePixel(other, 1, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    const otherBefore = new Uint8ClampedArray(other);
+    const planned = planReducedImage([crowded], 4);
+    const again = planReducedImage([new Uint8ClampedArray(crowded)], 4);
+    assert.deepEqual(again.slots, planned.slots);
+    assert.equal(applyReducedImage([crowded], planned), true);
+    assert.equal(crowded[7], alphaBefore);
+    assert.deepEqual([crowded[24], crowded[25], crowded[26], crowded[27]], clearBefore);
+    assert.deepEqual([...other], [...otherBefore]);
+    const used = new Set<string>();
+    for (let index = 0; index < 7; index += 1) {
+      if ((crowded[index * 4 + 3] ?? 0) <= 0) continue;
+      used.add(`${crowded[index * 4]}-${crowded[index * 4 + 1]}-${crowded[index * 4 + 2]}`);
+    }
+    const registered = planned.slots.filter((slot): slot is { r: number; g: number; b: number } => slot != null);
+    assert.equal(used.size <= 4, true);
+    assert.equal(registered.length, used.size);
+    for (const color of used) {
+      const [r, g, b] = color.split("-").map(Number);
+      assert.equal(registered.some((slot) => slot.r === r && slot.g === g && slot.b === b), true);
+    }
+    const heavy = createPixels(104, 1);
+    for (let x = 0; x < 100; x += 1) writePixel(heavy, { width: 104, height: 1 }, x, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(heavy, { width: 104, height: 1 }, 100, 0, { r: 0, g: 255, b: 0, a: 255 });
+    writePixel(heavy, { width: 104, height: 1 }, 101, 0, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(heavy, { width: 104, height: 1 }, 102, 0, { r: 255, g: 255, b: 0, a: 255 });
+    writePixel(heavy, { width: 104, height: 1 }, 103, 0, { r: 255, g: 255, b: 255, a: 255 });
+    const weighted = planReducedImage([heavy], 4);
+    assert.equal(weighted.slots.some((slot) => slot != null && slot.r > 200 && slot.g < 40 && slot.b < 40), true);
+    const sharedA = createPixels(3, 1);
+    const sharedB = createPixels(3, 1);
+    writePixel(sharedA, { width: 3, height: 1 }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(sharedA, { width: 3, height: 1 }, 1, 0, { r: 0, g: 255, b: 0, a: 255 });
+    writePixel(sharedA, { width: 3, height: 1 }, 2, 0, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(sharedB, { width: 3, height: 1 }, 0, 0, { r: 255, g: 255, b: 0, a: 128 });
+    writePixel(sharedB, { width: 3, height: 1 }, 1, 0, { r: 255, g: 0, b: 255, a: 255 });
+    writePixel(sharedB, { width: 3, height: 1 }, 2, 0, { r: 0, g: 255, b: 255, a: 255 });
+    const guide = createPixels(1, 1);
+    writePixel(guide, 1, 0, 0, { r: 0, g: 255, b: 0, a: 255 });
+    const shared = planReducedImage([sharedA, sharedB], 4);
+    applyReducedImage([sharedA, sharedB], shared);
+    assert.equal(opaqueFitsSlots([sharedA, sharedB], shared.slots), true);
+    assert.equal(shared.slots.filter((slot) => slot != null).length <= 4, true);
+    assert.equal(readPixel(guide, 1, 0, 0).g, 255);
+    assert.equal(readPixel(sharedB, { width: 3, height: 1 }, 0, 0).a, 128);
+  });
+
+  it("plans the next color count from the original buffer, not the previous preview", () => {
+    const original = createPixels(6, 1);
+    const colors = [
+      { r: 255, g: 0, b: 0, a: 255 },
+      { r: 0, g: 255, b: 0, a: 255 },
+      { r: 0, g: 0, b: 255, a: 255 },
+      { r: 255, g: 255, b: 0, a: 255 },
+      { r: 255, g: 0, b: 255, a: 255 },
+      { r: 0, g: 255, b: 255, a: 200 },
+    ];
+    colors.forEach((color, x) => writePixel(original, { width: 6, height: 1 }, x, 0, color));
+    const snapshot = new Uint8ClampedArray(original);
+    const firstView = new Uint8ClampedArray(snapshot);
+    applyReducedImage([firstView], planReducedImage([firstView], 4));
+    assert.deepEqual([...original], [...snapshot]);
+    const fromOriginal = planReducedImage([new Uint8ClampedArray(snapshot)], 16);
+    const fromPreview = planReducedImage([firstView], 16);
+    const used = (palette: { slots: ({ r: number } | null)[] }) => palette.slots.filter((slot) => slot != null).length;
+    assert.equal(used(fromOriginal), 6);
+    assert.equal(used(fromPreview) <= 4, true);
+    assert.equal(used(fromOriginal) > used(fromPreview), true);
+    assert.equal(original[23], 200);
+  });
+
+  it("splits colors near the chosen hue without changing the plain cut", () => {
+    const width = 12;
+    const height = 1;
+    const data = createPixels(width, height);
+    const colors = [
+      { r: 255, g: 0, b: 0, a: 255 },
+      { r: 210, g: 0, b: 0, a: 255 },
+      { r: 160, g: 0, b: 0, a: 255 },
+      { r: 110, g: 0, b: 0, a: 255 },
+      { r: 60, g: 0, b: 0, a: 255 },
+      { r: 230, g: 210, b: 70, a: 255 },
+      { r: 210, g: 180, b: 40, a: 255 },
+      { r: 250, g: 220, b: 100, a: 255 },
+      { r: 190, g: 160, b: 50, a: 255 },
+      { r: 0, g: 80, b: 220, a: 255 },
+      { r: 0, g: 160, b: 40, a: 255 },
+      { r: 20, g: 20, b: 20, a: 255 },
+    ];
+    colors.forEach((color, x) => writePixel(data, { width, height }, x, 0, color));
+    const plain = planReducedImage([data], 4);
+    const same = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: null });
+    assert.deepEqual(same.slots, plain.slots);
+    const untouched = planReducedImage([new Uint8ClampedArray(data)], 16, { hue: { r: 218, g: 212, b: 94 } });
+    assert.deepEqual(untouched.slots, planReducedImage([new Uint8ClampedArray(data)], 16).slots);
+    const yellow = { r: 218, g: 212, b: 94 };
+    const biased = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: yellow });
+    const near = (slots: typeof plain.slots) => slots.filter((slot) => slot != null && (slot.r - yellow.r) ** 2 + (slot.g - yellow.g) ** 2 + (slot.b - yellow.b) ** 2 < 90 ** 2).length;
+    assert.equal(biased.slots.filter((slot) => slot != null).length <= 4, true);
+    assert.equal(near(biased.slots) > near(plain.slots), true);
+    const red = { r: 208, g: 70, b: 72 };
+    const redBiased = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: red });
+    assert.notDeepEqual(redBiased.slots, biased.slots);
+    assert.equal(redBiased.slots.filter((slot) => slot != null).length <= 4, true);
+    assert.equal(near(biased.slots) > near(redBiased.slots), true);
+    const view = new Uint8ClampedArray(data);
+    const alpha = view[3];
+    applyReducedImage([view], biased);
+    assert.equal(opaqueFitsSlots([view], biased.slots), true);
+    assert.equal(view[3], alpha);
+  });
+
+  it("changes the 16-color cut when the priority hue changes", () => {
+    const colors = PALETTE_PRESETS[16].colors;
+    const data = createPixels(colors.length, 1);
+    colors.forEach((color, x) => writePixel(data, { width: colors.length, height: 1 }, x, 0, color));
+    const yellow = { r: 0xda, g: 0xd4, b: 0x5e };
+    const red = { r: 0xd0, g: 0x46, b: 0x48 };
+    const plain = planReducedImage([data], 4);
+    assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], 4, { hue: null }).slots, plain.slots);
+    const biasedYellow = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: yellow });
+    const biasedRed = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: red });
+    const again = planReducedImage([new Uint8ClampedArray(data)], 4, { hue: yellow });
+    assert.deepEqual(again.slots, biasedYellow.slots);
+    assert.notDeepEqual(biasedYellow.slots, plain.slots);
+    assert.notDeepEqual(biasedRed.slots, biasedYellow.slots);
+    assert.notDeepEqual(biasedRed.slots, plain.slots);
+    const used = (palette: { slots: ({ r: number } | null)[] }) => palette.slots.filter((slot) => slot != null).length;
+    assert.equal(used(biasedYellow) <= 4, true);
+    assert.equal(used(biasedRed) <= 4, true);
+    const dist = (slot: { r: number; g: number; b: number }, hue: { r: number; g: number; b: number }) => (slot.r - hue.r) ** 2 + (slot.g - hue.g) ** 2 + (slot.b - hue.b) ** 2;
+    const nearest = (palette: typeof biasedYellow, hue: { r: number; g: number; b: number }) => Math.min(...palette.slots.filter((slot) => slot != null).map((slot) => dist(slot, hue)));
+    assert.equal(nearest(biasedYellow, yellow) < nearest(plain, yellow), true);
+    assert.equal(nearest(biasedRed, red) < nearest(plain, red), true);
+  });
+
+  it("drops lookalike hue colors and fills the spare slots from the plain cut", () => {
+    const colors = [
+      [255, 255, 255],
+      [252, 252, 252],
+      [248, 248, 246],
+      [244, 244, 242],
+      [0, 0, 0],
+      [4, 4, 4],
+      [10, 10, 10],
+      [14, 14, 14],
+      [220, 30, 30],
+      [30, 160, 40],
+      [30, 50, 210],
+      [230, 190, 40],
+      [200, 40, 180],
+      [40, 180, 180],
+      [255, 120, 30],
+      [120, 40, 20],
+    ];
+    const data = createPixels(colors.length, 1);
+    colors.forEach((color, x) => writePixel(data, { width: colors.length, height: 1 }, x, 0, { r: color[0]!, g: color[1]!, b: color[2]!, a: x === 4 ? 180 : 255 }));
+    const hue = { r: 230, g: 190, b: 40 };
+    const keptHue = [
+      [220, 30, 30],
+      [30, 160, 40],
+      [30, 50, 210],
+      [230, 190, 40],
+      [200, 40, 180],
+      [40, 180, 180],
+      [255, 120, 30],
+      [120, 40, 20],
+    ];
+    const delta = (left: { r: number; g: number; b: number }, right: { r: number; g: number; b: number }) => {
+      const linear = (channel: number) => {
+        const coded = channel / 255;
+        return coded <= 0.04045 ? coded / 12.92 : ((coded + 0.055) / 1.055) ** 2.4;
+      };
+      const lab = (color: { r: number; g: number; b: number }) => {
+        const r = linear(color.r);
+        const g = linear(color.g);
+        const b = linear(color.b);
+        let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+        let y = r * 0.2126729 + g * 0.7151522 + b * 0.072175;
+        let z = r * 0.0193339 + g * 0.119192 + b * 0.9503041;
+        x /= 0.95047;
+        z /= 1.08883;
+        const cube = (6 / 29) ** 3;
+        const f = (t: number) => (t > cube ? Math.cbrt(t) : (t * (24389 / 27) + 16) / 116);
+        return { l: 116 * f(y) - 16, a: 500 * (f(x) - f(y)), b: 200 * (f(y) - f(z)) };
+      };
+      const a = lab(left);
+      const b = lab(right);
+      return Math.hypot(a.l - b.l, a.a - b.a, a.b - b.b);
+    };
+    const filled = (palette: { slots: ({ r: number; g: number; b: number } | null)[] }) =>
+      palette.slots.filter((slot): slot is { r: number; g: number; b: number } => slot != null);
+    const has = (palette: { slots: ({ r: number; g: number; b: number } | null)[] }, color: readonly number[]) =>
+      filled(palette).some((slot) => slot.r === color[0] && slot.g === color[1] && slot.b === color[2]);
+    for (const count of [4, 8, 16, 32] as const) {
+      const plain = planReducedImage([data], count);
+      const off = planReducedImage([new Uint8ClampedArray(data)], count, { hue: null, value: false });
+      const valued = planReducedImage([new Uint8ClampedArray(data)], count, { value: true });
+      assert.deepEqual(off.slots, plain.slots);
+      assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], count, { hue: null, value: true }).slots, valued.slots);
+      const biased = planReducedImage([new Uint8ClampedArray(data)], count, { hue });
+      const again = planReducedImage([new Uint8ClampedArray(data)], count, { value: false, hue });
+      assert.deepEqual(again.slots, biased.slots);
+      const slots = filled(biased);
+      assert.equal(slots.length <= count, true);
+      assert.equal(biased.slots.length, count);
+      for (let i = 0; i < slots.length; i += 1) {
+        for (let j = i + 1; j < slots.length; j += 1) assert.equal(delta(slots[i]!, slots[j]!) >= 8, true);
+      }
+      const view = new Uint8ClampedArray(data);
+      applyReducedImage([view], biased);
+      assert.equal(opaqueFitsSlots([view], biased.slots), true);
+      assert.equal(view[4 * 4 + 3], 180);
+      if (count === 4 || count === 8) assert.equal(slots.length, count);
+      if (count === 8) assert.equal(has(biased, [230, 190, 40]), true);
+      if (count === 16 || count === 32) {
+        assert.equal(slots.length, 10);
+        for (const color of keptHue) assert.equal(has(biased, color), true);
+        assert.equal(has(biased, [255, 255, 255]), true);
+        assert.equal(has(biased, [0, 0, 0]), true);
+        assert.equal(has(biased, [252, 252, 252]), false);
+        assert.equal(has(biased, [4, 4, 4]), false);
+      }
+    }
+  });
+
+  it("keeps highlight and shadow when lightness preservation is on", () => {
+    const width = 16;
+    const height = 1;
+    const colors = [
+      { r: 255, g: 236, b: 214, a: 255 },
+      { r: 244, g: 196, b: 160, a: 255 },
+      { r: 214, g: 150, b: 112, a: 255 },
+      { r: 168, g: 96, b: 64, a: 255 },
+      { r: 112, g: 56, b: 36, a: 255 },
+      { r: 64, g: 28, b: 18, a: 200 },
+      { r: 255, g: 0, b: 0, a: 255 },
+      { r: 0, g: 200, b: 40, a: 255 },
+      { r: 0, g: 80, b: 255, a: 255 },
+      { r: 255, g: 220, b: 0, a: 255 },
+      { r: 180, g: 0, b: 255, a: 255 },
+      { r: 0, g: 220, b: 220, a: 255 },
+      { r: 255, g: 80, b: 0, a: 255 },
+      { r: 80, g: 255, b: 0, a: 255 },
+      { r: 0, g: 160, b: 255, a: 255 },
+      { r: 255, g: 0, b: 120, a: 255 },
+    ];
+    const data = createPixels(width, height);
+    colors.forEach((color, x) => writePixel(data, { width, height }, x, 0, color));
+    const plain = planReducedImage([data], 4);
+    const off = planReducedImage([new Uint8ClampedArray(data)], 4, { value: false });
+    const omitted = planReducedImage([new Uint8ClampedArray(data)], 4, {});
+    assert.deepEqual(off.slots, plain.slots);
+    assert.deepEqual(omitted.slots, plain.slots);
+    const kept = planReducedImage([new Uint8ClampedArray(data)], 4, { value: true });
+    const again = planReducedImage([new Uint8ClampedArray(data)], 4, { value: true });
+    assert.deepEqual(again.slots, kept.slots);
+    assert.deepEqual(kept.slots, plain.slots);
+    assert.equal(kept.value, undefined);
+    const eight = planReducedImage([new Uint8ClampedArray(data)], 8);
+    assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], 8, { value: true }).slots, eight.slots);
+    const filled = (palette: { slots: ({ r: number; g: number; b: number } | null)[] }) => palette.slots.filter((slot): slot is { r: number; g: number; b: number } => slot != null);
+    assert.equal(kept.slots.length, 4);
+    assert.equal(filled(kept).length <= 4, true);
+    const hue = { r: 218, g: 212, b: 94 };
+    const hueOnly = planReducedImage([new Uint8ClampedArray(data)], 4, { hue });
+    const hueOff = planReducedImage([new Uint8ClampedArray(data)], 4, { hue, value: false });
+    assert.deepEqual(hueOff.slots, hueOnly.slots);
+    const both = planReducedImage([new Uint8ClampedArray(data)], 4, { hue, value: true });
+    const bothFlipped = planReducedImage([new Uint8ClampedArray(data)], 4, { value: true, hue });
+    assert.deepEqual(bothFlipped.slots, both.slots);
+    assert.deepEqual(both.slots, hueOnly.slots);
+    assert.equal(filled(both).length <= 4, true);
+    const view = new Uint8ClampedArray(data);
+    const alpha = view[5 * 4 + 3];
+    applyReducedImage([view], kept);
+    assert.equal(view[5 * 4 + 3], alpha);
+    assert.equal(opaqueFitsSlots([view], kept.slots), true);
+    const flat = createPixels(6, 1);
+    const flatColors = [
+      { r: 180, g: 60, b: 60, a: 255 },
+      { r: 160, g: 70, b: 70, a: 255 },
+      { r: 200, g: 50, b: 55, a: 255 },
+      { r: 140, g: 80, b: 75, a: 255 },
+      { r: 210, g: 45, b: 50, a: 255 },
+      { r: 120, g: 90, b: 80, a: 255 },
+    ];
+    flatColors.forEach((color, x) => writePixel(flat, { width: 6, height: 1 }, x, 0, color));
+    assert.deepEqual(planReducedImage([flat], 4, { value: true }).slots, planReducedImage([new Uint8ClampedArray(flat)], 4).slots);
+  });
+
+  it("matches dots by lightness-weighted Lab when value preservation is on", () => {
+    const shade = (base: readonly [number, number, number], steps: number) =>
+      Array.from({ length: steps }, (_, index) => {
+        const scale = 0.25 + 0.75 * (1 - index / (steps - 1));
+        return [Math.round(base[0] * scale), Math.round(base[1] * scale), Math.round(base[2] * scale)] as const;
+      });
+    const skin = shade([255, 214, 186], 6);
+    const colors = [...skin, ...shade([230, 190, 70], 6), ...shade([180, 40, 50], 6), ...shade([40, 150, 60], 5), [255, 255, 255], [0, 0, 0], [20, 20, 24]] as const;
+    const data = createPixels(colors.length, 1);
+    colors.forEach((color, x) => writePixel(data, { width: colors.length, height: 1 }, x, 0, { r: color[0], g: color[1], b: color[2], a: x === 5 ? 180 : 255 }));
+    const light = (color: { r: number; g: number; b: number }) => {
+      const linear = (channel: number) => {
+        const coded = channel / 255;
+        return coded <= 0.04045 ? coded / 12.92 : ((coded + 0.055) / 1.055) ** 2.4;
+      };
+      const y = 0.2126729 * linear(color.r) + 0.7151522 * linear(color.g) + 0.072175 * linear(color.b);
+      return y <= (6 / 29) ** 3 ? y * (24389 / 27) : 116 * Math.cbrt(y) - 16;
+    };
+    const hue = { r: 230, g: 190, b: 70 };
+    for (const count of [4, 8, 16, 32] as const) {
+      const plain = planReducedImage([data], count);
+      assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], count, { value: false }).slots, plain.slots);
+      assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], count, { hue, value: false }).slots, planReducedImage([new Uint8ClampedArray(data)], count, { hue }).slots);
+      const kept = planReducedImage([new Uint8ClampedArray(data)], count, { value: true });
+      assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], count, { value: true }).slots, kept.slots);
+      assert.equal(kept.slots.filter((slot) => slot != null).length <= count, true);
+      const view = new Uint8ClampedArray(data);
+      applyReducedImage([view], kept);
+      assert.equal(view[5 * 4 + 3], 180);
+      assert.equal(opaqueFitsSlots([view], kept.slots), true);
+      const highlight = light({ r: view[0] ?? 0, g: view[1] ?? 0, b: view[2] ?? 0 });
+      const shadow = light({ r: view[5 * 4] ?? 0, g: view[5 * 4 + 1] ?? 0, b: view[5 * 4 + 2] ?? 0 });
+      assert.equal(highlight > shadow + 20, true);
+      if (count === 4 || count === 8) {
+        assert.deepEqual(kept.slots, plain.slots);
+        assert.equal(kept.value, undefined);
+      }
+      if (count === 16) {
+        assert.notDeepEqual(kept.slots, plain.slots);
+        assert.equal(kept.value, true);
+        assert.equal(cloneReducedPalette(kept)?.value, true);
+      }
+      const both = planReducedImage([new Uint8ClampedArray(data)], count, { hue, value: true });
+      assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], count, { value: true, hue }).slots, both.slots);
+      assert.equal(both.slots.filter((slot) => slot != null).length <= count, true);
+      if (count === 4 || count === 8) assert.deepEqual(both.slots, planReducedImage([new Uint8ClampedArray(data)], count, { hue }).slots);
+      if (count === 16) assert.notDeepEqual(both.slots, planReducedImage([new Uint8ClampedArray(data)], count, { hue }).slots);
+    }
+  });
+
+  it("keeps a shaded skin edge without repainting the neighboring hue", () => {
+    const width = 8;
+    const height = 6;
+    const skin = [
+      [255, 228, 206],
+      [244, 196, 164],
+      [214, 156, 120],
+      [176, 112, 80],
+      [130, 72, 48],
+      [80, 40, 28],
+    ] as const;
+    const cloth = [
+      [244, 112, 104],
+      [220, 72, 68],
+      [184, 44, 48],
+      [140, 28, 36],
+      [140, 28, 36],
+      [96, 18, 24],
+    ] as const;
+    const data = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < 3; x += 1) writePixel(data, { width, height }, x, y, { r: skin[y]![0], g: skin[y]![1], b: skin[y]![2], a: 255 });
+      for (let x = 4; x < width; x += 1) writePixel(data, { width, height }, x, y, { r: cloth[y]![0], g: cloth[y]![1], b: cloth[y]![2], a: 255 });
+    }
+    for (const count of [4, 8] as const) {
+      const plain = planReducedImage([data], count);
+      const kept = planReducedImage([new Uint8ClampedArray(data)], count, { value: true });
+      assert.deepEqual(kept.slots, plain.slots);
+      assert.equal(kept.value, undefined);
+      const view = new Uint8ClampedArray(data);
+      applyReducedImage([view], kept);
+      assert.equal(opaqueFitsSlots([view], kept.slots), true);
+    }
+  });
+
+  it("reserves slots for a real hue family and ignores clear backdrop RGB", () => {
+    const width = 12;
+    const height = 4;
+    const data = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const clear = x < 2;
+        const purple = x >= 8;
+        const color = clear
+          ? { r: 0, g: 255, b: 0, a: 0 }
+          : purple
+            ? { r: 150 - (x - 8) * 20, g: 30, b: 170, a: 255 }
+            : { r: 220 - x * 12, g: 70, b: 60, a: 255 };
+        writePixel(data, { width, height }, x, y, color);
+      }
+    }
+    const bare = new Uint8ClampedArray(data);
+    for (let index = 0; index < bare.length; index += 4) {
+      if ((bare[index + 3] ?? 0) === 0) bare[index] = bare[index + 1] = bare[index + 2] = 0;
+    }
+    const orange = { r: 255, g: 128, b: 0 };
+    const purple = { r: 128, g: 0, b: 128 };
+    assert.deepEqual(planReducedImage([data], 8, { hue: orange }).slots, planReducedImage([bare], 8, { hue: orange }).slots);
+    const plain = planReducedImage([bare], 4);
+    const biased = planReducedImage([new Uint8ClampedArray(bare)], 4, { hue: purple });
+    assert.notDeepEqual(biased.slots, plain.slots);
+    const purpleSlot = biased.slots.find((slot) => slot != null && slot.b > slot.r && slot.b > slot.g + 40);
+    assert.equal(purpleSlot != null, true);
+    assert.notDeepEqual(purpleSlot, { r: 128, g: 0, b: 128 });
+    const speck = createPixels(80, 1);
+    for (let x = 0; x < 80; x += 1) writePixel(speck, { width: 80, height: 1 }, x, 0, { r: 210 - (x % 20) * 4, g: 30 + (x % 5) * 6, b: 40, a: 255 });
+    writePixel(speck, { width: 80, height: 1 }, 0, 0, { r: 128, g: 0, b: 128, a: 255 });
+    assert.deepEqual(planReducedImage([speck], 4, { hue: purple }).slots, planReducedImage([speck], 4).slots);
+    const view = new Uint8ClampedArray(data);
+    applyReducedImage([view], biased);
+    assert.equal(view[3], 0);
+    assert.equal(view[1], 255);
+  });
+
+  it("dithers mid lightness as a checker without touching clear cells", () => {
+    const ends = createPixels(2, 1);
+    writePixel(ends, { width: 2, height: 1 }, 0, 0, { r: 0, g: 0, b: 0, a: 255 });
+    writePixel(ends, { width: 2, height: 1 }, 1, 0, { r: 255, g: 255, b: 255, a: 255 });
+    const palette = planReducedImage([ends], 4);
+    const width = 4;
+    const height = 4;
+    const mid = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) writePixel(mid, { width, height }, x, y, { r: 128, g: 128, b: 128, a: 255 });
+    }
+    writePixel(mid, { width, height }, 0, 0, { r: 0, g: 255, b: 0, a: 0 });
+    const once = new Uint8ClampedArray(mid);
+    const twice = new Uint8ClampedArray(mid);
+    applyCheckerDither(once, width, height, palette);
+    applyCheckerDither(twice, width, height, palette);
+    assert.deepEqual(once, twice);
+    assert.equal(once[3], 0);
+    assert.equal(once[1], 255);
+    const allowed = new Set(palette.slots.filter((slot) => slot != null).map((slot) => `${slot.r},${slot.g},${slot.b}`));
+    const seen = new Set<string>();
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        if (x === 0 && y === 0) continue;
+        const index = (y * width + x) * 4;
+        const key = `${once[index]},${once[index + 1]},${once[index + 2]}`;
+        assert.equal(allowed.has(key), true);
+        assert.equal(once[index + 3], 255);
+        seen.add(key);
+      }
+    }
+    assert.equal(seen.size, 2);
+    const whites = (level: number) => {
+      const row = createPixels(4, 1);
+      for (let x = 0; x < 4; x += 1) writePixel(row, { width: 4, height: 1 }, x, 0, { r: level, g: level, b: level, a: 255 });
+      applyCheckerDither(row, 4, 1, palette);
+      let count = 0;
+      for (let x = 0; x < 4; x += 1) if (row[x * 4] === 255) count += 1;
+      return count;
+    };
+    assert.equal(whites(245) > whites(40), true);
+    const reds = createPixels(2, 1);
+    writePixel(reds, { width: 2, height: 1 }, 0, 0, { r: 120, g: 0, b: 0, a: 255 });
+    writePixel(reds, { width: 2, height: 1 }, 1, 0, { r: 80, g: 80, b: 255, a: 255 });
+    const redPalette = planReducedImage([reds], 4);
+    const body = createPixels(4, 2);
+    for (let y = 0; y < 2; y += 1) {
+      for (let x = 0; x < 4; x += 1) writePixel(body, { width: 4, height: 2 }, x, y, { r: 180, g: 20, b: 20, a: 255 });
+    }
+    applyCheckerDither(body, 4, 2, redPalette);
+    for (let index = 0; index < body.length; index += 4) assert.equal(body[index + 2] < 40, true);
+    const flat = new Uint8ClampedArray(mid);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) writePixel(flat, { width, height }, x, y, { r: 0, g: 0, b: 0, a: 255 });
+    }
+    applyCheckerDither(flat, width, height, palette);
+    for (let index = 0; index < flat.length; index += 4) assert.equal(flat[index]! + flat[index + 1]! + flat[index + 2]!, 0);
+  });
+
+  it("weakens the checker by strength and matches the plain cut at zero", () => {
+    const ends = createPixels(2, 1);
+    writePixel(ends, { width: 2, height: 1 }, 0, 0, { r: 0, g: 0, b: 0, a: 255 });
+    writePixel(ends, { width: 2, height: 1 }, 1, 0, { r: 255, g: 255, b: 255, a: 255 });
+    const palette = planReducedImage([ends], 4);
+    const width = 4;
+    const height = 4;
+    const paint = (strength?: number) => {
+      const data = createPixels(width, height);
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) writePixel(data, { width, height }, x, y, { r: 128, g: 128, b: 128, a: 255 });
+      }
+      writePixel(data, { width, height }, 0, 0, { r: 0, g: 255, b: 0, a: 0 });
+      if (strength == null) applyCheckerDither(data, width, height, palette);
+      else applyCheckerDither(data, width, height, palette, 0, 0, strength);
+      return data;
+    };
+    const plain = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) writePixel(plain, { width, height }, x, y, { r: 128, g: 128, b: 128, a: 255 });
+    }
+    writePixel(plain, { width, height }, 0, 0, { r: 0, g: 255, b: 0, a: 0 });
+    applyReducedImage([plain], palette);
+    const zero = paint(0);
+    const full = paint(100);
+    assert.deepEqual(zero, plain);
+    assert.deepEqual(full, paint());
+    assert.equal(zero[3], 0);
+    assert.equal(zero[1], 255);
+    const partners = (data: Uint8ClampedArray) => {
+      let count = 0;
+      for (let index = 4; index < data.length; index += 4) if (data[index] !== plain[index]) count += 1;
+      return count;
+    };
+    const steps = [0, 25, 50, 75, 100].map((strength) => partners(paint(strength)));
+    assert.deepEqual(steps, [...steps].sort((left, right) => left - right));
+    assert.equal(steps[0], 0);
+    assert.equal(steps[4]! > steps[0]!, true);
+    assert.equal(steps[2]! < steps[4]!, true);
+    for (let index = 4; index < full.length; index += 4) {
+      if (paint(50)[index] !== plain[index]) assert.equal(full[index], paint(50)[index]);
+    }
+  });
+
+  it("grades brightness and contrast from the original and leaves clear cells", () => {
+    const width = 2;
+    const height = 2;
+    const data = createPixels(width, height);
+    writePixel(data, { width, height }, 0, 0, { r: 40, g: 40, b: 40, a: 255 });
+    writePixel(data, { width, height }, 1, 0, { r: 200, g: 200, b: 200, a: 255 });
+    writePixel(data, { width, height }, 0, 1, { r: 0, g: 255, b: 0, a: 0 });
+    writePixel(data, { width, height }, 1, 1, { r: 10, g: 20, b: 30, a: 128 });
+    const zero = new Uint8ClampedArray(data);
+    assert.equal(gradeReducePixels(zero, 0, 0), false);
+    assert.deepEqual(zero, data);
+    const bright = new Uint8ClampedArray(data);
+    gradeReducePixels(bright, 40, 0);
+    assert.equal(bright[0]! > data[0]!, true);
+    assert.equal(bright[4]! > data[4]!, true);
+    assert.equal(bright[8], 0);
+    assert.equal(bright[9], 255);
+    assert.equal(bright[11], 0);
+    assert.equal(bright[15], 128);
+    assert.equal(bright[12]! > data[12]!, true);
+    const dark = new Uint8ClampedArray(data);
+    gradeReducePixels(dark, -40, 0);
+    assert.equal(dark[0]! < data[0]!, true);
+    assert.equal(dark[4]! < data[4]!, true);
+    const high = new Uint8ClampedArray(data);
+    gradeReducePixels(high, 0, 80);
+    const low = new Uint8ClampedArray(data);
+    gradeReducePixels(low, 0, -80);
+    const spread = (buf: Uint8ClampedArray) => (buf[4] ?? 0) - (buf[0] ?? 0);
+    assert.equal(spread(high) > spread(data), true);
+    assert.equal(spread(low) < spread(data), true);
+    const both = new Uint8ClampedArray(data);
+    gradeReducePixels(both, 20, 40);
+    const again = new Uint8ClampedArray(data);
+    gradeReducePixels(again, 20, 40);
+    assert.deepEqual(both, again);
+    assert.equal(both[11], 0);
+    assert.equal(both[15], 128);
+    const plain = planReducedImage([new Uint8ClampedArray(data)], 4);
+    assert.deepEqual(planReducedImage([new Uint8ClampedArray(data)], 4).slots, plain.slots);
+  });
+
+  it("splits a collapsed color boundary without touching a soft step or clear cells", () => {
+    const width = 2;
+    const height = 2;
+    const source = createPixels(width, height);
+    writePixel(source, { width, height }, 0, 0, { r: 200, g: 30, b: 30, a: 255 });
+    writePixel(source, { width, height }, 1, 0, { r: 30, g: 30, b: 200, a: 255 });
+    writePixel(source, { width, height }, 0, 1, { r: 200, g: 30, b: 30, a: 255 });
+    writePixel(source, { width, height }, 1, 1, { r: 132, g: 132, b: 132, a: 0 });
+    const palette = {
+      count: 4 as const,
+      slots: [
+        { r: 128, g: 30, b: 128 },
+        { r: 200, g: 40, b: 40 },
+        { r: 40, g: 40, b: 200 },
+        null,
+      ],
+      generated: [
+        { r: 128, g: 30, b: 128 },
+        { r: 200, g: 40, b: 40 },
+        { r: 40, g: 40, b: 200 },
+        null,
+      ],
+    };
+    const painted = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) writePixel(painted, { width, height }, x, y, { r: 128, g: 30, b: 128, a: source[(y * width + x) * 4 + 3] ?? 0 });
+    }
+    writePixel(painted, { width, height }, 1, 1, { r: 0, g: 255, b: 0, a: 0 });
+    const held = new Uint8ClampedArray(painted);
+    assert.equal(applyEdgePreserve(held, source, width, height, palette, 0), false);
+    assert.deepEqual(held, painted);
+    const full = new Uint8ClampedArray(painted);
+    applyEdgePreserve(full, source, width, height, palette, 100);
+    assert.notEqual(`${full[0]},${full[1]},${full[2]}`, `${full[4]},${full[5]},${full[6]}`);
+    const allowed = new Set(["128,30,128", "200,40,40", "40,40,200"]);
+    assert.equal(allowed.has(`${full[0]},${full[1]},${full[2]}`), true);
+    assert.equal(allowed.has(`${full[4]},${full[5]},${full[6]}`), true);
+    assert.equal(full[8], 128);
+    assert.equal(full[9], 30);
+    assert.equal(full[10], 128);
+    assert.equal(full[12], 0);
+    assert.equal(full[13], 255);
+    assert.equal(full[15], 0);
+    const softSource = createPixels(2, 1);
+    writePixel(softSource, { width: 2, height: 1 }, 0, 0, { r: 120, g: 120, b: 120, a: 255 });
+    writePixel(softSource, { width: 2, height: 1 }, 1, 0, { r: 124, g: 124, b: 124, a: 255 });
+    const soft = createPixels(2, 1);
+    writePixel(soft, { width: 2, height: 1 }, 0, 0, { r: 128, g: 30, b: 128, a: 255 });
+    writePixel(soft, { width: 2, height: 1 }, 1, 0, { r: 128, g: 30, b: 128, a: 255 });
+    const softBefore = new Uint8ClampedArray(soft);
+    applyEdgePreserve(soft, softSource, 2, 1, palette, 100);
+    assert.deepEqual(soft, softBefore);
+  });
+
+  it("keeps a gradient inside the reduced palette and fills empty slots first", () => {
+    const before = createPixels(4, 1);
+    writePixel(before, { width: 4, height: 1 }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(before, { width: 4, height: 1 }, 1, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(before, { width: 4, height: 1 }, 2, 0, { r: 0, g: 0, b: 255, a: 200 });
+    writePixel(before, { width: 4, height: 1 }, 3, 0, { r: 0, g: 0, b: 255, a: 255 });
+    const data = new Uint8ClampedArray(before);
+    writePixel(data, { width: 4, height: 1 }, 1, 0, { r: 128, g: 0, b: 128, a: 255 });
+    writePixel(data, { width: 4, height: 1 }, 2, 0, { r: 40, g: 0, b: 200, a: 200 });
+    const slots = [{ r: 255, g: 0, b: 0 }, { r: 0, g: 0, b: 255 }, null, null] as const;
+    const fitted = fitReducedGradient(data, before, slots);
+    assert.deepEqual(fitted.slots[2], { r: 128, g: 0, b: 128 });
+    assert.deepEqual(fitted.slots[3], { r: 40, g: 0, b: 200 });
+    assert.equal(readPixel(data, { width: 4, height: 1 }, 2, 0).a, 200);
+    assert.equal(readPixel(before, { width: 4, height: 1 }, 0, 0).r, 255);
+    const cappedBefore = new Uint8ClampedArray(before);
+    const capped = new Uint8ClampedArray(before);
+    writePixel(capped, { width: 4, height: 1 }, 1, 0, { r: 128, g: 0, b: 128, a: 90 });
+    const snapped = fitReducedGradient(capped, cappedBefore, [{ r: 255, g: 0, b: 0 }, { r: 0, g: 0, b: 255 }]);
+    assert.deepEqual(snapped.slots, [{ r: 255, g: 0, b: 0 }, { r: 0, g: 0, b: 255 }]);
+    assert.equal(readPixel(capped, { width: 4, height: 1 }, 1, 0).a, 90);
+    assert.equal(opaqueFitsSlots([capped], snapped.slots), true);
+    const blocked = new Uint8ClampedArray(before);
+    writePixel(blocked, { width: 4, height: 1 }, 1, 0, { r: 1, g: 2, b: 3, a: 255 });
+    assert.equal(constrainChangedRgb(blocked, before, []), true);
+    assert.deepEqual(readPixel(blocked, { width: 4, height: 1 }, 1, 0), readPixel(before, { width: 4, height: 1 }, 1, 0));
   });
 });
 
@@ -1725,6 +3402,128 @@ describe("pixel layer opacity and image planes", () => {
     writePixel(direct, size, 0, 0, { r: 0, g: 0, b: 255, a: 255 });
     blendPixelOverOpacity(direct, front, 50);
     assert.deepEqual([...front], before);
+  });
+
+  it("reuses one opaque pixel layer and leaves every other stack on the composite", () => {
+    const size = 2;
+    const ink = createPixels(size);
+    writePixel(ink, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    writePixel(ink, size, 1, 1, { r: 9, g: 8, b: 7, a: 0 });
+    const hidden = createPixels(size);
+    writePixel(hidden, size, 0, 0, { r: 4, g: 0, b: 0, a: 255 });
+    const layers = [
+      { id: "ink", visible: true, kind: "pixel" as const, pixels: ink, opacity: 100 },
+      { id: "off", visible: false, kind: "pixel" as const, pixels: hidden, opacity: 100 },
+    ];
+    const direct = singleOpaquePixelBuffer(layers, size, size, null);
+    assert.equal(direct, ink);
+    const flat = compositePixelLayers(layers, size, size);
+    assert.notEqual(flat, ink);
+    assert.deepEqual(readPixel(flat, size, 0, 0), { r: 1, g: 2, b: 3, a: 255 });
+    assert.deepEqual(readPixel(flat, size, 1, 1), { r: 0, g: 0, b: 0, a: 0 });
+    assert.equal(singleOpaquePixelBuffer([{ id: "ink", visible: true, pixels: ink, opacity: 40 }], size, size), null);
+    assert.equal(
+      singleOpaquePixelBuffer(
+        [
+          { id: "a", visible: true, pixels: ink },
+          { id: "b", visible: true, pixels: hidden },
+        ],
+        size,
+        size,
+      ),
+      null,
+    );
+    const image = createPixels(size);
+    assert.equal(
+      singleOpaquePixelBuffer(
+        [
+          { id: "ink", visible: true, kind: "pixel", pixels: ink },
+          { id: "guide", visible: true, kind: "image", pixels: image },
+        ],
+        size,
+        size,
+      ),
+      null,
+    );
+    const active = createPixels(size);
+    writePixel(active, size, 0, 1, { r: 5, g: 5, b: 5, a: 128 });
+    assert.equal(singleOpaquePixelBuffer(layers, size, size, { id: "ink", pixels: active }), active);
+    assert.equal(singleOpaquePixelBuffer([{ id: "ink", visible: true, pixels: ink }], size, 3), null);
+  });
+
+  it("composites only the dirty rectangle and still copies one opaque layer raw", () => {
+    const size = 4;
+    const back = createPixels(size);
+    const front = createPixels(size);
+    writePixel(back, size, 0, 0, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(back, size, 1, 1, { r: 0, g: 255, b: 0, a: 255 });
+    writePixel(back, size, 3, 3, { r: 255, g: 255, b: 0, a: 128 });
+    writePixel(front, size, 1, 1, { r: 255, g: 0, b: 0, a: 0 });
+    front[4] = 9;
+    front[5] = 8;
+    front[6] = 7;
+    writePixel(front, size, 2, 2, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(front, size, 3, 3, { r: 255, g: 255, b: 255, a: 128 });
+    const hidden = createPixels(size);
+    writePixel(hidden, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    const image = createPixels(2, 2);
+    writePixel(image, 2, 0, 0, { r: 0, g: 255, b: 255, a: 255 });
+    const layers = [
+      { id: "guide", visible: true, kind: "image" as const, pixels: image, opacity: 100, x: 0, y: 0, imgW: 2, imgH: 2 },
+      { id: "front", visible: true, kind: "pixel" as const, pixels: front, opacity: 40 },
+      { id: "back", visible: true, kind: "pixel" as const, pixels: back, opacity: 100 },
+      { id: "off", visible: false, kind: "pixel" as const, pixels: hidden, opacity: 100 },
+    ];
+    const full = compositePixelLayers(layers, size, size);
+    const boxes = [
+      { x: 0, y: 0, w: 1, h: 1 },
+      { x: 1, y: 1, w: 2, h: 2 },
+      { x: 3, y: 3, w: 1, h: 1 },
+      { x: 0, y: 0, w: 4, h: 4 },
+      { x: -2, y: 2, w: 3, h: 4 },
+    ];
+    for (const rect of boxes) {
+      const part = compositePixelRect(layers, size, size, rect);
+      assert.ok(part);
+      for (let y = 0; y < part.h; y += 1) {
+        for (let x = 0; x < part.w; x += 1) {
+          assert.deepEqual(readPixel(part.pixels, { width: part.w, height: part.h }, x, y), readPixel(full, size, part.x + x, part.y + y));
+        }
+      }
+      const ghost = previewAlpha(full, size);
+      const ghostPart = previewAlpha(part.pixels, { width: part.w, height: part.h });
+      const baked = bakeOpaque(full);
+      const bakedPart = bakeOpaque(part.pixels);
+      for (let y = 0; y < part.h; y += 1) {
+        for (let x = 0; x < part.w; x += 1) {
+          assert.deepEqual(readPixel(ghostPart, { width: part.w, height: part.h }, x, y), readPixel(ghost, size, part.x + x, part.y + y));
+          assert.deepEqual(readPixel(bakedPart, { width: part.w, height: part.h }, x, y), readPixel(baked, size, part.x + x, part.y + y));
+        }
+      }
+    }
+    assert.equal(compositePixelRect(layers, size, size, { x: 8, y: 8, w: 2, h: 2 }), null);
+    const alone = createPixels(size);
+    writePixel(alone, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    alone[4] = 9;
+    alone[5] = 8;
+    alone[6] = 7;
+    const raw = compositePixelRect([{ id: "ink", visible: true, pixels: alone, opacity: 100 }], size, size, { x: 1, y: 0, w: 1, h: 1 });
+    assert.ok(raw);
+    assert.deepEqual([...raw.pixels], [9, 8, 7, 0]);
+    const replaced = createPixels(size);
+    writePixel(replaced, size, 2, 2, { r: 4, g: 5, b: 6, a: 255 });
+    const live = compositePixelRect(layers, size, size, { x: 2, y: 2, w: 1, h: 1 }, { id: "front", pixels: replaced });
+    const liveFull = compositePixelLayers(layers, size, size, { id: "front", pixels: replaced });
+    assert.ok(live);
+    assert.deepEqual(readPixel(live.pixels, { width: 1, height: 1 }, 0, 0), readPixel(liveFull, size, 2, 2));
+    const noGuide = compositePixelRect(layers, size, size, { x: 0, y: 0, w: 1, h: 1 }, null, { guides: false });
+    const noGuideFull = compositePixelLayers(layers, size, size, null, { guides: false });
+    assert.ok(noGuide);
+    assert.deepEqual(readPixel(noGuide.pixels, { width: 1, height: 1 }, 0, 0), readPixel(noGuideFull, size, 0, 0));
+    assert.deepEqual(unionPixelRect(null, 0, 0, 1, 1, size, size), { x: 0, y: 0, w: 1, h: 1 });
+    assert.deepEqual(unionPixelRect({ x: 0, y: 0, w: 1, h: 1 }, 2, 2, 1, 1, size, size), { x: 0, y: 0, w: 3, h: 3 });
+    assert.deepEqual(unionPixelRect(null, -2, 1, 4, 2, size, size), { x: 0, y: 1, w: 2, h: 2 });
+    assert.equal(unionPixelRect(null, -5, -5, 2, 2, size, size), null);
   });
 
   it("keeps a reference image out of the finished picture and on the canvas preview", () => {
@@ -1859,5 +3658,1030 @@ describe("pixel layer move", () => {
     const grown = rebasePixelRest(moved.pixels, 4, 4, moved.rest, 8, 4, 0, 0);
     assert.deepEqual(readPixel(grown.pixels, { width: 8, height: 4 }, 5, 1), { r: 4, g: 5, b: 6, a: 255 });
     assert.deepEqual(readPixel(moved.rest.pixels, 4, 1, 1), { r: 4, g: 5, b: 6, a: 255 });
+  });
+});
+
+describe("saved reduced palettes", () => {
+  it("keeps each color count in its own five slots", () => {
+    const four = [{ r: 1, g: 0, b: 0 }, { r: 2, g: 0, b: 0 }, { r: 3, g: 0, b: 0 }, { r: 4, g: 0, b: 0 }];
+    const eight = Array.from({ length: 8 }, (_, index) => ({ r: index, g: 9, b: 0 }));
+    let bank = putPaletteBank(emptyPaletteBank(), 4, 0, four);
+    bank = putPaletteBank(bank, 8, 0, eight);
+    bank = putPaletteBank(bank, 4, 0, four.map((color) => ({ ...color, r: color.r + 10 })));
+    const back = parsePaletteBank(encodePaletteBank(bank));
+    assert.equal(back[4][0]?.[0]?.r, 11);
+    assert.equal(back[8][0]?.[0]?.g, 9);
+    assert.equal(back[8][0]?.length, 8);
+    assert.equal(back[16][0], null);
+    assert.equal(back[32][4], null);
+    assert.equal(parsePaletteBank("nope")[4][0], null);
+  });
+
+  it("remaps dots by slot index without chaining or touching clear cells", () => {
+    const data = createPixels(2);
+    writePixel(data, 2, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(data, 2, 1, 0, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(data, 2, 0, 1, { r: 255, g: 0, b: 0, a: 0 });
+    const swaps = paletteSlotSwaps(
+      [{ r: 255, g: 0, b: 0 }, { r: 0, g: 0, b: 255 }],
+      [{ r: 0, g: 0, b: 255 }, { r: 0, g: 255, b: 0 }],
+    );
+    assert.equal(applyRgbSwaps(data, swaps), 2);
+    assert.deepEqual(readPixel(data, { width: 2, height: 2 }, 0, 0), { r: 0, g: 0, b: 255, a: 255 });
+    assert.deepEqual(readPixel(data, { width: 2, height: 2 }, 1, 0), { r: 0, g: 255, b: 0, a: 255 });
+    assert.deepEqual(readPixel(data, { width: 2, height: 2 }, 0, 1), { r: 255, g: 0, b: 0, a: 0 });
+  });
+
+  it("accepts an initial palette only when the color count matches", () => {
+    const four = { count: 4 as const, slots: [{ r: 1, g: 0, b: 0 }, { r: 2, g: 0, b: 0 }, { r: 3, g: 0, b: 0 }, { r: 4, g: 0, b: 0 }], generated: [{ r: 1, g: 0, b: 0 }, { r: 2, g: 0, b: 0 }, { r: 3, g: 0, b: 0 }, { r: 4, g: 0, b: 0 }] };
+    const frozen = cloneReducedPalette(four);
+    four.slots[0] = { r: 9, g: 9, b: 9 };
+    assert.equal(frozen?.slots[0]?.r, 1);
+    assert.equal(initialPaletteReady(four, frozen), true);
+    assert.equal(initialPaletteReady({ count: 8, slots: [] }, frozen), false);
+    assert.equal(initialPaletteReady(four, null), false);
+  });
+
+  it("undoes and redoes recolor steps without touching the steps that were replaced", () => {
+    const origin = [{ r: 1, g: 0, b: 0 }, { r: 2, g: 0, b: 0 }];
+    const red = [{ r: 9, g: 0, b: 0 }, { r: 2, g: 0, b: 0 }];
+    const blue = [{ r: 9, g: 0, b: 1 }, { r: 2, g: 0, b: 0 }];
+    let trail = noteRecolorTrail(emptyRecolorTrail(origin), red);
+    trail = noteRecolorTrail(trail, blue);
+    assert.equal(trail.past.length, 2);
+    trail = undoRecolorTrail(trail);
+    assert.equal(trail.slots[0]?.b, 0);
+    assert.equal(trail.future.length, 1);
+    trail = noteRecolorTrail(trail, [{ r: 4, g: 4, b: 4 }, { r: 2, g: 0, b: 0 }]);
+    assert.equal(trail.future.length, 0);
+    trail = undoRecolorTrail(undoRecolorTrail(trail));
+    assert.equal(trail.slots[0]?.r, 1);
+    assert.equal(undoRecolorTrail(trail), trail);
+    trail = redoRecolorTrail(trail);
+    assert.equal(trail.slots[0]?.r, 9);
+    trail = resetRecolorTrail(origin);
+    assert.equal(trail.past.length, 0);
+    assert.equal(trail.future.length, 0);
+    assert.equal(trail.slots[0]?.r, 1);
+  });
+});
+
+describe("imported dot adjustments", () => {
+  const plain = {
+    brightness: 0,
+    contrast: 0,
+    value: false,
+    edge: false,
+    edgeStrength: 100,
+  };
+
+  it("matches a plain fit when every adjustment is off and does not change the source", () => {
+    const src = new Uint8ClampedArray(8 * 4 * 4);
+    for (let index = 0; index < 8 * 4; index += 1) {
+      src[index * 4] = index * 8;
+      src[index * 4 + 1] = 40;
+      src[index * 4 + 2] = 200 - index * 4;
+      src[index * 4 + 3] = index === 0 ? 0 : 255;
+    }
+    const before = src.slice();
+    const dots = composeImportedDots(src, 8, 4, 4, 4, plain);
+    assert.deepEqual(dots, blitContain(src, 8, 4, 4, 4));
+    assert.deepEqual(src, before);
+    assert.equal(dots[3], 0);
+  });
+
+  it("recomputes from the source instead of stacking adjustments", () => {
+    const src = new Uint8ClampedArray([10, 20, 30, 255, 200, 10, 10, 255, 10, 180, 40, 255, 0, 0, 0, 0]);
+    const once = composeImportedDots(src, 2, 2, 2, 2, { ...plain, brightness: 40, contrast: -20 });
+    const twice = composeImportedDots(src, 2, 2, 2, 2, { ...plain, brightness: 40, contrast: -20 });
+    assert.deepEqual(once, twice);
+    assert.ok(once[0] > src[0]);
+  });
+
+  it("limits opaque colors when value preservation is on", () => {
+    const src = new Uint8ClampedArray(80 * 4);
+    for (let index = 0; index < 80; index += 1) {
+      src[index * 4] = (index * 3) % 256;
+      src[index * 4 + 1] = (index * 5) % 256;
+      src[index * 4 + 2] = (index * 7) % 256;
+      src[index * 4 + 3] = 255;
+    }
+    const countOpaque = (data: Uint8ClampedArray) => {
+      const seen = new Set<number>();
+      for (let index = 0; index + 3 < data.length; index += 4) {
+        if ((data[index + 3] ?? 0) <= 0) continue;
+        seen.add(((data[index] ?? 0) << 16) | ((data[index + 1] ?? 0) << 8) | (data[index + 2] ?? 0));
+      }
+      return seen.size;
+    };
+    const fitted = composeImportedDots(src, 10, 8, 10, 8, plain);
+    const valued = composeImportedDots(src, 10, 8, 10, 8, { ...plain, value: true });
+    assert.ok(countOpaque(fitted) > 32);
+    assert.ok(countOpaque(valued) <= 32);
+    assert.notDeepEqual(fitted, valued);
+  });
+});
+
+describe("pixel stamps", () => {
+  it("trims clear margins and keeps partial alpha without changing the source", () => {
+    const src = new Uint8ClampedArray(4 * 3 * 4);
+    src[3] = 128;
+    src[0] = 10;
+    src[1] = 20;
+    src[2] = 30;
+    src[(1 * 4 + 2) * 4] = 1;
+    src[(1 * 4 + 2) * 4 + 1] = 2;
+    src[(1 * 4 + 2) * 4 + 2] = 3;
+    src[(1 * 4 + 2) * 4 + 3] = 255;
+    const before = src.slice();
+    const cut = trimStampPixels(src, 4, 3);
+    assert.ok(cut);
+    assert.equal(cut.width, 3);
+    assert.equal(cut.height, 2);
+    assert.equal(cut.rgba[3], 128);
+    assert.equal(cut.rgba[0], 10);
+    assert.equal(cut.rgba[(1 * 3 + 2) * 4 + 3], 255);
+    assert.equal(cut.rgba[(1 * 3 + 1) * 4 + 3], 0);
+    assert.deepEqual(src, before);
+  });
+
+  it("returns null when the layer is fully clear", () => {
+    assert.equal(trimStampPixels(new Uint8ClampedArray(8), 2, 1), null);
+  });
+
+  it("places stamp colors and alpha, skips clear stamp cells, and leaves the stamp alone", () => {
+    const dest = new Uint8ClampedArray(4 * 3 * 4);
+    dest[0] = 9;
+    dest[3] = 255;
+    const rgba = new Uint8ClampedArray([
+      1, 2, 3, 255,
+      0, 0, 0, 0,
+      4, 5, 6, 80,
+      7, 8, 9, 255,
+    ]);
+    const stamp = { width: 2, height: 2, rgba };
+    const beforeStamp = rgba.slice();
+    const wrote = paintStamp(dest, 4, 3, stamp, 1, 1, null);
+    assert.equal(wrote, 3);
+    assert.equal(dest[0], 9);
+    assert.equal(dest[(1 * 4 + 1) * 4], 1);
+    assert.equal(dest[(1 * 4 + 1) * 4 + 3], 255);
+    assert.equal(dest[(1 * 4 + 2) * 4 + 3], 0);
+    assert.equal(dest[(2 * 4 + 1) * 4], 4);
+    assert.equal(dest[(2 * 4 + 1) * 4 + 3], 80);
+    assert.equal(dest[(2 * 4 + 2) * 4], 7);
+    assert.deepEqual(rgba, beforeStamp);
+  });
+
+  it("does not paint outside a selection", () => {
+    const dest = new Uint8ClampedArray(2 * 2 * 4);
+    const stamp = { width: 2, height: 1, rgba: new Uint8ClampedArray([1, 0, 0, 255, 2, 0, 0, 255]) };
+    const wrote = paintStamp(dest, 2, 2, stamp, 0, 0, { kind: "rect", rect: { x: 1, y: 0, w: 1, h: 1 } });
+    assert.equal(wrote, 1);
+    assert.equal(dest[3], 0);
+    assert.equal(dest[4], 2);
+    assert.equal(dest[7], 255);
+  });
+
+  it("centers a stamp on the clicked cell for odd and even sizes", () => {
+    assert.deepEqual(stampOrigin(10, 8, 5, 5), { x: 8, y: 6 });
+    assert.deepEqual(stampOrigin(10, 8, 4, 2), { x: 9, y: 8 });
+    assert.deepEqual(stampOrigin(3, 3, 1, 1), { x: 3, y: 3 });
+    const rgba = new Uint8ClampedArray(3 * 1 * 4);
+    rgba.set([1, 0, 0, 255, 2, 0, 0, 255, 3, 0, 0, 255]);
+    const dest = new Uint8ClampedArray(8 * 1 * 4);
+    const origin = stampOrigin(4, 0, 3, 1);
+    paintStamp(dest, 8, 1, { width: 3, height: 1, rgba }, origin.x, origin.y, null);
+    assert.equal(dest[(4 * 4) + 0], 2);
+    assert.equal(dest[(3 * 4) + 0], 1);
+    assert.equal(dest[(5 * 4) + 0], 3);
+  });
+
+  it("names and stores stamps in order", () => {
+    assert.equal(nextStampName([]), "スタンプ1");
+    assert.equal(nextStampName(["スタンプ1", "花", "スタンプ3"]), "スタンプ4");
+    const raw = encodeStampList([
+      { id: "a", name: "スタンプ1", width: 2, height: 1, png: "aaa" },
+      { id: "a", name: "重複", width: 1, height: 1, png: "bbb" },
+      { id: "b", name: "   ", width: 1, height: 1, png: "ccc" },
+      { id: "c", name: "花", width: 1, height: 2, png: "ddd" },
+    ]);
+    const parsed = parseStampList(raw);
+    assert.deepEqual(parsed.map((entry) => entry.id), ["a", "c"]);
+    assert.equal(parsed[1]?.name, "花");
+    assert.deepEqual(parseStampList("{"), []);
+  });
+});
+
+describe("layer undo snapshots", () => {
+  const plane = (pixels: Uint8ClampedArray) => ({ x: 1, y: 2, width: 1, height: 1, pixels });
+
+  it("keeps live pixels for layers that were not saved and copies the ones that were", () => {
+    const kept = createPixels(1);
+    kept.set([1, 2, 3, 255]);
+    const saved = createPixels(1);
+    saved.set([9, 8, 7, 255]);
+    const rest = createPixels(1);
+    rest.set([4, 5, 6, 255]);
+    const liveKept = { id: "b", visible: false, pixels: kept, rest: null };
+    const restored = restoreHistoryLayerPixels(
+      [
+        { id: "b", visible: true },
+        { id: "a", visible: true },
+      ],
+      [{ id: "a", pixels: saved, rest: plane(rest) }],
+      [liveKept, { id: "a", visible: true, pixels: createPixels(1), rest: null }],
+    );
+    assert.ok(restored);
+    assert.deepEqual(restored.map((layer) => layer.id), ["b", "a"]);
+    assert.equal(restored[0]?.fromSnapshot, false);
+    assert.equal(restored[0]?.pixels, kept);
+    assert.equal(restored[0]?.visible, false);
+    assert.equal(restored[1]?.fromSnapshot, true);
+    assert.equal(restored[1]?.visible, true);
+    assert.notEqual(restored[1]?.pixels, saved);
+    assert.deepEqual(restored[1]?.pixels, saved);
+    restored[1]!.pixels[0] = 0;
+    assert.equal(saved[0], 9);
+    assert.notEqual(restored[1]?.rest?.pixels, rest);
+    assert.equal(restored[1]?.rest?.pixels[0], 4);
+  });
+
+  it("uses the snapshot visibility only for a layer that is not on the canvas", () => {
+    const pixels = createPixels(1);
+    const restored = restoreHistoryLayerPixels(
+      [{ id: "gone", visible: false }],
+      [{ id: "gone", pixels, rest: null }],
+      [],
+    );
+    assert.equal(restored?.[0]?.visible, false);
+    assert.equal(restored?.[0]?.fromSnapshot, true);
+    assert.equal(restoreHistoryLayerPixels([{ id: "gone", visible: true }], [], []), null);
+  });
+
+  it("asks redo to store changed layers and layers that exist only on the current side", () => {
+    assert.deepEqual(historyRedoChangedIds(["a", "b"], ["a"], ["a", "b"]), ["a"]);
+    assert.deepEqual(historyRedoChangedIds(["a"], [], ["a", "c"]), ["c"]);
+    assert.deepEqual(historyRedoChangedIds(["a", "b"], ["b"], ["a"]), ["b"]);
+    assert.deepEqual(historyRedoChangedIds(["a", "b"], ["a", "b"], ["a", "b", "c"]), ["a", "b", "c"]);
+  });
+});
+
+describe("pen eraser stamp diffs", () => {
+  const copy = (data: Uint8ClampedArray) => new Uint8ClampedArray(data);
+  const paintCell = (data: Uint8ClampedArray, size: number, x: number, y: number, color: { r: number; g: number; b: number; a: number }) => {
+    writePixel(data, size, x, y, color);
+  };
+
+  const roundTrip = (before: Uint8ClampedArray, after: Uint8ClampedArray) => {
+    const diff = historyPixelDiff("layer", before, after);
+    assert.ok(diff);
+    assert.equal(historyPixelDiffPrefersFull(diff.cells.length, before.length), false);
+    assert.equal(historyPixelDiffSize(diff), historyPixelDiffBytes(diff.cells.length));
+    const storedBefore = new Uint8Array(diff.before);
+    const storedAfter = new Uint8Array(diff.after);
+    const storedCells = new Uint32Array(diff.cells);
+    const undo = copy(after);
+    assert.equal(applyHistoryPixelDiff(undo, diff, "before"), true);
+    assert.deepEqual(undo, before);
+    const redoDiff = invertHistoryPixelDiff(diff, after, "after");
+    assert.ok(redoDiff);
+    const redo = copy(undo);
+    assert.equal(applyHistoryPixelDiff(redo, redoDiff, "after"), true);
+    assert.deepEqual(redo, after);
+    assert.equal(applyHistoryPixelDiff(redo, diff, "before"), true);
+    assert.deepEqual(redo, before);
+    assert.equal(applyHistoryPixelDiff(redo, redoDiff, "after"), true);
+    assert.deepEqual(redo, after);
+    undo[0] = undo[0] === 0 ? 1 : 0;
+    assert.deepEqual(diff.before, storedBefore);
+    assert.deepEqual(diff.after, storedAfter);
+    assert.deepEqual(diff.cells, storedCells);
+    assert.deepEqual(redoDiff.before, storedBefore);
+    return diff;
+  };
+
+  it("stores nothing when the same RGBA is written again, including a clear cell", () => {
+    const size = 4;
+    const before = createPixels(size);
+    paintCell(before, size, 1, 1, { r: 9, g: 8, b: 7, a: 0 });
+    paintCell(before, size, 2, 2, { r: 4, g: 5, b: 6, a: 255 });
+    const after = copy(before);
+    writePixel(after, size, 1, 1, { r: 9, g: 8, b: 7, a: 0 });
+    writePixel(after, size, 0, 0, PIXEL_CLEAR);
+    writeRgb(after, size, 2, 2, { r: 4, g: 5, b: 6 });
+    assert.equal(historyPixelDiff("layer", before, after), null);
+    assert.equal(countChangedPixels(before, after), 0);
+    assert.equal(historyPixelDiff("layer", before, createPixels(size + 1)), null);
+  });
+
+  it("round-trips one pixel, a drag, and an erase without touching the other cells", () => {
+    const size = 8;
+    const before = createPixels(size);
+    paintCell(before, size, 2, 2, { r: 9, g: 8, b: 7, a: 0 });
+    paintCell(before, size, 3, 3, { r: 1, g: 2, b: 3, a: 255 });
+    const one = copy(before);
+    paintCell(one, size, 1, 1, { r: 20, g: 30, b: 40, a: 255 });
+    const oneDiff = roundTrip(before, one);
+    assert.deepEqual([...oneDiff.cells], [1 * size + 1]);
+    assert.deepEqual([...oneDiff.before], [0, 0, 0, 0]);
+    assert.deepEqual([...oneDiff.after], [20, 30, 40, 255]);
+
+    const line = copy(before);
+    for (const step of bresenham(0, 0, 4, 2)) paintCell(line, size, step.x, step.y, { r: 4, g: 5, b: 6, a: 200 });
+    const lineDiff = roundTrip(before, line);
+    assert.ok(lineDiff.cells.length > 1);
+    assert.equal(lineDiff.cells.length, bresenham(0, 0, 4, 2).length);
+
+    const erased = copy(line);
+    for (const step of bresenham(0, 0, 4, 2)) paintCell(erased, size, step.x, step.y, PIXEL_CLEAR);
+    const eraseDiff = roundTrip(line, erased);
+    assert.equal(eraseDiff.cells.length, lineDiff.cells.length);
+    assert.deepEqual(readPixel(erased, size, 2, 2), { r: 9, g: 8, b: 7, a: 0 });
+    const undone = copy(erased);
+    applyHistoryPixelDiff(undone, eraseDiff, "before");
+    assert.deepEqual(readPixel(undone, size, 2, 2), { r: 9, g: 8, b: 7, a: 0 });
+    assert.deepEqual(undone, line);
+  });
+
+  it("keeps RGB when only alpha changes and restores RGB that sat under a clear cell", () => {
+    const size = 3;
+    const before = createPixels(size);
+    paintCell(before, size, 0, 0, { r: 9, g: 8, b: 7, a: 0 });
+    paintCell(before, size, 1, 0, { r: 4, g: 5, b: 6, a: 255 });
+    const after = copy(before);
+    assert.equal(writeAlpha(after, size, 1, 0, 128), true);
+    paintCell(after, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    const diff = roundTrip(before, after);
+    assert.equal(diff.cells.length, 2);
+    const alphaCell = [...diff.cells].indexOf(0);
+    const clearCell = [...diff.cells].indexOf(0);
+    assert.equal(alphaCell >= 0 || clearCell >= 0, true);
+    const undone = copy(after);
+    applyHistoryPixelDiff(undone, diff, "before");
+    assert.deepEqual(readPixel(undone, size, 0, 0), { r: 9, g: 8, b: 7, a: 0 });
+    assert.deepEqual(readPixel(undone, size, 1, 0), { r: 4, g: 5, b: 6, a: 255 });
+    assert.deepEqual(readPixel(undone, size, 2, 2), { r: 0, g: 0, b: 0, a: 0 });
+  });
+
+  it("diffs a stamp, including a clipped edge, a clear stamp cell, and a cell outside the selection", () => {
+    const size = 6;
+    const before = createPixels(size);
+    paintCell(before, size, 0, 0, { r: 9, g: 8, b: 7, a: 40 });
+    paintCell(before, size, 2, 2, { r: 1, g: 1, b: 1, a: 255 });
+    const stamp = {
+      width: 3,
+      height: 2,
+      rgba: new Uint8ClampedArray([
+        10, 0, 0, 255, 0, 0, 0, 0, 11, 0, 0, 180,
+        12, 0, 0, 255, 13, 0, 0, 255, 14, 0, 0, 255,
+      ]),
+    };
+    const origin = stampOrigin(0, 0, stamp.width, stamp.height);
+    const clipped = copy(before);
+    const wrote = paintStamp(clipped, size, size, stamp, origin.x, origin.y, null);
+    assert.ok(wrote > 0);
+    const diff = roundTrip(before, clipped);
+    assert.deepEqual(readPixel(clipped, size, 0, 0), { r: 9, g: 8, b: 7, a: 40 });
+    assert.equal([...diff.cells].includes(0), false);
+    assert.equal([...diff.cells].includes(1), true);
+
+    const selectedBefore = copy(before);
+    paintCell(selectedBefore, size, 3, 3, { r: 8, g: 7, b: 6, a: 90 });
+    const selection = { kind: "rect" as const, rect: { x: 2, y: 2, w: 1, h: 1 } };
+    const selected = copy(selectedBefore);
+    paintStamp(selected, size, size, stamp, 2, 2, selection);
+    assert.equal(readPixel(selected, size, 3, 3).r, 8);
+    assert.notDeepEqual(readPixel(selected, size, 2, 2), readPixel(selectedBefore, size, 2, 2));
+    const selectedDiff = roundTrip(selectedBefore, selected);
+    assert.equal([...selectedDiff.cells].includes(3 * size + 3), false);
+    assert.equal([...selectedDiff.cells].includes(2 * size + 2), true);
+  });
+
+  it("includes both sides of a symmetry stroke and skips cells the selection rejects", () => {
+    const size = 8;
+    const before = createPixels(size);
+    const axis = { x0: 3, y0: 0, x1: 3, y1: 7 };
+    const selection = { kind: "rect" as const, rect: { x: 0, y: 0, w: 5, h: 8 } };
+    const cells = symmetricStampCells([{ x: 1, y: 2 }, { x: 1, y: 3 }], axis, size, (x, y) => selectionHas(selection, x, y, size));
+    assert.ok(cells.length >= 2);
+    const after = copy(before);
+    for (const cell of cells) paintCell(after, size, cell.x, cell.y, { r: 3, g: 4, b: 5, a: 255 });
+    const outside = reflectPixel(1, 2, axis);
+    assert.ok(outside);
+    if (outside.x >= 5) assert.equal(readPixel(after, size, outside.x, outside.y).a, 0);
+    const diff = roundTrip(before, after);
+    assert.deepEqual([...diff.cells].sort((a, b) => a - b), cells.map((cell) => cell.y * size + cell.x).sort((a, b) => a - b));
+  });
+
+  it("does not record a pixel perfect jaggy once it is restored, and keeps the RGB that was there", () => {
+    const size = 8;
+    const before = createPixels(size);
+    paintCell(before, size, 1, 0, { r: 9, g: 8, b: 7, a: 0 });
+    paintCell(before, size, 2, 1, { r: 4, g: 3, b: 2, a: 0 });
+    const after = copy(before);
+    const points: { x: number; y: number }[] = [];
+    const steps = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 2, y: 1 },
+      { x: 2, y: 2 },
+      { x: 3, y: 2 },
+    ];
+    for (const step of steps) {
+      commitPerfectPixel(points, after, before, size, step, (x, y) => writeRgb(after, size, x, y, { r: 200, g: 10, b: 10 }));
+    }
+    assert.equal(readPixel(after, size, 1, 0).a, 0);
+    assert.deepEqual(readPixel(after, size, 1, 0), { r: 9, g: 8, b: 7, a: 0 });
+    const diff = roundTrip(before, after);
+    assert.equal([...diff.cells].includes(0 * size + 1), false);
+    assert.equal([...diff.cells].includes(1 * size + 2), false);
+    assert.equal([...diff.cells].includes(0), true);
+    assert.equal([...diff.cells].includes(2 * size + 2), true);
+  });
+
+  it("mirrors a perfect stroke and still restores every changed cell", () => {
+    const size = 8;
+    const before = createPixels(size);
+    const axis = { x0: 3, y0: 0, x1: 3, y1: 7 };
+    const points: { x: number; y: number }[] = [];
+    const steps = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 2, y: 1 },
+      { x: 2, y: 2 },
+      { x: 3, y: 2 },
+    ];
+    const after = copy(before);
+    for (const step of steps) notePerfectStep(points, step);
+    const cells = symmetricStampCells(points, axis, size, null);
+    for (const cell of cells) paintCell(after, size, cell.x, cell.y, { r: 200, g: 10, b: 10, a: 255 });
+    const diff = roundTrip(before, after);
+    assert.ok(diff.cells.length >= steps.length);
+    assert.ok(diff.cells.length >= 2);
+  });
+
+  it("undoes and redoes several strokes, then a new stroke drops redo", () => {
+    const size = 6;
+    let current = createPixels(size);
+    const undo: { diff: HistoryPixelDiff; side: "before" | "after" }[] = [];
+    const redo: { diff: HistoryPixelDiff; side: "before" | "after" }[] = [];
+    const originals: Uint8ClampedArray[] = [];
+    const results: Uint8ClampedArray[] = [];
+    const commit = (next: Uint8ClampedArray) => {
+      const diff = historyPixelDiff("layer", current, next);
+      assert.ok(diff);
+      undo.push({ diff, side: "before" });
+      if (undo.length > PIXEL_HISTORY_LIMIT) undo.shift();
+      redo.length = 0;
+      originals.push(copy(current));
+      current = copy(next);
+      results.push(copy(current));
+    };
+    const stepUndo = () => {
+      const entry = undo.pop();
+      assert.ok(entry);
+      const inverted = invertHistoryPixelDiff(entry.diff, current, entry.side === "after" ? "before" : "after");
+      assert.ok(inverted);
+      assert.equal(applyHistoryPixelDiff(current, entry.diff, entry.side), true);
+      redo.push({ diff: inverted, side: entry.side === "after" ? "before" : "after" });
+    };
+    const stepRedo = () => {
+      const entry = redo.pop();
+      assert.ok(entry);
+      const inverted = invertHistoryPixelDiff(entry.diff, current, entry.side === "after" ? "before" : "after");
+      assert.ok(inverted);
+      assert.equal(applyHistoryPixelDiff(current, entry.diff, entry.side), true);
+      undo.push({ diff: inverted, side: entry.side === "after" ? "before" : "after" });
+    };
+    const first = copy(current);
+    paintCell(first, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    commit(first);
+    const second = copy(current);
+    for (const step of bresenham(1, 1, 4, 1)) paintCell(second, size, step.x, step.y, { r: 8, g: 0, b: 0, a: 128 });
+    commit(second);
+    const drawn = copy(current);
+    stepUndo();
+    assert.deepEqual(current, results[0]);
+    stepUndo();
+    assert.deepEqual(current, originals[0]);
+    stepRedo();
+    stepRedo();
+    assert.deepEqual(current, drawn);
+    stepUndo();
+    stepRedo();
+    assert.deepEqual(current, drawn);
+    const third = copy(current);
+    paintCell(third, size, 5, 5, { r: 7, g: 7, b: 7, a: 255 });
+    commit(third);
+    assert.equal(redo.length, 0);
+    assert.deepEqual(current, third);
+  });
+
+  it("refuses a diff that does not fit and leaves the buffer untouched", () => {
+    const target = new Uint8ClampedArray([9, 8, 7, 6]);
+    const diff = {
+      id: "layer",
+      cells: new Uint32Array([0, 4]),
+      before: new Uint8Array(8),
+      after: new Uint8Array([1, 1, 1, 1, 2, 2, 2, 2]),
+    };
+    assert.equal(applyHistoryPixelDiff(target, diff, "after"), false);
+    assert.deepEqual([...target], [9, 8, 7, 6]);
+    assert.equal(invertHistoryPixelDiff(diff, target, "after"), null);
+  });
+
+  it("keeps a whole layer when the diff would be at least as large", () => {
+    const full = createPixels(2);
+    const changed = copy(full);
+    paintCell(changed, 2, 0, 0, { r: 1, g: 0, b: 0, a: 255 });
+    paintCell(changed, 2, 1, 0, { r: 2, g: 0, b: 0, a: 255 });
+    const count = countChangedPixels(full, changed);
+    assert.equal(count, 2);
+    assert.equal(historyPixelDiffPrefersFull(count ?? 0, full.length), true);
+    assert.equal(historyPixelDiffBytes(1) < full.length, true);
+    const kept = copy(full);
+    const diff = historyPixelDiff("layer", full, changed);
+    assert.ok(diff);
+    assert.equal(historyPixelDiffSize(diff) >= full.length, true);
+    assert.deepEqual(kept, full);
+  });
+
+  it("measures diff bytes for 1, 10, 100, and 1000 changed pixels", () => {
+    const samples = [1, 10, 100, 1000];
+    for (const count of samples) {
+      const width = 64;
+      const before = createPixels(width);
+      const after = copy(before);
+      for (let index = 0; index < count; index += 1) {
+        const x = index % width;
+        const y = Math.floor(index / width);
+        paintCell(after, width, x, y, { r: 1, g: 2, b: 3, a: index === 3 ? 10 : 255 });
+      }
+      const diff = historyPixelDiff("layer", before, after);
+      assert.ok(diff);
+      assert.equal(diff.cells.length, count);
+      assert.equal(diff.cells.byteLength, count * 4);
+      assert.equal(diff.before.byteLength, count * 4);
+      assert.equal(diff.after.byteLength, count * 4);
+      assert.equal(historyPixelDiffSize(diff), count * 12);
+    }
+  });
+});
+
+describe("fill replace selection diffs", () => {
+  const copy = (data: Uint8ClampedArray) => new Uint8ClampedArray(data);
+  const put = (data: Uint8ClampedArray, size: number, x: number, y: number, color: { r: number; g: number; b: number; a: number }) => {
+    writePixel(data, size, x, y, color);
+  };
+  const fillBlock = (
+    data: Uint8ClampedArray,
+    size: number,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number,
+    color: { r: number; g: number; b: number; a: number },
+  ) => {
+    for (let y = y0; y < y0 + h; y += 1) {
+      for (let x = x0; x < x0 + w; x += 1) put(data, size, x, y, color);
+    }
+  };
+
+  type Recorded =
+    | { kind: "none" }
+    | { kind: "full"; before: Uint8ClampedArray }
+    | { kind: "diff"; diff: HistoryPixelDiff };
+
+  /** Same choice as pushPixelChange: nothing, a pixel diff, or the whole layer. */
+  const recordChange = (before: Uint8ClampedArray, after: Uint8ClampedArray): Recorded => {
+    if (before.length !== after.length || (before.length & 3) !== 0) return { kind: "full", before: copy(before) };
+    const count = countChangedPixels(before, after);
+    if (count == null) return { kind: "full", before: copy(before) };
+    if (count === 0) return { kind: "none" };
+    if (historyPixelDiffPrefersFull(count, after.length)) return { kind: "full", before: copy(before) };
+    const diff = historyPixelDiff("layer", before, after);
+    if (!diff) return { kind: "full", before: copy(before) };
+    return { kind: "diff", diff };
+  };
+
+  const assertDiffRoundTrip = (before: Uint8ClampedArray, after: Uint8ClampedArray): HistoryPixelDiff => {
+    const recorded = recordChange(before, after);
+    assert.equal(recorded.kind, "diff");
+    if (recorded.kind !== "diff") throw new Error("expected a pixel diff");
+    const diff = recorded.diff;
+    const storedBefore = new Uint8Array(diff.before);
+    const storedAfter = new Uint8Array(diff.after);
+    const storedCells = new Uint32Array(diff.cells);
+    const undo = copy(after);
+    assert.equal(applyHistoryPixelDiff(undo, diff, "before"), true);
+    assert.deepEqual(undo, before);
+    const redoDiff = invertHistoryPixelDiff(diff, after, "after");
+    assert.ok(redoDiff);
+    const redo = copy(undo);
+    assert.equal(applyHistoryPixelDiff(redo, redoDiff, "after"), true);
+    assert.deepEqual(redo, after);
+    assert.equal(applyHistoryPixelDiff(redo, diff, "before"), true);
+    assert.deepEqual(redo, before);
+    assert.equal(applyHistoryPixelDiff(redo, redoDiff, "after"), true);
+    assert.deepEqual(redo, after);
+    assert.deepEqual(diff.before, storedBefore);
+    assert.deepEqual(diff.after, storedAfter);
+    assert.deepEqual(diff.cells, storedCells);
+    assert.deepEqual(redoDiff.before, storedBefore);
+    return diff;
+  };
+
+  const assertFullRoundTrip = (before: Uint8ClampedArray, after: Uint8ClampedArray) => {
+    const recorded = recordChange(before, after);
+    assert.equal(recorded.kind, "full");
+    if (recorded.kind !== "full") throw new Error("expected a full layer");
+    assert.notEqual(recorded.before, before);
+    assert.deepEqual(recorded.before, before);
+    const undo = copy(after);
+    undo.set(recorded.before);
+    assert.deepEqual(undo, before);
+    const redo = copy(undo);
+    redo.set(after);
+    assert.deepEqual(redo, after);
+    const saved = recorded.before[0] ?? 0;
+    recorded.before[0] = saved === 0 ? 1 : 0;
+    assert.equal(before[0], saved);
+    assert.equal(undo[0], saved);
+  };
+
+  it("undoes and redoes a small flood without touching other pixels", () => {
+    const size = 8;
+    const before = createPixels(size);
+    fillBlock(before, size, 1, 1, 2, 2, { r: 200, g: 0, b: 0, a: 255 });
+    put(before, size, 0, 0, { r: 9, g: 8, b: 7, a: 0 });
+    put(before, size, 5, 5, { r: 0, g: 180, b: 0, a: 255 });
+    const after = copy(before);
+    assert.equal(floodRgb(after, size, 1, 1, { r: 0, g: 0, b: 220, a: 255 }, null), 4);
+    const diff = assertDiffRoundTrip(before, after);
+    assert.deepEqual([...diff.cells].sort((a, b) => a - b), [1 * size + 1, 1 * size + 2, 2 * size + 1, 2 * size + 2]);
+    assert.deepEqual(readPixel(after, size, 0, 0), { r: 9, g: 8, b: 7, a: 0 });
+    assert.deepEqual(readPixel(after, size, 5, 5), { r: 0, g: 180, b: 0, a: 255 });
+  });
+
+  it("undoes and redoes a wide flood as a pixel diff and keeps partial alpha", () => {
+    const size = 32;
+    const before = createPixels(size);
+    fillBlock(before, size, 2, 3, 12, 12, { r: 10, g: 20, b: 30, a: 180 });
+    put(before, size, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    const after = copy(before);
+    assert.equal(floodRgb(after, size, 2, 3, { r: 40, g: 50, b: 60, a: 255 }, null), 144);
+    const diff = assertDiffRoundTrip(before, after);
+    assert.equal(diff.cells.length, 144);
+    assert.equal(historyPixelDiffPrefersFull(144, before.length), false);
+    assert.equal(historyPixelDiffSize(diff), 144 * 12);
+    assert.deepEqual(readPixel(after, size, 2, 3), { r: 40, g: 50, b: 60, a: 180 });
+    assert.deepEqual(readPixel(after, size, 0, 0), { r: 1, g: 2, b: 3, a: 255 });
+    assert.equal(readPixel(after, size, 1, 3).a, 0);
+  });
+
+  it("does not record a flood that changes nothing", () => {
+    const size = 6;
+    const before = createPixels(size);
+    fillBlock(before, size, 1, 1, 2, 2, { r: 4, g: 5, b: 6, a: 255 });
+    put(before, size, 0, 0, { r: 9, g: 8, b: 7, a: 0 });
+    const after = copy(before);
+    assert.equal(floodRgb(after, size, 1, 1, { r: 4, g: 5, b: 6, a: 255 }, null), 0);
+    assert.equal(floodRgb(after, size, 0, 0, { r: 1, g: 1, b: 1, a: 0 }, null), 0);
+    assert.equal(floodAlpha(after, size, 0, 0, 128, null), 0);
+    assert.deepEqual(after, before);
+    assert.equal(recordChange(before, after).kind, "none");
+    assert.equal(historyPixelDiff("layer", before, after), null);
+  });
+
+  it("fills only the selected side of a connected region", () => {
+    const size = 6;
+    const before = createPixels(size);
+    fillBlock(before, size, 0, 0, 4, 1, { r: 5, g: 5, b: 5, a: 255 });
+    const selection = { kind: "rect" as const, rect: { x: 0, y: 0, w: 2, h: 1 } };
+    const after = copy(before);
+    assert.equal(floodRgb(after, size, 0, 0, { r: 9, g: 0, b: 0, a: 255 }, selection), 2);
+    assert.deepEqual(readPixel(after, size, 2, 0), { r: 5, g: 5, b: 5, a: 255 });
+    const diff = assertDiffRoundTrip(before, after);
+    assert.deepEqual([...diff.cells].sort((a, b) => a - b), [0, 1]);
+  });
+
+  it("restores RGB stored on a clear cell and the color a clear flood removed", () => {
+    const size = 4;
+    const before = createPixels(size);
+    put(before, size, 1, 1, { r: 9, g: 8, b: 7, a: 0 });
+    put(before, size, 2, 2, { r: 1, g: 1, b: 1, a: 255 });
+    const painted = copy(before);
+    assert.equal(floodRgb(painted, size, 1, 1, { r: 3, g: 4, b: 5, a: 255 }, null), 1);
+    assert.deepEqual(readPixel(painted, size, 1, 1), { r: 3, g: 4, b: 5, a: 255 });
+    assert.deepEqual(readPixel(painted, size, 2, 2), { r: 1, g: 1, b: 1, a: 255 });
+    const paintedDiff = assertDiffRoundTrip(before, painted);
+    assert.deepEqual([...paintedDiff.before], [9, 8, 7, 0]);
+
+    const colored = createPixels(size);
+    put(colored, size, 1, 1, { r: 9, g: 8, b: 7, a: 120 });
+    put(colored, size, 0, 0, { r: 4, g: 0, b: 0, a: 0 });
+    const cleared = copy(colored);
+    assert.equal(floodRgb(cleared, size, 1, 1, { r: 0, g: 0, b: 0, a: 0 }, null), 1);
+    assert.deepEqual(readPixel(cleared, size, 1, 1), PIXEL_CLEAR);
+    assert.deepEqual(readPixel(cleared, size, 0, 0), { r: 4, g: 0, b: 0, a: 0 });
+    const clearDiff = assertDiffRoundTrip(colored, cleared);
+    assert.deepEqual([...clearDiff.before], [9, 8, 7, 120]);
+    assert.deepEqual([...clearDiff.after], [0, 0, 0, 0]);
+  });
+
+  it("undoes and redoes a color replace and keeps each alpha", () => {
+    const size = 8;
+    const before = createPixels(size);
+    put(before, size, 1, 1, { r: 9, g: 0, b: 0, a: 255 });
+    put(before, size, 2, 3, { r: 9, g: 0, b: 0, a: 80 });
+    put(before, size, 4, 4, { r: 0, g: 9, b: 0, a: 255 });
+    put(before, size, 5, 5, { r: 9, g: 0, b: 0, a: 0 });
+    const after = copy(before);
+    assert.equal(replaceRgb(after, size, 1, 1, { r: 0, g: 0, b: 9 }, null), 2);
+    const diff = assertDiffRoundTrip(before, after);
+    assert.equal(diff.cells.length, 2);
+    assert.deepEqual(readPixel(after, size, 2, 3), { r: 0, g: 0, b: 9, a: 80 });
+    assert.deepEqual(readPixel(after, size, 4, 4), { r: 0, g: 9, b: 0, a: 255 });
+    assert.deepEqual(readPixel(after, size, 5, 5), { r: 9, g: 0, b: 0, a: 0 });
+  });
+
+  it("replaces only inside the selection", () => {
+    const size = 6;
+    const before = createPixels(size);
+    put(before, size, 0, 0, { r: 9, g: 0, b: 0, a: 200 });
+    put(before, size, 2, 2, { r: 9, g: 0, b: 0, a: 255 });
+    const selection = { kind: "rect" as const, rect: { x: 1, y: 1, w: 3, h: 3 } };
+    const after = copy(before);
+    assert.equal(replaceRgb(after, size, 2, 2, { r: 1, g: 2, b: 3 }, selection), 1);
+    assert.deepEqual(readPixel(after, size, 0, 0), { r: 9, g: 0, b: 0, a: 200 });
+    const diff = assertDiffRoundTrip(before, after);
+    assert.deepEqual([...diff.cells], [2 * size + 2]);
+  });
+
+  it("does not record a replace with no target", () => {
+    const size = 4;
+    const before = createPixels(size);
+    put(before, size, 1, 1, { r: 9, g: 0, b: 0, a: 255 });
+    put(before, size, 0, 0, { r: 9, g: 0, b: 0, a: 0 });
+    const same = copy(before);
+    assert.equal(replaceRgb(same, size, 1, 1, { r: 9, g: 0, b: 0 }, null), 0);
+    const clear = copy(before);
+    assert.equal(replaceRgb(clear, size, 0, 0, { r: 1, g: 2, b: 3 }, null), 0);
+    const miss = copy(before);
+    assert.equal(replaceRgb(miss, size, 1, 1, { r: 1, g: 2, b: 3 }, { kind: "rect", rect: { x: 2, y: 2, w: 1, h: 1 } }), 0);
+    assert.deepEqual(same, before);
+    assert.deepEqual(clear, before);
+    assert.deepEqual(miss, before);
+    assert.equal(recordChange(before, same).kind, "none");
+    assert.equal(recordChange(before, clear).kind, "none");
+    assert.equal(recordChange(before, miss).kind, "none");
+  });
+
+  it("undoes a selection fill and leaves pixels outside it alone", () => {
+    const size = 8;
+    const before = createPixels(size);
+    put(before, size, 1, 1, { r: 1, g: 2, b: 3, a: 255 });
+    put(before, size, 2, 1, { r: 4, g: 5, b: 6, a: 90 });
+    put(before, size, 3, 1, { r: 7, g: 8, b: 9, a: 0 });
+    put(before, size, 1, 2, { r: 8, g: 7, b: 6, a: 255 });
+    const selection = { kind: "rect" as const, rect: { x: 1, y: 1, w: 3, h: 1 } };
+    const after = copy(before);
+    fillSelection(after, size, selection, { r: 20, g: 30, b: 40, a: 255 }, "rgba");
+    assert.deepEqual(readPixel(after, size, 1, 1), { r: 20, g: 30, b: 40, a: 255 });
+    assert.deepEqual(readPixel(after, size, 2, 1), { r: 20, g: 30, b: 40, a: 90 });
+    assert.deepEqual(readPixel(after, size, 3, 1), { r: 20, g: 30, b: 40, a: 255 });
+    assert.deepEqual(readPixel(after, size, 1, 2), { r: 8, g: 7, b: 6, a: 255 });
+    const diff = assertDiffRoundTrip(before, after);
+    assert.equal(diff.cells.length, 3);
+    assert.equal([...diff.cells].includes(2 * size + 1), false);
+    const clearIndex = [...diff.cells].indexOf(1 * size + 3);
+    assert.ok(clearIndex >= 0);
+    assert.deepEqual([...diff.before.slice(clearIndex * 4, clearIndex * 4 + 4)], [7, 8, 9, 0]);
+    const same = copy(after);
+    fillSelection(same, size, selection, { r: 20, g: 30, b: 40, a: 255 }, "rgba");
+    assert.deepEqual(same, after);
+    assert.equal(recordChange(after, same).kind, "none");
+  });
+
+  it("restores RGB left on a clear pixel after a transparent selection fill", () => {
+    const size = 4;
+    const before = createPixels(size);
+    put(before, size, 0, 0, { r: 9, g: 8, b: 7, a: 0 });
+    put(before, size, 1, 0, { r: 1, g: 2, b: 3, a: 255 });
+    put(before, size, 2, 0, { r: 0, g: 0, b: 0, a: 0 });
+    put(before, size, 3, 0, { r: 4, g: 4, b: 4, a: 40 });
+    const selection = { kind: "rect" as const, rect: { x: 0, y: 0, w: 3, h: 1 } };
+    const after = copy(before);
+    fillSelection(after, size, selection, PIXEL_CLEAR, "rgba");
+    assert.deepEqual(readPixel(after, size, 0, 0), PIXEL_CLEAR);
+    assert.deepEqual(readPixel(after, size, 1, 0), PIXEL_CLEAR);
+    assert.deepEqual(readPixel(after, size, 2, 0), PIXEL_CLEAR);
+    assert.deepEqual(readPixel(after, size, 3, 0), { r: 4, g: 4, b: 4, a: 40 });
+    const diff = assertDiffRoundTrip(before, after);
+    assert.equal(diff.cells.length, 2);
+    assert.equal([...diff.cells].includes(2), false);
+  });
+
+  it("does not paint mask holes in a selection fill", () => {
+    const size = 3;
+    const before = createPixels(size);
+    for (let index = 0; index < size * size; index += 1) put(before, size, index % size, Math.floor(index / size), { r: 1, g: 1, b: 1, a: 255 });
+    const mask = new Uint8Array(size * size);
+    mask[0] = 1;
+    mask[4] = 1;
+    const after = copy(before);
+    fillSelection(after, size, { kind: "lasso", mask, bounds: { x: 0, y: 0, w: 2, h: 2 } }, { r: 8, g: 0, b: 0, a: 255 }, "rgba");
+    const diff = assertDiffRoundTrip(before, after);
+    assert.deepEqual([...diff.cells].sort((a, b) => a - b), [0, 4]);
+    assert.equal(readPixel(after, size, 1, 0).r, 1);
+  });
+
+  it("restores alpha-only fills and keeps RGB", () => {
+    const size = 5;
+    const before = createPixels(size);
+    fillBlock(before, size, 0, 0, 3, 1, { r: 11, g: 22, b: 33, a: 255 });
+    put(before, size, 3, 0, { r: 1, g: 2, b: 3, a: 0 });
+    const afterFlood = copy(before);
+    assert.equal(floodAlpha(afterFlood, size, 0, 0, 64, null), 3);
+    assert.deepEqual(readPixel(afterFlood, size, 1, 0), { r: 11, g: 22, b: 33, a: 64 });
+    assert.deepEqual(readPixel(afterFlood, size, 3, 0), { r: 1, g: 2, b: 3, a: 0 });
+    const floodDiff = assertDiffRoundTrip(before, afterFlood);
+    assert.equal(floodDiff.cells.length, 3);
+
+    const selection = { kind: "rect" as const, rect: { x: 0, y: 0, w: 2, h: 1 } };
+    const afterSel = copy(before);
+    fillSelection(afterSel, size, selection, { r: 0, g: 0, b: 0, a: 30 }, "alpha");
+    assert.deepEqual(readPixel(afterSel, size, 0, 0), { r: 11, g: 22, b: 33, a: 30 });
+    assert.deepEqual(readPixel(afterSel, size, 1, 0), { r: 11, g: 22, b: 33, a: 30 });
+    assert.deepEqual(readPixel(afterSel, size, 2, 0), { r: 11, g: 22, b: 33, a: 255 });
+    const selDiff = assertDiffRoundTrip(before, afterSel);
+    assert.equal(selDiff.cells.length, 2);
+    const same = copy(afterSel);
+    fillSelection(same, size, selection, { r: 0, g: 0, b: 0, a: 30 }, "alpha");
+    assert.equal(recordChange(afterSel, same).kind, "none");
+  });
+
+  it("stores the whole layer when a fill diff would be at least as large", () => {
+    const size = 16;
+    const before = createPixels(size);
+    fillBlock(before, size, 0, 0, size, size, { r: 2, g: 3, b: 4, a: 255 });
+    const after = copy(before);
+    const painted = floodRgb(after, size, 0, 0, { r: 9, g: 8, b: 7, a: 255 }, null);
+    assert.equal(painted, size * size);
+    assert.equal(historyPixelDiffPrefersFull(painted, before.length), true);
+    assertFullRoundTrip(before, after);
+    const small = copy(before);
+    assert.equal(floodRgb(small, size, 0, 0, { r: 9, g: 8, b: 7, a: 255 }, { kind: "rect", rect: { x: 0, y: 0, w: 2, h: 2 } }), 4);
+    assert.equal(recordChange(before, small).kind, "diff");
+  });
+
+  it("repeats undo and redo, and a new edit drops redo", () => {
+    const size = 8;
+    let current = createPixels(size);
+    fillBlock(current, size, 0, 0, 2, 2, { r: 10, g: 0, b: 0, a: 200 });
+    put(current, size, 5, 5, { r: 3, g: 3, b: 3, a: 255 });
+    type Entry =
+      | { kind: "diff"; diff: HistoryPixelDiff; side: "before" | "after" }
+      | { kind: "full"; before: Uint8ClampedArray; after: Uint8ClampedArray; side: "before" | "after" };
+    const undo: Entry[] = [];
+    const redo: Entry[] = [];
+    const checkpoints = [copy(current)];
+    const commit = (next: Uint8ClampedArray) => {
+      const recorded = recordChange(current, next);
+      if (recorded.kind === "none") return false;
+      if (recorded.kind === "diff") undo.push({ kind: "diff", diff: recorded.diff, side: "before" });
+      else undo.push({ kind: "full", before: recorded.before, after: copy(next), side: "before" });
+      if (undo.length > PIXEL_HISTORY_LIMIT) undo.shift();
+      redo.length = 0;
+      current = copy(next);
+      checkpoints.push(copy(current));
+      return true;
+    };
+    const applyEntry = (entry: Entry) => {
+      if (entry.kind === "diff") {
+        assert.equal(applyHistoryPixelDiff(current, entry.diff, entry.side), true);
+        return;
+      }
+      current.set(entry.side === "before" ? entry.before : entry.after);
+    };
+    const invertEntry = (entry: Entry): Entry => {
+      if (entry.kind === "diff") {
+        const refresh = entry.side === "before" ? "after" : "before";
+        const inverted = invertHistoryPixelDiff(entry.diff, current, refresh);
+        assert.ok(inverted);
+        return { kind: "diff", diff: inverted, side: refresh };
+      }
+      return {
+        kind: "full",
+        before: entry.side === "after" ? copy(current) : copy(entry.before),
+        after: entry.side === "before" ? copy(current) : copy(entry.after),
+        side: entry.side === "before" ? "after" : "before",
+      };
+    };
+    const stepUndo = () => {
+      const entry = undo.pop();
+      assert.ok(entry);
+      const inverted = invertEntry(entry);
+      applyEntry(entry);
+      redo.push(inverted);
+    };
+    const stepRedo = () => {
+      const entry = redo.pop();
+      assert.ok(entry);
+      const inverted = invertEntry(entry);
+      applyEntry(entry);
+      undo.push(inverted);
+    };
+
+    const flood = copy(current);
+    assert.equal(floodRgb(flood, size, 0, 0, { r: 0, g: 0, b: 30, a: 255 }, null), 4);
+    assert.equal(commit(flood), true);
+    const first = undo[0];
+    assert.equal(first?.kind, "diff");
+    if (first?.kind !== "diff") return;
+    const frozenBefore = new Uint8Array(first.diff.before);
+    const frozenAfter = new Uint8Array(first.diff.after);
+
+    const replaced = copy(current);
+    assert.equal(replaceRgb(replaced, size, 0, 0, { r: 0, g: 40, b: 0 }, null), 4);
+    assert.equal(commit(replaced), true);
+    const selected = copy(current);
+    fillSelection(selected, size, { kind: "rect", rect: { x: 5, y: 5, w: 1, h: 1 } }, { r: 7, g: 8, b: 9, a: 255 }, "rgba");
+    assert.equal(commit(selected), true);
+    const wide = copy(current);
+    fillSelection(wide, size, { kind: "rect", rect: { x: 0, y: 0, w: size, h: size } }, { r: 50, g: 60, b: 70, a: 255 }, "rgba");
+    assert.equal(recordChange(current, wide).kind, "full");
+    assert.equal(commit(wide), true);
+
+    const drawn = copy(current);
+    for (let index = checkpoints.length - 1; index >= 1; index -= 1) {
+      stepUndo();
+      assert.deepEqual(current, checkpoints[index - 1]);
+    }
+    for (let index = 1; index < checkpoints.length; index += 1) {
+      stepRedo();
+      assert.deepEqual(current, checkpoints[index]);
+    }
+    assert.deepEqual(current, drawn);
+    stepUndo();
+    stepRedo();
+    assert.deepEqual(current, drawn);
+    stepUndo();
+    const keptRedo = redo.length;
+    const noop = copy(current);
+    assert.equal(floodRgb(noop, size, 0, 0, { r: 0, g: 40, b: 0, a: 255 }, null), 0);
+    assert.equal(commit(noop), false);
+    assert.equal(redo.length, keptRedo);
+    const again = copy(current);
+    fillSelection(again, size, { kind: "rect", rect: { x: 6, y: 6, w: 1, h: 1 } }, { r: 1, g: 0, b: 0, a: 255 }, "rgba");
+    assert.equal(commit(again), true);
+    assert.equal(redo.length, 0);
+    assert.deepEqual(current, again);
+    assert.deepEqual(first.diff.before, frozenBefore);
+    assert.deepEqual(first.diff.after, frozenAfter);
+  });
+
+  it("measures fill diff bytes for 1, 10, 100, and 1000 changed pixels", () => {
+    const width = 64;
+    const samples = [
+      { count: 1, w: 1, h: 1 },
+      { count: 10, w: 10, h: 1 },
+      { count: 100, w: 10, h: 10 },
+      { count: 1000, w: 40, h: 25 },
+    ];
+    for (const sample of samples) {
+      const before = createPixels(width);
+      fillBlock(before, width, 0, 0, sample.w, sample.h, { r: 1, g: 0, b: 0, a: sample.count === 10 ? 40 : 255 });
+      const after = copy(before);
+      assert.equal(floodRgb(after, width, 0, 0, { r: 0, g: 2, b: 3, a: 255 }, null), sample.count);
+      const diff = historyPixelDiff("layer", before, after);
+      assert.ok(diff);
+      assert.equal(diff.cells.length, sample.count);
+      assert.equal(diff.cells.byteLength, sample.count * 4);
+      assert.equal(diff.before.byteLength, sample.count * 4);
+      assert.equal(diff.after.byteLength, sample.count * 4);
+      assert.equal(historyPixelDiffSize(diff), sample.count * 12);
+      if (sample.count === 10) assert.equal(readPixel(after, width, 0, 0).a, 40);
+    }
+  });
+
+  it("uses the full layer once a fill diff is at least as large as the canvas", () => {
+    const cases = [
+      { side: 128, keep: 5461, full: 5462 },
+      { side: 256, keep: 21845, full: 21846 },
+      { side: 512, keep: 87381, full: 87382 },
+      { side: 1024, keep: 349525, full: 349526 },
+    ];
+    for (const item of cases) {
+      const layer = item.side * item.side * 4;
+      assert.equal(historyPixelDiffBytes(item.keep) < layer, true);
+      assert.equal(historyPixelDiffBytes(item.full) >= layer, true);
+      assert.equal(historyPixelDiffPrefersFull(item.keep, layer), false);
+      assert.equal(historyPixelDiffPrefersFull(item.full, layer), true);
+      assert.equal(historyPixelDiffPrefersFull(item.side * item.side, layer), true);
+    }
   });
 });

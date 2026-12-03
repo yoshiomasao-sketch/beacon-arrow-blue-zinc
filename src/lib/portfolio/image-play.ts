@@ -4,7 +4,6 @@ import { normalizeLiquidHides, normalizeLiquidRanges } from "./liquid.ts";
 
 const KINDS = new Set<ImagePlay["kind"]>(["swayX", "hitX", "swayY", "hitY", "orbit", "zoom", "buzz"]);
 const SPEEDS = new Set<ImagePlay["speed"]>(["slow", "normal", "fast", "rapid", "ultra"]);
-const RATES = new Set<ImagePlay["rate"]>([0.5, 1, 1.5, 2]);
 const PACES = new Set<ImagePlay["zoomPace"]>(["slow", "normal", "fast"]);
 
 function paceOf(value: unknown): ImagePlay["zoomPace"] {
@@ -37,7 +36,7 @@ const SPEED_LABEL: Record<ImagePlay["speed"], string> = {
 export type FavoriteAsk = { lines: string[]; names: string[] };
 
 /** Names what the one star would save. The stored preset is still a single record. */
-export function favoriteAskCopy(play: ImagePlay, voiceLabel: string | null): FavoriteAsk {
+export function favoriteAskCopy(play: ImagePlay): FavoriteAsk {
   const parts: string[] = [];
   if (play.kind) parts.push(`${ANIM_LABEL[play.kind]}・${SPEED_LABEL[play.speed]}`);
   if (play.zoom) parts.push("ズーム");
@@ -54,11 +53,6 @@ export function favoriteAskCopy(play: ImagePlay, voiceLabel: string | null): Fav
     lines.push("このアニメーションをお気に入りに登録しますか？");
     names.push(parts.join("、"));
   }
-  const voice = voiceLabel?.trim() ? voiceLabel.trim() : null;
-  if (voice) {
-    lines.push("この音声をお気に入りに登録しますか？");
-    names.push(voice);
-  }
   if (lines.length === 0) {
     lines.push("このアニメーションをお気に入りに登録しますか？");
     names.push("停止");
@@ -74,9 +68,6 @@ export function normalizeImagePlay(raw: unknown): ImagePlay | null {
     "speed" in row ||
     "zoom" in row ||
     "twist" in row ||
-    "voiceId" in row ||
-    "rate" in row ||
-    "volume" in row ||
     row.vector === true ||
     row.effect === true ||
     "effects" in row ||
@@ -85,9 +76,6 @@ export function normalizeImagePlay(raw: unknown): ImagePlay | null {
   if (!known) return null;
   const kind = typeof row.kind === "string" && KINDS.has(row.kind) ? row.kind : null;
   const speed = typeof row.speed === "string" && SPEEDS.has(row.speed) ? row.speed : "normal";
-  const rate = typeof row.rate === "number" && RATES.has(row.rate as ImagePlay["rate"]) ? (row.rate as ImagePlay["rate"]) : 1;
-  const volume = typeof row.volume === "number" && Number.isFinite(row.volume) ? Math.round(Math.min(100, Math.max(0, row.volume))) : 100;
-  const voiceId = typeof row.voiceId === "string" && row.voiceId.trim() ? row.voiceId.trim() : null;
   return {
     kind,
     speed,
@@ -100,9 +88,6 @@ export function normalizeImagePlay(raw: unknown): ImagePlay | null {
     vector: row.vector === true,
     effect: row.effect === true,
     effects: normalizeEffectMarkers(row.effects) ?? [],
-    voiceId,
-    rate,
-    volume,
     liquid: normalizeLiquidRanges(row.liquid),
     liquidHide: normalizeLiquidHides(row.liquidHide),
   };

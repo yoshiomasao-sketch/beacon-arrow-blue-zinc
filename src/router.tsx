@@ -1,6 +1,7 @@
 import { createRouter } from "@tanstack/react-router";
 import { AppErrorComponent } from "@/lib/error-component";
 import { previewPathRewrite } from "@/lib/preview-path-prefix";
+import "@/lib/chunk-reload";
 import { routeTree } from "./routeTree.gen";
 
 export function getRouter() {

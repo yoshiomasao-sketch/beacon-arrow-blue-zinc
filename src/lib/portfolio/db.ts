@@ -1527,15 +1527,29 @@ export function readPixels(id: string, kind: "thumb" | "original"): Promise<Blob
       new Promise((resolve, reject) => {
         const tx = db.transaction("imageBlobs", "readonly");
         const req = tx.objectStore("imageBlobs").get(id);
-        req.onsuccess = () => {
-          const row = req.result as BlobRow | undefined;
-          if (!row) {
-            resolve(null);
-            return;
-          }
-          resolve(kind === "original" ? row.original : (row.thumb ?? row.original));
+        let settled = false;
+        const finish = (run: () => void) => {
+          if (settled) return;
+          settled = true;
+          run();
         };
-        req.onerror = () => reject(req.error ?? new Error("read failed"));
+        req.onsuccess = () => {
+          finish(() => {
+            try {
+              const row = req.result as BlobRow | undefined;
+              if (!row) {
+                resolve(null);
+                return;
+              }
+              resolve(kind === "original" ? row.original : (row.thumb ?? row.original));
+            } catch (error) {
+              reject(error instanceof Error ? error : new Error("read failed"));
+            }
+          });
+        };
+        req.onerror = () => finish(() => reject(req.error ?? new Error("read failed")));
+        tx.onabort = () => finish(() => reject(tx.error ?? new Error("read aborted")));
+        tx.onerror = () => finish(() => reject(tx.error ?? new Error("read failed")));
       }),
   );
 }

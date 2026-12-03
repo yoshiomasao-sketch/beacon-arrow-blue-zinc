@@ -5,6 +5,7 @@ import {
   CANVAS_WIDTH,
   canvasSize,
   centerSplit,
+  STUDIO_GALLERY_SHARE,
   containedCenter,
   fittedPlacementSize,
   handleScreenBox,
@@ -197,6 +198,7 @@ describe("canvas placements", () => {
   });
 
   it("keeps the gallery and canvas ratio until a side hits its minimum", () => {
+    assert.equal(centerSplit(1212, STUDIO_GALLERY_SHARE), 1 / 3);
     assert.equal(centerSplit(1012, 0.5), 0.5);
     assert.equal(centerSplit(1012, 0.3), 0.3);
     assert.equal(centerSplit(1012, 0.1), 220 / 1000);

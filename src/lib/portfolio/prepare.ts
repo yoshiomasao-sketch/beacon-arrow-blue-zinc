@@ -112,6 +112,8 @@ export async function prepareImage(file: Blob, mime: SupportedMime): Promise<Pre
     ctx.drawImage(bitmap, 0, 0, tw, th);
     const thumbType = mime === "image/jpeg" ? "image/jpeg" : "image/png";
     const thumb = await canvasToBlob(canvas, thumbType);
+    canvas.width = 0;
+    canvas.height = 0;
     return { width, height, original, thumb, animated };
   } finally {
     bitmap.close();

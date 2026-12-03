@@ -19,7 +19,7 @@ describe("app version", () => {
   });
 
   it("shows the current release in 詳細", () => {
-    assert.equal(APP_VERSION, "Ver.2611180346");
-    assert.equal(APP_UPDATED_LABEL, "2026年11月18日 03時46分");
+    assert.equal(APP_VERSION, "Ver.2612031905");
+    assert.equal(APP_UPDATED_LABEL, "2026年12月3日 19時05分");
   });
 });

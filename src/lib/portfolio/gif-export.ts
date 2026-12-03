@@ -9,14 +9,16 @@ import { effectDrawSize, effectOpacity, effectPhase, type EffectMarker } from ".
 import { loadEffectAsset, effectImage } from "./effect-assets.ts";
 import { absorbOpaque, averageCells, fillCells, mapCells, mapPixelBuffer, paletteFromCells, paletteFromHistogram, DOT_COLOR_DEFAULT, DOT_DEFAULT, snapDotColors } from "./dot-filter.ts";
 import { recipeIsPlain, renderDotImage, type DotRecipe } from "./dot-recipe.ts";
+import { paintDotDeform, resolveLogicalDots, dotWarpPaint } from "./dot-deform.ts";
+import { pickMarkersMove, pickShiftOverride, type DotPickMarker } from "./dot-pick.ts";
 import { beginGif } from "./gif-encode.ts";
-import { GIF_DELAY_MS, gifDotFrames, gifExportPlan, gifPixelSize, meshFrames, motionAt, type GifExportCount, type GifMotion } from "./gif-record.ts";
+import { GIF_DELAY_MS, gifDotFrames, gifExportPlan, gifPixelSize, gifPoseSmoothing, meshFrames, motionAt, type GifExportCount, type GifMotion } from "./gif-record.ts";
 import { logGifSave, type GifSaveStage } from "./gif-save.ts";
 import type { PuruMarker } from "./purupuru.ts";
 import { PURU_GRID } from "./purupuru.ts";
 import type { VectorMarker } from "./vector-marker.ts";
 
-export type GifProgress = { stage: "生成開始" | "フレーム生成" | "GIFエンコード" | "保存" | "保存先を選択"; percent: number };
+export type GifProgress = { stage: "生成開始" | "フレーム生成" | "GIFエンコード" | "保存" | "保存先を選択" | "論理幅が未指定"; percent: number };
 
 function releaseGl(gl: WebGLRenderingContext | null) {
   if (!gl) return;
@@ -274,6 +276,39 @@ function goldPainter(image: CanvasImageSource): { paint: (phase: number, width: 
   };
 }
 
+function readSourcePixels(image: CanvasImageSource, width: number, height: number): Uint8ClampedArray | null {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(image, 0, 0, width, height);
+  return ctx.getImageData(0, 0, width, height).data;
+}
+
+function blitLogical(
+  ctx: CanvasRenderingContext2D,
+  rgba: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  outW: number,
+  outH: number,
+  holder: HTMLCanvasElement,
+) {
+  if (holder.width !== srcW || holder.height !== srcH) {
+    holder.width = srcW;
+    holder.height = srcH;
+  }
+  const dotCtx = holder.getContext("2d");
+  if (!dotCtx) return;
+  dotCtx.putImageData(new ImageData(new Uint8ClampedArray(rgba), srcW, srcH), 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, outW, outH);
+  ctx.drawImage(holder, 0, 0, outW, outH);
+  ctx.imageSmoothingEnabled = true;
+}
+
 export async function renderFavoriteGif(input: {
   image: CanvasImageSource;
   natural: { width: number; height: number };
@@ -295,6 +330,17 @@ export async function renderFavoriteGif(input: {
   dotByDotCols?: number | null;
   /** Opaque color cap used only when `dotByDot` is on. Null skips reduction. */
   dotByDotColors?: number | null;
+  /**
+   * Move each logical dot instead of stretching the texture.
+   * The normal mesh painter stays in use when this is off or the logical size is unknown.
+   */
+  dotWarp?: boolean;
+  /** Mosaic columns, or null when the picture has no saved grid. */
+  dotWarpCols?: number | null;
+  /** Manual logical width. Null uses automatic detection. */
+  dotWarpManual?: number | null;
+  /** Dot-pick markers. Used only while dot warp is on. Absent leaves the mesh shift. */
+  dotPicks?: readonly DotPickMarker[];
   /**
    * Extra dot recipe. A plain recipe keeps the old shared-palette mosaic.
    * A fancy one is painted per frame, same as the preview.
@@ -324,14 +370,21 @@ export async function renderFavoriteGif(input: {
     count: input.frames ?? 128,
   });
   const paintMesh = warped ? meshPainter(input.image, size.width, size.height) : null;
+  const sourcePixels = input.dotWarp === true ? readSourcePixels(input.image, input.natural.width, input.natural.height) : null;
+  const logical = sourcePixels ? resolveLogicalDots(input.natural.width, input.natural.height, sourcePixels, input.dotWarpCols ?? null, input.dotWarpManual ?? null) : null;
+  const paintKind = dotWarpPaint(input.dotWarp === true, logical?.ok === true);
+  const useDots = paintKind === "dots";
+  const holdStill = paintKind === "still";
   const goldSheet = sheets.get("splash_03");
   const gold = goldSheet && input.effects.some((marker) => marker.kind === "gold" && marker.off !== true) ? goldPainter(goldSheet) : null;
   try {
+  const picksMove = input.dotWarp === true && pickMarkersMove(input.dotPicks ?? []);
   const visualMotion =
     input.play.kind !== null ||
     input.play.zoom ||
     input.play.twist ||
     warped !== null ||
+    picksMove ||
     input.effects.some((marker) => marker.off !== true);
   const times = visualMotion ? plan.times : [0];
   const holds = visualMotion ? plan.delays : [GIF_DELAY_MS];
@@ -344,13 +397,44 @@ export async function renderFavoriteGif(input: {
   out.height = size.height;
   const outCtx = out.getContext("2d", { alpha: true });
   if (!photoCtx || !outCtx) throw new Error("canvas");
-  const byDot = input.dotByDot === true;
+  const byDot = input.dotByDot === true && paintKind === "mesh";
   const fancyRecipe = byDot && input.dotRecipe && !recipeIsPlain(input.dotRecipe) ? input.dotRecipe : null;
-  const paintCols = byDot ? null : (input.dotCols ?? null);
-  const paintColors = byDot ? null : (input.dotColors ?? null);
+  const paintCols = byDot || paintKind !== "mesh" ? null : (input.dotCols ?? null);
+  const paintColors = byDot || paintKind !== "mesh" ? null : (input.dotColors ?? null);
   photoCtx.imageSmoothingEnabled = true;
-  outCtx.imageSmoothingEnabled = paintCols == null && paintColors == null;
-  const gif = beginGif(plan.delayMs);
+  outCtx.imageSmoothingEnabled = gifPoseSmoothing(paintKind, paintCols, paintColors);
+  const gif = beginGif(plan.delayMs, paintKind === "dots" ? { diffuse: false } : undefined);
+  if (holdStill) input.onProgress({ stage: "論理幅が未指定", percent: 2 });
+  const dotHolder = document.createElement("canvas");
+  const stillDisp = new Float32Array(PURU_GRID * PURU_GRID * 2);
+  const paintBase = (disp: Float32Array | undefined, elapsed = 0) => {
+    if (useDots && sourcePixels && logical?.ok) {
+      const override = picksMove
+        ? pickShiftOverride(input.dotPicks ?? [], elapsed, logical.width, logical.height, input.natural.width, input.natural.height)
+        : null;
+      const painted = paintDotDeform(
+        sourcePixels,
+        input.natural.width,
+        input.natural.height,
+        logical.width,
+        logical.height,
+        disp ?? stillDisp,
+        disp ? size.width : input.natural.width,
+        disp ? size.height : input.natural.height,
+        override,
+      );
+      blitLogical(photoCtx, painted.rgba, painted.width, painted.height, size.width, size.height, dotHolder);
+      return;
+    }
+    if (holdStill) {
+      photoCtx.imageSmoothingEnabled = false;
+      photoCtx.drawImage(input.image, 0, 0, size.width, size.height);
+      photoCtx.imageSmoothingEnabled = true;
+      return;
+    }
+    if (disp && paintMesh) paintMesh.paint(disp, photoCtx);
+    else photoCtx.drawImage(input.image, 0, 0, size.width, size.height);
+  };
   saveTrace(input.saveId, "フレーム生成開始");
   saveTrace(input.saveId, "エンコード開始");
   const reduce = paintColors != null;
@@ -363,9 +447,7 @@ export async function renderFavoriteGif(input: {
       stop(input.signal);
       input.onProgress({ stage: "フレーム生成", percent: Math.round((index / times.length) * 4) });
       photoCtx.clearRect(0, 0, size.width, size.height);
-      const disp = warped?.frames[index];
-      if (disp && paintMesh) paintMesh.paint(disp, photoCtx);
-      else photoCtx.drawImage(input.image, 0, 0, size.width, size.height);
+      paintBase(warped?.frames[index], times[index] ?? 0);
       const shot = photoCtx.getImageData(0, 0, size.width, size.height);
       dotted.push(averageCells(shot.data, size.width, size.height, paintCols));
       if (index % 2 === 1) await rest();
@@ -380,9 +462,7 @@ export async function renderFavoriteGif(input: {
       stop(input.signal);
       input.onProgress({ stage: "フレーム生成", percent: Math.round((index / times.length) * 4) });
       photoCtx.clearRect(0, 0, size.width, size.height);
-      const disp = warped?.frames[index];
-      if (disp && paintMesh) paintMesh.paint(disp, photoCtx);
-      else photoCtx.drawImage(input.image, 0, 0, size.width, size.height);
+      paintBase(warped?.frames[index], times[index] ?? 0);
       absorbOpaque(photoCtx.getImageData(0, 0, size.width, size.height).data, hist);
       if (index % 2 === 1) await rest();
     }
@@ -397,9 +477,7 @@ export async function renderFavoriteGif(input: {
       const field = dotted[index];
       if (field) fillCells(photoCtx, field, 0, 0, size.width, size.height);
     } else {
-      const disp = warped?.frames[index];
-      if (disp && paintMesh) paintMesh.paint(disp, photoCtx);
-      else photoCtx.drawImage(input.image, 0, 0, size.width, size.height);
+      paintBase(warped?.frames[index], times[index] ?? 0);
       if (sharedPalette && sharedPalette.length > 0) {
         const shot = photoCtx.getImageData(0, 0, size.width, size.height);
         mapPixelBuffer(shot.data, size.width, size.height, sharedPalette);
@@ -449,6 +527,7 @@ export async function renderFavoriteGif(input: {
     outCtx.rotate((pose.rotate * Math.PI) / 180);
     outCtx.scale(pose.scale, pose.scale);
     outCtx.translate(-size.width / 2, -size.height / 2);
+    if (paintKind === "dots") outCtx.imageSmoothingEnabled = false;
     outCtx.drawImage(photo, 0, 0);
     outCtx.restore();
     input.onProgress({ stage: "GIFエンコード", percent: Math.round(8 + ((index + 1) / times.length) * 84) });

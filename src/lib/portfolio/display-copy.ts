@@ -97,9 +97,6 @@ function stoppedPlay(): ImagePlay {
     vector: false,
     effect: false,
     effects: [],
-    voiceId: null,
-    rate: 1,
-    volume: 100,
     liquid: [],
     liquidHide: [],
   };

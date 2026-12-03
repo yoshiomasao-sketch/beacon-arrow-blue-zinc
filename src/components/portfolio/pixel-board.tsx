@@ -1,11 +1,15 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { readKvString, readPixels, writeKv } from "@/lib/portfolio/db";
+import { createEdgeScroller } from "@/lib/portfolio/drag-scroll";
 import { placeOpacityPanel } from "@/lib/portfolio/canvas";
 import { isDotStillName } from "@/lib/portfolio/display-copy";
+import { PALETTE_PRESETS, presetPalette, type PresetCount } from "@/lib/portfolio/pixel-presets";
 import { GIF_FRAME_DRAG, openGifFrameSession, readGifFrameDrag } from "@/lib/portfolio/gif-frame-session";
 import { browserFramePainter } from "@/lib/portfolio/gif-frame-paint";
 import { OWN_FILE_DRAG, SHOT_DRAG } from "@/lib/portfolio/export-file";
+import { fetchBrowserMedia } from "@/lib/portfolio/browser-fetch";
+import { chooseDroppedPayload, fileFromDataUrl } from "@/lib/portfolio/image-sniff";
 import {
   ALPHA_PERCENTS,
   PIXEL_BACKDROP_KEY,
@@ -15,7 +19,10 @@ import {
   PIXEL_PNG_KEY,
   PIXEL_SIZE_KEY,
   PIXEL_TABS_KEY,
+  PIXEL_TAB_LAYOUT_KEY,
   PIXEL_INK_KEY,
+  PIXEL_STAMPS_KEY,
+  PIXEL_PALETTE_BANK_KEY,
   PIXEL_ZOOM_MAX,
   PIXEL_ZOOM_MIN,
   alphaByte,
@@ -24,20 +31,36 @@ import {
   blitContain,
   bresenham,
   commitPerfectPixel,
+  clearTransparencyEdits,
   canvasHasInk,
   canvasAnchorOffset,
   canvasPreviewFrame,
+  canvasSizeChoices,
   clampCanvasEdge,
+  PIXEL_CANVAS_LIMIT,
   clampZoom,
   clearPixels,
   clearSelection,
   clipHas,
   clonePixelSelection,
+  historyRedoChangedIds,
+  restoreHistoryLayerPixels,
+  historyPixelDiff,
+  historyPixelDiffPrefersFull,
+  countChangedPixels,
+  applyHistoryPixelDiff,
+  historyPixelDiffFits,
+  invertHistoryPixelDiff,
+  PIXEL_HISTORY_LIMIT,
+  rgbKey,
   clampWarpScale,
   collectUsedColors,
   colorCss,
   approxColorBands,
   compositePixelLayers,
+  compositePixelRect,
+  unionPixelRect,
+  singleOpaquePixelBuffer,
   createPixels,
   cropPixelCanvas,
   duplicatePixelTabName,
@@ -45,11 +68,10 @@ import {
   fillRect,
   fillSelection,
   flipSelectionHorizontal,
-  mirrorSelectionHorizontal,
   invertPixelSelection,
+  selectDrawnPixels,
   clampFollowMenu,
   commitFloatMove,
-  containFit,
   encodePixelInk,
   fitPixelHeight,
   fitPixelSquare,
@@ -58,7 +80,6 @@ import {
   floodAlpha,
   floodRgb,
   hasPartialAlpha,
-  isPaletteMono,
   isPixelSize,
   inkKey,
   colorSelectMask,
@@ -68,6 +89,7 @@ import {
   applyPixelGradient,
   gradientSpanCells,
   scalePixelsNearest,
+  PIXEL_EXPORT_SCALES,
   encodeRgbaPng,
   decodeRgbaPng,
   isPixelExportScale,
@@ -81,50 +103,109 @@ import {
   commitCanvasDiff,
   GUIDE_PEN_SIZES,
   type ImagePlane,
+  type HistoryLayerPixels,
+  type HistoryPixelDiff,
+  type PixelDirtyRect,
   type PixelLayerKind,
+  type PixelTabDrop,
+  type PixelTabFolder,
+  type PixelTabSlot,
   mergeVisiblePair,
   movePixels,
   moveSelectionPixels,
   moveLayerIndex,
+  duplicateLayerBelow,
   moveTabOrder,
+  movePixelTab,
+  nextPixelFolderName,
+  normalizePixelTabs,
+  orderedPixelTabIds,
+  placeNewPixelTab,
+  readPixelTabLayout,
   nearestAlphaPercent,
   nextPixelLayerName,
+  pixelOutline,
+  nextOutlineLayerName,
+  blendPixelOver,
   replaceRgb,
+  replaceExactRgb,
+  restoreRemappedRgb,
+  applyRgbSwaps,
+  encodePaletteBank,
+  emptyPaletteBank,
+  paletteSlotSwaps,
+  parsePaletteBank,
+  putPaletteBank,
   paletteIndex,
+  cloneReducedPalette,
+  nearestReducedRgb,
+  parseReducedPalette,
+  planReducedImage,
+  applyReducedImage,
+  applyCheckerDither,
+  applyEdgePreserve,
+  gradeReducePixels,
+  composeImportedDots,
+  type ImportDotTune,
+  trimStampPixels,
+  paintStamp,
+  stampOrigin,
+  nextStampName,
+  parseStampList,
+  encodeStampList,
+  type StampCut,
+  fitReducedGradient,
+  constrainChangedRgb,
+  reducedCustomized,
+  initialPaletteReady,
+  emptyRecolorTrail,
+  noteRecolorTrail,
+  redoRecolorTrail,
+  resetRecolorTrail,
+  undoRecolorTrail,
+  type RecolorTrail,
+  REDUCED_COUNTS,
+  sameReducedSlot,
+  type ReducedCount,
+  type ReducedPalette,
+  type ReducedSlot,
+  type PaletteBank,
   pastedSelection,
   panAfterZoom,
+  viewCellToLogical,
+  viewPointToLogical,
+  viewSpanLeft,
   pixelBackdrop,
   pixelRect,
   parsePixelInk,
-  paintEllipse,
+  paintShape,
+  type ShapeStamp,
   notePerfectStep,
-  clipAxisLine,
+  symmetryGuidePath,
   symmetricStampCells,
   symmetryAxisOf,
-  PIXEL_PALETTE_ORDER,
   placeSlice,
   previewAlpha,
   readPixel,
-  rememberDrop,
   rememberColor,
+  rememberUsedColor,
   selectionBox,
   selectionHas,
   selectionGridEdges,
   slideLasso,
   slideRect,
-  splitUsedColors,
   stampLayerPixels,
   stampPixelClip,
   shiftPixelSelection,
   unionOpaqueBounds,
-  usedSwatchOrder,
   usesOffCube,
   warpCorners,
   warpRotateHandles,
+  warpHandleAtPoint,
   warpLockedScales,
   warpEdge,
-  warpLocal,
   warpPixels,
+  flipPixelClip,
   warpSetHeight,
   warpSetWidth,
   warpSinCos,
@@ -143,6 +224,34 @@ import {
   type TrimBounds,
   type SymmetryAxis,
 } from "@/lib/portfolio/pixel-board";
+import { clonePickMarker, readLayerPicks, readPickBasis, syncPixelPicks, type PixelPickBasis } from "@/lib/portfolio/pixel-picks";
+import { DotPickOverlay, type DotPickTool } from "@/components/portfolio/dot-pick-overlay";
+import { PixelMotionArrows } from "@/components/portfolio/dot-pick-arrows";
+import {
+  PICK_BRUSH_MAX,
+  PICK_BRUSH_MIN,
+  PICK_MOTIONS,
+  PICK_SPAN_DEFAULT,
+  PICK_SPAN_MAX,
+  PICK_SPAN_MIN,
+  clampPickBrush,
+  clampPickSpan,
+  createPickMarker,
+  duplicatePickMarker,
+  nextPickId,
+  opaquePickCells,
+  pickMarkersMove,
+  pickMotion,
+  stepPickSpan,
+  withPickCells,
+  type DotPickCell,
+  type DotPickMarker,
+  type PickMotion,
+} from "@/lib/portfolio/dot-pick";
+import { compositeMarkerFrame, defaultMarkerGifScale, encodeMarkerGif, markerGifFileName, markerGifScaleFits, MARKER_GIF_FRAMES } from "@/lib/portfolio/pixel-marker-play";
+import { markerSaveCancel, openMarkerGifDestination, writeGifIntoDirectory, writeGifOnDesktop, writeGifToHandle } from "@/lib/portfolio/marker-gif-save";
+import { pointerIsClick } from "@/lib/portfolio/purupuru";
+import { wrapAngle } from "@/lib/portfolio/vector-marker";
 import {
   PixelProjectError,
   decodePixelProject,
@@ -153,13 +262,13 @@ import {
   type PixelProject,
 } from "@/lib/portfolio/pixel-project";
 import { composeSheet, integerPixelFit, sliceFrame, splitPlan } from "@/lib/portfolio/sprite-sheet";
-import { notify, addPixelScaled } from "@/lib/portfolio/store";
+import { notify, addPixelScaled, addPixelDots, addMarkerGif, getPortfolioState } from "@/lib/portfolio/store";
 import { TAG_DRAG } from "@/lib/portfolio/types";
 
-type PixelTool = "pen" | "eraser" | "fill" | "grad" | "ellipse" | "symmetry" | "dropper" | "replace" | "select" | "move" | "paste" | "warp";
+type PixelTool = "pen" | "eraser" | "fill" | "grad" | "line" | "ellipse" | "ellipseFill" | "rect" | "rectFill" | "symmetry" | "dropper" | "replace" | "select" | "move" | "paste" | "warp" | "stamp";
 type WarpHandle = "nw" | "ne" | "se" | "sw" | "n" | "e" | "s" | "w" | "move" | "rotate";
 
-type WarpPeer = { id: string; base: Uint8ClampedArray; image: boolean };
+type WarpPeer = { id: string; base: Uint8ClampedArray; image: boolean; clip: PixelClip; ox: number; oy: number };
 type FloatPeer = { id: string; base: Uint8ClampedArray; clip: PixelClip; image: boolean; rest: ImagePlane | null };
 type MovePeer = { id: string; kind: "pixel" | "image"; plane: ImagePlane | null };
 
@@ -175,7 +284,7 @@ type WarpLive = {
   scaleX: number;
   scaleY: number;
   degrees: number;
-  filter: "nearest" | "bilinear";
+  filter: "nearest" | "bilinear" | "dot";
   lock: boolean;
   scope: "selection" | "canvas";
   peers: WarpPeer[];
@@ -234,6 +343,7 @@ type SheetDraft = {
   cols: number;
   rows: number;
 };
+type PixelStamp = StampCut & { id: string; name: string; png: string };
 type PixelOrigin = { id: string | null; name: string } | null;
 type PixelAsk =
   | { kind: "blank"; size: PixelSize }
@@ -258,6 +368,7 @@ type PixelLayer = {
   /** Pixel-layer picture that sticks out of the canvas. Null when `pixels` is the whole layer. */
   rest: ImagePlane | null;
   restPng: string;
+  picks?: DotPickMarker[];
 };
 
 type TabLive = {
@@ -285,30 +396,78 @@ type TabLive = {
   origin: PixelOrigin;
   /** Last project file name. The writable handle stays in memory and is not stored here. */
   projectName: string;
+  /** Canvas size last saved from marker mode. Null until that mode records one. */
+  picksBasis: PixelPickBasis | null;
+  /** Reduced palette for this canvas. Null until one is generated. Independent of the 512-color cube. */
+  reduced: ReducedPalette | null;
+  /** True while the reduced palette is the one used for drawing. */
+  reducedOn: boolean;
+  /** Palette frozen when the last reduction finished. Edits and saved slots do not replace it. */
+  reducedInitial: ReducedPalette | null;
 };
 
 type LayerRow = { id: string; name: string; visible: boolean; opacity: number; kind: PixelLayerKind };
+type PixelSheetRow =
+  | { kind: "tab"; id: string; name: string; nested: boolean }
+  | { kind: "folder"; id: string; name: string; collapsed: boolean; count: number };
+/** Transparency-edit controls only. Absent on ordinary pixel edits, so those undos leave the mode alone. */
+type AlphaUiSnap = { edit: boolean; step: number; on: boolean };
+/** Reduce-mode chrome only. Absent on ordinary edits, so those undos leave the mode alone. */
+type PaletteUiSnap = { reduceMode: boolean; palettePick: "normal" | PresetCount };
+/** Layer fields that are not RGBA. Every history entry stores these for the whole stack. */
+type LayerSnapMeta = {
+  id: string;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  kind: PixelLayerKind;
+  x: number;
+  y: number;
+  imgW: number;
+  imgH: number;
+  picks?: DotPickMarker[];
+};
 type DocSnap = {
   activeLayerId: string;
-  layers: { id: string; name: string; visible: boolean; opacity: number; kind: PixelLayerKind; x: number; y: number; imgW: number; imgH: number; pixels: Uint8ClampedArray; rest: ImagePlane | null }[];
+  /** Stack order at the time of the snapshot. No pixel buffers. */
+  layers: LayerSnapMeta[];
+  /** Before-image of layers whose RGBA actually changed. Looked up by id, not by index. */
+  changed: HistoryLayerPixels[];
+  /**
+   * Pen, eraser, and stamp only.
+   * Absent means this entry stores whole layers in `changed`.
+   * `before` writes the earlier RGBA. `after` writes the later RGBA.
+   */
+  diffs?: HistoryPixelDiff[];
+  diffSide?: "before" | "after";
   origin: PixelOrigin;
+  /** Canvas size the markers belonged to when this snapshot was taken. */
+  picksBasis: PixelPickBasis | null;
+  reduced: ReducedPalette | null;
+  reducedOn: boolean;
+  alphaUi?: AlphaUiSnap;
+  paletteUi?: PaletteUiSnap;
 };
 type DocHistory = { undo: DocSnap[]; redo: DocSnap[] };
 
 const TOOLS: { id: PixelTool; label: string }[] = [
   { id: "pen", label: "ペン" },
   { id: "eraser", label: "消しゴム" },
+  { id: "dropper", label: "スポイト" },
   { id: "fill", label: "塗りつぶし" },
   { id: "grad", label: "グラデ" },
+  { id: "line", label: "直線" },
   { id: "ellipse", label: "円・楕円" },
+  { id: "ellipseFill", label: "円・楕円塗り" },
+  { id: "rect", label: "四角形" },
+  { id: "rectFill", label: "四角形塗り" },
   { id: "symmetry", label: "対称定規" },
-  { id: "dropper", label: "スポイト" },
   { id: "replace", label: "色置換" },
   { id: "select", label: "範囲選択" },
   { id: "move", label: "移動" },
 ];
 
-const SELECT_KIND_LABEL = { rect: "矩形", lasso: "投げ縄", wand: "マジックワンド", color: "色指定選択" } as const;
+const SELECT_KIND_LABEL = { rect: "四角形", lasso: "投げ縄", wand: "自動選択", color: "色指定選択" } as const;
 
 /** Nine anchors. The extra odd pixel stays on the right and the bottom. */
 const CANVAS_ANCHORS: { ax: CanvasAnchor; ay: CanvasAnchor; label: string }[] = [
@@ -336,6 +495,17 @@ let pixelLayerWidth = 272;
 const pixelInk = { color: PIXEL_DEFAULT_INDEX as ColorPick, drops: [] as ColorPick[] };
 let pixelInkLoaded = false;
 let pixelTail: Promise<void> = Promise.resolve();
+let pixelLayoutTail: Promise<void> = Promise.resolve();
+
+function writePixelLayout(folders: readonly PixelTabFolder[], order: readonly PixelTabSlot[]): Promise<void> {
+  const payload = JSON.stringify({ folders, order });
+  const job = pixelLayoutTail.catch(() => undefined).then(() => writeKv(PIXEL_TAB_LAYOUT_KEY, payload));
+  pixelLayoutTail = job.then(
+    () => undefined,
+    () => undefined,
+  );
+  return job;
+}
 let inkTail: Promise<void> = Promise.resolve();
 let inkTimer = 0;
 
@@ -419,15 +589,17 @@ function cloneRest(rest: ImagePlane | null | undefined): ImagePlane | null {
   return { x: rest.x, y: rest.y, width: rest.width, height: rest.height, pixels: new Uint8ClampedArray(rest.pixels) };
 }
 
-function makeTab(size: PixelSize, names: readonly string[] = []): TabLive {
-  const layer = makeLayer(size, size);
+function makeTab(edge: number, names: readonly string[] = []): TabLive {
+  const square = clampCanvasEdge(Math.round(edge)) ?? 64;
+  const legacy: PixelSize = isPixelSize(square) ? square : 64;
+  const layer = makeLayer(square, square);
   layer.name = "レイヤー1";
   return {
     id: `pix-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9)}`,
     name: nextTabName(names),
-    size,
-    width: size,
-    height: size,
+    size: legacy,
+    width: square,
+    height: square,
     pixels: layer.pixels,
     layers: [layer],
     activeLayerId: layer.id,
@@ -445,6 +617,10 @@ function makeTab(size: PixelSize, names: readonly string[] = []): TabLive {
     symmetry: null,
     origin: null,
     projectName: "",
+    picksBasis: null,
+    reduced: null,
+    reducedOn: false,
+    reducedInitial: null,
   };
 }
 
@@ -462,19 +638,71 @@ function cloneOrigin(origin: PixelOrigin): PixelOrigin {
   return { id, name };
 }
 
+type ImportDetail = {
+  mode: "fit" | "new";
+  edge: number;
+  brightness: number;
+  contrast: number;
+  value: boolean;
+  edgeOn: boolean;
+  edgeStrength: number;
+};
+
+function importDotTune(detail: ImportDetail): ImportDotTune {
+  return {
+    brightness: detail.brightness,
+    contrast: detail.contrast,
+    value: detail.value,
+    edge: detail.edgeOn,
+    edgeStrength: detail.edgeStrength,
+  };
+}
+
+function paintPixelPreview(canvas: HTMLCanvasElement, pixels: Uint8ClampedArray, width: number, height: number) {
+  const scale = Math.max(1, Math.floor(Math.min(256 / Math.max(1, width), 256 / Math.max(1, height))));
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  const ctx = canvas.getContext("2d");
+  const source = document.createElement("canvas");
+  source.width = width;
+  source.height = height;
+  const sourceCtx = source.getContext("2d");
+  if (!ctx || !sourceCtx || pixels.length < width * height * 4) return;
+  sourceCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+}
+
 function isRgbPick(value: ColorPick): value is { r: number; g: number; b: number } {
   return typeof value === "object";
 }
 
-function recallPixel(): Promise<{ size: PixelSize; png: string; backdrop: PixelBackdrop; tabsRaw: string; inkRaw: string }> {
+function samePixelSelection(a: PixelSelection | null, b: PixelSelection | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "rect" && b.kind === "rect") {
+    return a.rect.x === b.rect.x && a.rect.y === b.rect.y && a.rect.w === b.rect.w && a.rect.h === b.rect.h;
+  }
+  if (a.kind !== "lasso" || b.kind !== "lasso") return false;
+  if (a.bounds.x !== b.bounds.x || a.bounds.y !== b.bounds.y || a.bounds.w !== b.bounds.w || a.bounds.h !== b.bounds.h) return false;
+  if (a.mask.length !== b.mask.length) return false;
+  for (let index = 0; index < a.mask.length; index += 1) {
+    if (a.mask[index] !== b.mask[index]) return false;
+  }
+  return true;
+}
+
+function recallPixel(): Promise<{ size: PixelSize; png: string; backdrop: PixelBackdrop; tabsRaw: string; inkRaw: string; bankRaw: string }> {
   const job = pixelTail.catch(() => undefined).then(async () => {
     const raw = await readKvString(PIXEL_SIZE_KEY, "64");
     const png = await readKvString(PIXEL_PNG_KEY, "");
     const tabsRaw = await readKvString(PIXEL_TABS_KEY, "");
     const inkRaw = await readKvString(PIXEL_INK_KEY, "");
+    const bankRaw = await readKvString(PIXEL_PALETTE_BANK_KEY, "");
     const backdrop = pixelBackdrop(await readKvString(PIXEL_BACKDROP_KEY, "checker"));
     const size = Number(raw);
-    return { size: isPixelSize(size) ? size : 64, png, backdrop, tabsRaw, inkRaw };
+    return { size: isPixelSize(size) ? size : 64, png, backdrop, tabsRaw, inkRaw, bankRaw };
   });
   pixelTail = job.then(
     () => undefined,
@@ -584,31 +812,56 @@ async function readImageExact(blob: Blob): Promise<{ width: number; height: numb
   return rgbaFromBlob(new Blob([bytes], { type: blob.type || "application/octet-stream" }));
 }
 
+/** Display-only horizontal mirror. The component writes this. Pixels, history, and files ignore it. */
+const viewMirror = { x: false };
+
+function flipBufferVertical(data: Uint8ClampedArray, width: number, height: number): boolean {
+  if (width < 1 || height < 2 || data.length < width * height * 4) return false;
+  const copy = new Uint8ClampedArray(data);
+  let changed = false;
+  const stride = width * 4;
+  for (let y = 0; y < height; y += 1) {
+    const from = (height - 1 - y) * stride;
+    const to = y * stride;
+    for (let index = 0; index < stride; index += 1) {
+      if (data[to + index] !== copy[from + index]) changed = true;
+      data[to + index] = copy[from + index];
+    }
+  }
+  return changed;
+}
+
+/** Pen tips on some digitizers report button -1 while the primary bit is down. Mouse stays button 0. */
+function tipDown(event: { button: number; buttons?: number; pointerType?: string }): boolean {
+  if (event.button === 0) return true;
+  return event.pointerType === "pen" && event.button < 0 && ((event.buttons ?? 0) & 1) === 1;
+}
+
 function cellAt(clientX: number, clientY: number, canvas: HTMLCanvasElement, width: number, height: number): { x: number; y: number } | null {
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1) return null;
   const x = Math.floor(((clientX - rect.left) / rect.width) * width);
   const y = Math.floor(((clientY - rect.top) / rect.height) * height);
   if (x < 0 || y < 0 || x >= width || y >= height) return null;
-  return { x, y };
+  return viewCellToLogical(x, y, width, viewMirror.x);
 }
 
 function cellAtOpen(clientX: number, clientY: number, canvas: HTMLCanvasElement, width: number, height: number): { x: number; y: number } | null {
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1 || width < 1 || height < 1) return null;
-  return {
-    x: Math.floor(((clientX - rect.left) / rect.width) * width),
-    y: Math.floor(((clientY - rect.top) / rect.height) * height),
-  };
+  const point = viewCellToLogical(
+    Math.floor(((clientX - rect.left) / rect.width) * width),
+    Math.floor(((clientY - rect.top) / rect.height) * height),
+    width,
+    viewMirror.x,
+  );
+  return point;
 }
 
 function pointAtOpen(clientX: number, clientY: number, canvas: HTMLCanvasElement, width: number, height: number): { x: number; y: number } | null {
   const rect = canvas.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1 || width < 1 || height < 1) return null;
-  return {
-    x: ((clientX - rect.left) / rect.width) * width,
-    y: ((clientY - rect.top) / rect.height) * height,
-  };
+  return viewPointToLogical(((clientX - rect.left) / rect.width) * width, ((clientY - rect.top) / rect.height) * height, width, viewMirror.x);
 }
 
 function cellAtClamped(clientX: number, clientY: number, canvas: HTMLCanvasElement, width: number, height: number): { x: number; y: number } | null {
@@ -616,15 +869,40 @@ function cellAtClamped(clientX: number, clientY: number, canvas: HTMLCanvasEleme
   if (rect.width < 1 || rect.height < 1 || width < 1 || height < 1) return null;
   const x = Math.floor(((clientX - rect.left) / rect.width) * width);
   const y = Math.floor(((clientY - rect.top) / rect.height) * height);
-  return { x: Math.max(0, Math.min(width - 1, x)), y: Math.max(0, Math.min(height - 1, y)) };
+  const visualX = Math.max(0, Math.min(width - 1, x));
+  const visualY = Math.max(0, Math.min(height - 1, y));
+  return viewCellToLogical(visualX, visualY, width, viewMirror.x);
+}
+
+/** Inclusive cells where an open drag overlaps the canvas. A drag that misses the canvas is empty. */
+function openSelectionRect(x0: number, y0: number, x1: number, y1: number, width: number, height: number): { x: number; y: number; w: number; h: number } | null {
+  if (width < 1 || height < 1) return null;
+  const left = Math.max(0, Math.min(x0, x1));
+  const right = Math.min(width - 1, Math.max(x0, x1));
+  const top = Math.max(0, Math.min(y0, y1));
+  const bottom = Math.min(height - 1, Math.max(y0, y1));
+  if (left > right || top > bottom) return null;
+  return { x: left, y: top, w: right - left + 1, h: bottom - top + 1 };
 }
 
 function isInternalDrag(types: readonly string[]): boolean {
   return types.includes(SHOT_DRAG) || types.includes(OWN_FILE_DRAG) || types.includes(TAG_DRAG) || types.includes(GIF_FRAME_DRAG);
 }
 
+function isGalleryShotDrag(types: readonly string[]): boolean {
+  return types.includes(SHOT_DRAG) || types.includes(OWN_FILE_DRAG);
+}
+
 function imageFilesFrom(transfer: DataTransfer): File[] {
   return Array.from(transfer.files).filter((file) => file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name));
+}
+
+function dragText(transfer: DataTransfer, type: string): string {
+  try {
+    return transfer.getData(type);
+  } catch {
+    return "";
+  }
 }
 
 function RgbaThumb({ rgba, width, height, zoom }: { rgba: Uint8ClampedArray; width: number; height: number; zoom: number }) {
@@ -663,17 +941,618 @@ function projectOpenPicker():
 
 const PROJECT_FILE_TYPE = { description: "ピクセルプロジェクト", accept: { "application/octet-stream": [".pdxpixel"] } };
 
-export function PixelBoard() {
+type ReducePreviewLayer = {
+  id: string;
+  pixels: Uint8ClampedArray;
+  rest: ImagePlane | null;
+};
+
+type ReducePreview = {
+  tabId: string;
+  count: ReducedCount;
+  palette: ReducedPalette;
+  source: ReducePreviewLayer[];
+  view: ReducePreviewLayer[];
+};
+
+const REDUCE_HUE_COLORS = [
+  { name: "赤", r: 255, g: 0, b: 0 },
+  { name: "青", r: 0, g: 0, b: 255 },
+  { name: "黄", r: 255, g: 255, b: 0 },
+  { name: "緑", r: 0, g: 255, b: 0 },
+  { name: "紫", r: 128, g: 0, b: 128 },
+  { name: "橙", r: 255, g: 128, b: 0 },
+] as const;
+const REDUCE_HUE_DEFAULT = REDUCE_HUE_COLORS.find((color) => color.name === "黄") ?? REDUCE_HUE_COLORS[0];
+
+function reduceHueKey(color: { r: number; g: number; b: number }) {
+  return `${color.r},${color.g},${color.b}`;
+}
+
+function reduceHueHex(color: { r: number; g: number; b: number }) {
+  const byte = (value: number) => value.toString(16).padStart(2, "0");
+  return `#${byte(color.r)}${byte(color.g)}${byte(color.b)}`.toUpperCase();
+}
+
+function hueChipAt(x: number, y: number): string | null {
+  const node = document.elementFromPoint(x, y);
+  if (!(node instanceof Element)) return null;
+  const key = node.closest("[data-hue-key]")?.getAttribute("data-hue-key");
+  if (!key) return null;
+  return REDUCE_HUE_COLORS.some((color) => reduceHueKey(color) === key) ? key : null;
+}
+
+type MultiDrag = { pointer: number; on: boolean; seen: Set<string>; x: number; y: number };
+
+/** A straight drag crosses the checkbox when the segment touches its box, including a fast jump. */
+function dragCrossesBox(x0: number, y0: number, x1: number, y1: number, box: { left: number; top: number; right: number; bottom: number }): boolean {
+  const yMin = Math.min(y0, y1);
+  const yMax = Math.max(y0, y1);
+  if (yMax < box.top || yMin > box.bottom) return false;
+  const spanTop = Math.max(yMin, box.top);
+  const spanBottom = Math.min(yMax, box.bottom);
+  const dy = y1 - y0;
+  const xAt = (y: number) => (Math.abs(dy) < 0.001 ? x0 : x0 + ((x1 - x0) * (y - y0)) / dy);
+  const left = Math.min(xAt(spanTop), xAt(spanBottom));
+  const right = Math.max(xAt(spanTop), xAt(spanBottom));
+  return right >= box.left && left <= box.right;
+}
+
+const WHEEL_HUES = 36;
+const WHEEL_RINGS = 9;
+const WHEEL_INNER = 8;
+const WHEEL_OUTER = 49;
+
+function hsvToRgb(hue: number, sat: number, value: number) {
+  const h = ((hue % 360) + 360) % 360;
+  const c = value * sat;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = value - c;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
+}
+
+function rgbToHsv(r: number, g: number, b: number) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const delta = max - min;
+  let hue = 0;
+  if (delta !== 0) {
+    if (max === rn) hue = ((gn - bn) / delta) % 6;
+    else if (max === gn) hue = (bn - rn) / delta + 2;
+    else hue = (rn - gn) / delta + 4;
+    hue *= 60;
+    if (hue < 0) hue += 360;
+  }
+  return { h: hue, s: max === 0 ? 0 : delta / max, v: max };
+}
+
+const LIGHT_LIMIT = 10;
+const LIGHT_STEP = 0.045;
+
+function clampUnit(value: number) {
+  return Math.max(0, Math.min(1, value));
+}
+
+function rgbToHsl(r: number, g: number, b: number) {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return { h: 0, s: 0, l };
+  const delta = max - min;
+  const s = l > 0.5 ? delta / (2 - max - min) : delta / (max + min);
+  let h = max === rn ? (gn - bn) / delta + (gn < bn ? 6 : 0) : max === gn ? (bn - rn) / delta + 2 : (rn - gn) / delta + 4;
+  return { h: h * 60, s, l };
+}
+
+function hslToRgb(hue: number, sat: number, light: number) {
+  const h = ((hue % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * light - 1)) * sat;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = light - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  return { r: Math.round((r + m) * 255), g: Math.round((g + m) * 255), b: Math.round((b + m) * 255) };
+}
+
+function wheelRgb(hue: number, sat: number, step: number) {
+  const base = hsvToRgb(hue, sat, 1);
+  if (step === 0) return base;
+  const hsl = rgbToHsl(base.r, base.g, base.b);
+  return hslToRgb(hsl.h, hsl.s, clampUnit(hsl.l + step * LIGHT_STEP));
+}
+
+function lightLabel(step: number) {
+  if (step > 0) return `+${step}`;
+  if (step < 0) return `${step}`;
+  return "±0";
+}
+
+function paintColorWheel(canvas: HTMLCanvasElement, step: number) {
+  const size = 480;
+  const ratio = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(size * ratio);
+  canvas.height = Math.round(size * ratio);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, size, size);
+  const cx = size / 2;
+  const cy = size / 2;
+  const outer = (size / 2) * (WHEEL_OUTER / 50);
+  const inner = (size / 2) * (WHEEL_INNER / 50);
+  for (let ring = 0; ring < WHEEL_RINGS; ring += 1) {
+    const sat = (ring + 1) / WHEEL_RINGS;
+    const r0 = inner + ((outer - inner) * ring) / WHEEL_RINGS;
+    const r1 = inner + ((outer - inner) * (ring + 1)) / WHEEL_RINGS;
+    for (let slice = 0; slice < WHEEL_HUES; slice += 1) {
+      const hue = ((slice + 0.5) / WHEEL_HUES) * 360;
+      const color = wheelRgb(hue, sat, step);
+      const a0 = ((slice / WHEEL_HUES) * 2 - 0.5) * Math.PI;
+      const a1 = (((slice + 1) / WHEEL_HUES) * 2 - 0.5) * Math.PI;
+      const gap = 0.012;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r1 - 0.7, a0 + gap, a1 - gap);
+      ctx.arc(cx, cy, r0 + 0.7, a1 - gap, a0 + gap, true);
+      ctx.closePath();
+      ctx.fillStyle = `rgb(${color.r} ${color.g} ${color.b})`;
+      ctx.fill();
+    }
+  }
+  ctx.beginPath();
+  ctx.arc(cx, cy, inner - 0.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#fff";
+  ctx.fill();
+}
+
+function wheelColorAt(x: number, y: number, width: number, height: number, step: number) {
+  const cx = width / 2;
+  const cy = height / 2;
+  const dx = ((x - cx) / width) * 100;
+  const dy = ((y - cy) / height) * 100;
+  const dist = Math.hypot(dx, dy);
+  if (dist > WHEEL_OUTER + 2) return null;
+  if (dist <= WHEEL_INNER) return { r: 255, g: 255, b: 255 };
+  const span = WHEEL_OUTER - WHEEL_INNER;
+  const ring = Math.max(0, Math.min(WHEEL_RINGS - 1, Math.floor(((dist - WHEEL_INNER) / span) * WHEEL_RINGS)));
+  const sat = (ring + 1) / WHEEL_RINGS;
+  const turn = (Math.atan2(dy, dx) + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2);
+  const slice = Math.max(0, Math.min(WHEEL_HUES - 1, Math.floor((turn / (Math.PI * 2)) * WHEEL_HUES)));
+  return wheelRgb(((slice + 0.5) / WHEEL_HUES) * 360, sat, step);
+}
+
+function ColorWheel({ color, light, onPick }: { color: { r: number; g: number; b: number } | null; light: number; onPick: (rgb: { r: number; g: number; b: number }) => void }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragRef = useRef<{ pointerId: number; key: string } | null>(null);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (canvas) paintColorWheel(canvas, light);
+  }, [light]);
+  const pick = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const rgb = wheelColorAt(event.clientX - rect.left, event.clientY - rect.top, rect.width, rect.height, light);
+    if (!rgb || !dragRef.current) return;
+    const key = `${rgb.r},${rgb.g},${rgb.b}`;
+    if (dragRef.current.key === key) return;
+    dragRef.current.key = key;
+    onPick(rgb);
+  };
+  const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current || event.pointerId !== dragRef.current.pointerId) return;
+    dragRef.current = null;
+  };
+  const mark = color ? (() => {
+    const hsv = rgbToHsv(color.r, color.g, color.b);
+    const radius = hsv.s < 0.04 ? 0 : WHEEL_INNER + (WHEEL_OUTER - WHEEL_INNER) * hsv.s;
+    const angle = ((hsv.h - 90) * Math.PI) / 180;
+    return { left: `${50 + Math.cos(angle) * radius}%`, top: `${50 + Math.sin(angle) * radius}%` };
+  })() : null;
+  return (
+    <div
+      className="pixel-wheel"
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        dragRef.current = { pointerId: event.pointerId, key: "" };
+        pick(event);
+      }}
+      onPointerMove={(event) => {
+        if (!dragRef.current || event.pointerId !== dragRef.current.pointerId) return;
+        pick(event);
+      }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+    >
+      <canvas ref={canvasRef} aria-hidden="true" />
+      {mark ? <span className="pixel-wheel-mark" style={mark} /> : null}
+    </div>
+  );
+}
+
+const HONEY_DIRS: readonly (readonly [number, number])[] = [
+  [1, 0],
+  [1, -1],
+  [0, -1],
+  [-1, 0],
+  [-1, 1],
+  [0, 1],
+];
+
+function hexSpiral(count: number) {
+  const cells = [{ q: 0, r: 0 }];
+  const step = (q: number, r: number, dir: number) => {
+    const move = HONEY_DIRS[dir] ?? HONEY_DIRS[0]!;
+    return { q: q + move[0], r: r + move[1] };
+  };
+  for (let ring = 1; cells.length < count; ring += 1) {
+    let cursor = { q: 0, r: 0 };
+    for (let index = 0; index < ring; index += 1) cursor = step(cursor.q, cursor.r, 4);
+    for (let side = 0; side < 6 && cells.length < count; side += 1) {
+      for (let index = 0; index < ring && cells.length < count; index += 1) {
+        cells.push(cursor);
+        cursor = step(cursor.q, cursor.r, side);
+      }
+    }
+  }
+  return cells;
+}
+
+type HoneyCell = {
+  key: string;
+  color: { r: number; g: number; b: number } | null;
+  /** Placement uses this original color so a lightness shift does not scramble the wheel. */
+  basis?: { r: number; g: number; b: number } | null;
+  selected: boolean;
+  label: string;
+  title?: string;
+  onClick: () => void;
+  onContextMenu?: (event: ReactMouseEvent) => void;
+};
+
+function pointInPointyHex(px: number, py: number, cx: number, cy: number, radius: number) {
+  const dx = Math.abs(px - cx);
+  const dy = Math.abs(py - cy);
+  const flat = (Math.sqrt(3) / 2) * radius;
+  if (dx > flat || dy > radius) return false;
+  return flat * dy + radius * 0.5 * dx <= flat * radius;
+}
+
+function nearestWhiteIndex(colors: readonly ({ r: number; g: number; b: number } | null)[]) {
+  let best = -1;
+  let score = Infinity;
+  colors.forEach((color, index) => {
+    if (!color) return;
+    const dist = (255 - color.r) ** 2 + (255 - color.g) ** 2 + (255 - color.b) ** 2;
+    if (dist < score) {
+      score = dist;
+      best = index;
+    }
+  });
+  return best;
+}
+
+function shiftPaletteLight(color: { r: number; g: number; b: number }, step: number) {
+  if (step === 0) return { r: color.r, g: color.g, b: color.b };
+  const hsl = rgbToHsl(color.r, color.g, color.b);
+  return hslToRgb(hsl.h, hsl.s, clampUnit(hsl.l + step * LIGHT_STEP));
+}
+
+function ClearPaletteSlot() {
+  return <span className="pixel-clear-slot" role="img" aria-label="透明色" />;
+}
+
+function Honeycomb({ label, cells, clearHex = false, clearOn = false, onClear }: { label: string; cells: HoneyCell[]; clearHex?: boolean; clearOn?: boolean; onClear?: () => void }) {
+  const dragRef = useRef<number | null>(null);
+  const lastKey = useRef<string | null>(null);
+  const blankId = `pixel-hex-blank-${useId().replace(/:/g, "")}`;
+  if (cells.length < 1) return null;
+  const radius = 12;
+  const spiral = hexSpiral(Math.max(1, cells.length));
+  const placed = spiral.map((cell) => {
+    const x = radius * Math.sqrt(3) * (cell.q + cell.r / 2);
+    const y = radius * 1.5 * cell.r;
+    const ring = Math.max(Math.abs(cell.q), Math.abs(cell.r), Math.abs(-cell.q - cell.r));
+    return { x, y, ring, angle: Math.atan2(y, x) };
+  });
+  const basisOf = (cell: HoneyCell) => cell.basis ?? cell.color;
+  const colored = cells.map((cell, index) => ({ cell, index })).filter((item) => basisOf(item.cell));
+  const blanks = cells.map((cell, index) => ({ cell, index })).filter((item) => !basisOf(item.cell));
+  const centerSpot = placed.find((spot) => spot.ring === 0) ?? placed[0];
+  let centerItem = colored[0];
+  let whitest = Infinity;
+  for (const item of colored) {
+    const color = basisOf(item.cell);
+    if (!color || !centerItem) continue;
+    const dist = (255 - color.r) ** 2 + (255 - color.g) ** 2 + (255 - color.b) ** 2;
+    if (dist < whitest) {
+      whitest = dist;
+      centerItem = item;
+    }
+  }
+  const spotOf = new Array<(typeof placed)[number] | undefined>(cells.length);
+  const used = new Set<(typeof placed)[number]>();
+  if (centerItem && centerSpot) {
+    spotOf[centerItem.index] = centerSpot;
+    used.add(centerSpot);
+  }
+  const maxRing = placed.reduce((max, spot) => Math.max(max, spot.ring), 1);
+  const toneOf = (color: { r: number; g: number; b: number }) => {
+    const hsl = rgbToHsl(color.r, color.g, color.b);
+    const hsv = rgbToHsv(color.r, color.g, color.b);
+    const satPull = (1 - hsv.s) * 0.1 * hsl.l;
+    const radial = Math.max(0, Math.min(1, 1 - hsl.l - satPull));
+    return { hsl, sat: hsv.s, radial };
+  };
+  const rest = colored.filter((item) => item !== centerItem).sort((a, b) => {
+    const left = toneOf(basisOf(a.cell)!);
+    const right = toneOf(basisOf(b.cell)!);
+    return right.hsl.l - left.hsl.l || left.sat - right.sat || left.hsl.h - right.hsl.h || a.index - b.index;
+  });
+  const hueAngle = (hue: number) => ((hue - 90) * Math.PI) / 180;
+  const angleDelta = (a: number, b: number) => {
+    const turn = Math.abs(a - b) % (Math.PI * 2);
+    return Math.min(turn, Math.PI * 2 - turn);
+  };
+  const grayAngle = Math.PI;
+  for (const item of rest) {
+    const tone = toneOf(basisOf(item.cell)!);
+    const gray = tone.sat < 0.14;
+    const target = gray ? grayAngle : hueAngle(tone.hsl.h);
+    let bestSpot: (typeof placed)[number] | null = null;
+    let bestCost = Infinity;
+    for (const spot of placed) {
+      if (used.has(spot)) continue;
+      const lightCost = (tone.radial - spot.ring / maxRing) ** 2;
+      const angCost = (angleDelta(target, spot.angle) / Math.PI) ** 2;
+      const cost = lightCost * 4.2 + angCost * (gray ? 0.65 : 0.35 + tone.sat * 0.85);
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestSpot = spot;
+      }
+    }
+    if (!bestSpot) continue;
+    used.add(bestSpot);
+    spotOf[item.index] = bestSpot;
+  }
+  const leftover = placed.filter((spot) => !used.has(spot));
+  blanks.forEach((item, index) => {
+    spotOf[item.index] = leftover[index];
+  });
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const spot of placed) {
+    minX = Math.min(minX, spot.x - radius);
+    minY = Math.min(minY, spot.y - radius);
+    maxX = Math.max(maxX, spot.x + radius);
+    maxY = Math.max(maxY, spot.y + radius);
+  }
+  let clearSpot: { x: number; y: number } | null = null;
+  if (clearHex && placed.length > 0) {
+    const flat = (Math.sqrt(3) / 2) * radius;
+    const hexWidth = radius * Math.sqrt(3);
+    let right = -Infinity;
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (const spot of placed) {
+      right = Math.max(right, spot.x + flat);
+      top = Math.min(top, spot.y - radius);
+      bottom = Math.max(bottom, spot.y + radius);
+    }
+    clearSpot = { x: right + hexWidth * 1.5, y: (top + bottom) / 2 };
+    minX = Math.min(minX, clearSpot.x - radius);
+    maxX = Math.max(maxX, clearSpot.x + radius);
+    minY = Math.min(minY, clearSpot.y - radius);
+    maxY = Math.max(maxY, clearSpot.y + radius);
+  }
+  const pad = 3;
+  const width = Math.max(1, maxX - minX + pad * 2);
+  const height = Math.max(1, maxY - minY + pad * 2);
+  const points = (x: number, y: number) =>
+    Array.from({ length: 6 }, (_, index) => {
+      const angle = (Math.PI / 180) * (60 * index - 90);
+      const px = x - minX + pad + radius * Math.cos(angle);
+      const py = y - minY + pad + radius * Math.sin(angle);
+      return `${px},${py}`;
+    }).join(" ");
+  const cellAt = (clientX: number, clientY: number, svg: SVGSVGElement): HoneyCell | "clear" | null => {
+    const rect = svg.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    const view = svg.viewBox.baseVal;
+    const px = ((clientX - rect.left) / rect.width) * (view.width || width);
+    const py = ((clientY - rect.top) / rect.height) * (view.height || height);
+    let best = -1;
+    let bestDist = Infinity;
+    cells.forEach((cell, index) => {
+      const spot = spotOf[index];
+      if (!spot || !cell.color) return;
+      const cx = spot.x - minX + pad;
+      const cy = spot.y - minY + pad;
+      if (!pointInPointyHex(px, py, cx, cy, radius)) return;
+      const dist = Math.hypot(px - cx, py - cy);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = index;
+      }
+    });
+    if (best >= 0) return cells[best] ?? null;
+    if (clearSpot && onClear) {
+      const cx = clearSpot.x - minX + pad;
+      const cy = clearSpot.y - minY + pad;
+      if (pointInPointyHex(px, py, cx, cy, radius)) return "clear";
+    }
+    return null;
+  };
+  const pickAt = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (dragRef.current !== event.pointerId) return;
+    const hit = cellAt(event.clientX, event.clientY, event.currentTarget);
+    if (hit === "clear") {
+      if (lastKey.current === "__clear__") return;
+      lastKey.current = "__clear__";
+      onClear?.();
+      return;
+    }
+    if (!hit || lastKey.current === hit.key) return;
+    lastKey.current = hit.key;
+    hit.onClick();
+  };
+  const endDrag = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (dragRef.current !== event.pointerId) return;
+    dragRef.current = null;
+    lastKey.current = null;
+  };
+  return (
+    <svg
+      className={clearSpot ? "pixel-honeycomb is-with-clear" : "pixel-honeycomb"}
+      style={clearSpot ? { ["--honey-aspect" as string]: width / height } : undefined}
+      viewBox={`0 0 ${width} ${height}`}
+      role="listbox"
+      aria-label={label}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        dragRef.current = event.pointerId;
+        lastKey.current = null;
+        pickAt(event);
+      }}
+      onPointerMove={pickAt}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+    >
+      <defs>
+        <pattern id={blankId} width="6" height="6" patternUnits="userSpaceOnUse">
+          <rect width="6" height="6" fill="#f4efe6" />
+          <path d="M0 0h3v3H0zM3 3h3v3H3z" fill="#c8bfb2" />
+        </pattern>
+      </defs>
+      {cells.map((cell, index) => {
+        const spot = spotOf[index];
+        if (!spot) return null;
+        return (
+          <polygon
+            key={cell.key}
+            role="option"
+            aria-selected={cell.selected}
+            aria-label={cell.label}
+            points={points(spot.x, spot.y)}
+            fill={cell.color ? `rgb(${cell.color.r} ${cell.color.g} ${cell.color.b})` : `url(#${blankId})`}
+            className={cell.selected ? "is-on" : undefined}
+          >
+            {cell.title ? <title>{cell.title}</title> : null}
+          </polygon>
+        );
+      })}
+      {clearSpot ? (
+        <polygon points={points(clearSpot.x, clearSpot.y)} fill={`url(#${blankId})`} aria-label="透明色" pointerEvents="none">
+          <title>透明色</title>
+        </polygon>
+      ) : null}
+      {cells.map((cell, index) => {
+        const spot = spotOf[index];
+        if (!spot) return null;
+        return (
+          <polygon
+            key={`${cell.key}-line`}
+            points={points(spot.x, spot.y)}
+            fill="none"
+            stroke="#fff"
+            strokeWidth="1.5"
+            vectorEffect="non-scaling-stroke"
+            strokeLinejoin="miter"
+            strokeMiterlimit="2"
+            pointerEvents="none"
+          />
+        );
+      })}
+      {clearSpot ? (
+        <polygon
+          points={points(clearSpot.x, clearSpot.y)}
+          fill="none"
+          stroke="#fff"
+          strokeWidth="1.5"
+          vectorEffect="non-scaling-stroke"
+          strokeLinejoin="miter"
+          strokeMiterlimit="2"
+          pointerEvents="none"
+        />
+      ) : null}
+      {cells.map((cell, index) => {
+        const spot = spotOf[index];
+        if (!spot) return null;
+        return (
+          <polygon
+            key={`${cell.key}-hit`}
+            points={points(spot.x, spot.y)}
+            fill="transparent"
+            stroke={cell.selected ? "#ffe14a" : "transparent"}
+            strokeWidth={cell.selected ? 2.4 : 0}
+            style={{ cursor: "pointer" }}
+            onContextMenu={cell.onContextMenu}
+          />
+        );
+      })}
+      {clearSpot && onClear ? (
+        <polygon
+          points={points(clearSpot.x, clearSpot.y)}
+          fill="transparent"
+          stroke={clearOn ? "#ffe14a" : "transparent"}
+          strokeWidth={clearOn ? 2.4 : 0}
+          style={{ cursor: "pointer" }}
+          role="option"
+          aria-label="透明色"
+          aria-selected={clearOn}
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) => void } = {}) {
   const viewRef = useRef<HTMLCanvasElement>(null);
+  const outlinePreviewRef = useRef<HTMLCanvasElement>(null);
   const overviewRef = useRef<HTMLCanvasElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const selectMenuRef = useRef<HTMLDivElement>(null);
   const floatMenuRef = useRef<HTMLDivElement>(null);
   const paneRef = useRef<HTMLElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const dockMinRef = useRef(160);
   const frameRef = useRef<HTMLDivElement>(null);
   const seed = useRef<TabLive | null>(null);
   if (!seed.current) seed.current = makeTab(64);
   const tabsRef = useRef<TabLive[]>([seed.current]);
+  const foldersRef = useRef<PixelTabFolder[]>([]);
+  const orderRef = useRef<PixelTabSlot[]>([]);
+  const sheetRef = useRef<PixelSheetRow[]>([]);
   const activeIdRef = useRef(seed.current.id);
   const pixelsRef = useRef<Uint8ClampedArray>(seed.current.pixels);
   const histories = useRef(new Map<string, DocHistory>());
@@ -684,36 +1563,144 @@ export function PixelBoard() {
   const toolRef = useRef<PixelTool>("pen");
   const colorRef = useRef<ColorPick>(pixelInk.color);
   const drawingRef = useRef(false);
+  const penApproachRef = useRef<{ pointer: number; started: boolean; blocked: boolean } | null>(null);
+  const pointerWatchRef = useRef<(() => void) | null>(null);
+  const penLiveRef = useRef<{
+    image: boolean;
+    approach: boolean;
+    before: Uint8ClampedArray;
+    x: number;
+    y: number;
+    imgW: number;
+    imgH: number;
+    layerId: string;
+  } | null>(null);
   const lastRef = useRef<{ x: number; y: number } | null>(null);
   const strokePoints = useRef<{ x: number; y: number }[]>([]);
   const strokeBefore = useRef<Uint8ClampedArray | null>(null);
+  const strokeInkRef = useRef<PixelColor | null>(null);
   const askRef = useRef<PixelAsk | null>(null);
+  const libraryStageRef = useRef<string | null>(null);
   const saveTimer = useRef(0);
   const alphaEditRef = useRef(false);
   const alphaStepRef = useRef<number>(50);
   const alphaOnRef = useRef(true);
   const alphaUsedRef = useRef(false);
+  const dirtyRef = useRef<PixelDirtyRect | null>(null);
   const extractedRef = useRef(false);
   const usedRef = useRef<PixelColor[]>([]);
+  const reducedRef = useRef<ReducedPalette | null>(null);
+  const reducedOnRef = useRef(false);
+  const reducePreviewRef = useRef<ReducePreview | null>(null);
+  const reduceDialogRef = useRef<ReducePreview | null>(null);
+  const reduceDialogCanvas = useRef<HTMLCanvasElement | null>(null);
+  const reduceHueOnRef = useRef(false);
+  const reduceHueKeyRef = useRef(REDUCE_HUE_DEFAULT ? reduceHueKey(REDUCE_HUE_DEFAULT) : "");
+  const reduceHuePreviewKeyRef = useRef<string | null>(null);
+  const reduceHueDragRef = useRef<{ pointer: number } | null>(null);
+  const reduceValueOnRef = useRef(false);
+  const reduceDitherOnRef = useRef(false);
+  const reduceDitherStrengthRef = useRef(100);
+  const reduceBrightnessRef = useRef(0);
+  const reduceContrastRef = useRef(0);
+  const reduceEdgeOnRef = useRef(false);
+  const reduceEdgeStrengthRef = useRef(100);
+  const reduceModeIds = useRef(new Set<string>());
+  const palettePickRef = useRef<"normal" | PresetCount>("normal");
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const panDrag = useRef<{ id: number; x: number; y: number; panX: number; panY: number } | null>(null);
   const [size, setSize] = useState(64);
   const [height, setHeight] = useState(64);
   const [canvasSize, setCanvasSize] = useState<CanvasLive | null>(null);
+  const [pickMode, setPickMode] = useState(false);
+  const [markerZoom, setMarkerZoom] = useState<number | null>(null);
+  const markerZoomRef = useRef<number | null>(null);
+  const markerFitRef = useRef(0);
+  markerZoomRef.current = markerZoom;
+  const pickModeRef = useRef(false);
+  pickModeRef.current = pickMode;
+  const onMarkerStudioRef = useRef(onMarkerStudio);
+  onMarkerStudioRef.current = onMarkerStudio;
+  const markerPlayRef = useRef(false);
+  const playRafRef = useRef(0);
+  const playOriginRef = useRef(0);
+  const [markerPlay, setMarkerPlay] = useState(false);
+  const [pickTool, setPickTool] = useState<DotPickTool | null>(null);
+  const [pickBrush, setPickBrush] = useState(PICK_BRUSH_MIN);
+  const [pickSelected, setPickSelected] = useState<number | null>(null);
+  const [pickDraft, setPickDraft] = useState<DotPickCell[] | null>(null);
+  const [pickTick, setPickTick] = useState(0);
+  const pickSelectedRef = useRef<number | null>(null);
+  const pickDraftRef = useRef<DotPickCell[] | null>(null);
+  pickSelectedRef.current = pickSelected;
+  pickDraftRef.current = pickDraft;
+  const motionDragRef = useRef<{ pointerId: number; motion: PickMotion; originX: number; originY: number; moved: boolean } | null>(null);
+  const [motionGhost, setMotionGhost] = useState<{ motion: PickMotion; x: number; y: number; over: boolean } | null>(null);
+  const markerEntered = useRef(false);
+  const markerPlaneRef = useRef<HTMLImageElement>(null);
+  const pickSyncLock = useRef(false);
+  const pickSyncGen = useRef(0);
+  const pickWanted = useRef(false);
+  const [tabsFolded, setTabsFolded] = useState(false);
+  const [sampleFolded, setSampleFolded] = useState(false);
+  const tabsFoldedRef = useRef(false);
+  tabsFoldedRef.current = tabsFolded;
+  const tabsHold = useRef<{ folded: boolean; touched: boolean } | null>(null);
   const [canvasDraft, setCanvasDraft] = useState<CanvasDraft | null>(null);
   const [trim, setTrim] = useState<TrimLive | null>(null);
   const [ready, setReady] = useState(false);
   const [tool, setTool] = useState<PixelTool>("pen");
+  const [stamps, setStamps] = useState<PixelStamp[]>([]);
+  const [stampId, setStampId] = useState<string | null>(null);
+  const [stampEdit, setStampEdit] = useState<{ id: string; text: string } | null>(null);
+  const [stampDelete, setStampDelete] = useState<{ id: string; name: string } | null>(null);
+  const [stampsLoaded, setStampsLoaded] = useState(false);
+  const [stampOpen, setStampOpen] = useState(false);
+  const stampsRef = useRef<PixelStamp[]>([]);
+  const stampIdRef = useRef<string | null>(null);
+  const stampEditRef = useRef<{ id: string; text: string } | null>(null);
+  const stampPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const stampGhostRef = useRef<HTMLCanvasElement | null>(null);
+  const stampHoverRef = useRef<{ x: number; y: number } | null>(null);
+  const stampsReady = useRef(false);
+  const stampTail = useRef(Promise.resolve());
+  stampIdRef.current = stampId;
   const [colorId, setColorId] = useState<ColorPick>(pixelInk.color);
+  const [outlineColor, setOutlineColor] = useState<PixelColor>({ r: 0, g: 0, b: 0, a: 255 });
+  const outlineColorRef = useRef(outlineColor);
+  outlineColorRef.current = outlineColor;
+  const [outlineNeighbors, setOutlineNeighbors] = useState<4 | 8>(4);
+  const outlineNeighborsRef = useRef<4 | 8>(4);
+  outlineNeighborsRef.current = outlineNeighbors;
+  const [outlineNewLayer, setOutlineNewLayer] = useState(false);
+  const outlineNewLayerRef = useRef(false);
+  outlineNewLayerRef.current = outlineNewLayer;
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const [drops, setDrops] = useState<ColorPick[]>(pixelInk.drops);
   const [grid, setGrid] = useState(true);
+  const [mirrorView, setMirrorView] = useState(false);
+  viewMirror.x = mirrorView;
   const [perfect, setPerfect] = useState(false);
   const perfectRef = useRef(false);
   const [backdrop, setBackdrop] = useState<PixelBackdrop>("checker");
   const [zoomPick, setZoomPick] = useState<number | null>(pixelView.zoom);
+  const [zoomFlash, setZoomFlash] = useState<"out" | "in" | null>(null);
+  const zoomFlashTimer = useRef<number | null>(null);
+  const flashZoomSide = (side: "out" | "in") => {
+    if (zoomFlashTimer.current != null) window.clearTimeout(zoomFlashTimer.current);
+    setZoomFlash(side);
+    zoomFlashTimer.current = window.setTimeout(() => {
+      zoomFlashTimer.current = null;
+      setZoomFlash(null);
+    }, 220);
+  };
+  useEffect(() => () => {
+    if (zoomFlashTimer.current != null) window.clearTimeout(zoomFlashTimer.current);
+  }, []);
   const [pan, setPan] = useState({ x: pixelView.panX, y: pixelView.panY });
   const [dockPx, setDockPx] = useState<number | null>(pixelView.dock);
+  const [dockMin, setDockMin] = useState(160);
   const [panning, setPanning] = useState(false);
   const [gifOver, setGifOver] = useState(false);
   const gifTake = useRef(Promise.resolve());
@@ -723,7 +1710,10 @@ export function PixelBoard() {
   spaceRef.current = space;
   const [rev, setRev] = useState(0);
   const [ask, setAsk] = useState<PixelAsk | null>(null);
-  const [sheet, setSheet] = useState<{ id: string; name: string }[]>([{ id: seed.current.id, name: seed.current.name }]);
+  const [importEdge, setImportEdge] = useState(64);
+  const [importDetail, setImportDetail] = useState<ImportDetail | null>(null);
+  const importPreviewCanvas = useRef<HTMLCanvasElement | null>(null);
+  const [sheet, setSheet] = useState<PixelSheetRow[]>([{ kind: "tab", id: seed.current.id, name: seed.current.name, nested: false }]);
   const [activeId, setActiveId] = useState(seed.current.id);
   const [alphaEdit, setAlphaEdit] = useState(false);
   const [alphaStep, setAlphaStep] = useState(50);
@@ -731,6 +1721,44 @@ export function PixelBoard() {
   const [alphaUsed, setAlphaUsed] = useState(false);
   const [extracted, setExtracted] = useState(false);
   const [used, setUsed] = useState<PixelColor[]>([]);
+  const [reduced, setReduced] = useState<ReducedPalette | null>(null);
+  const [reducedOn, setReducedOn] = useState(false);
+  const [reducedInitial, setReducedInitial] = useState<ReducedPalette | null>(null);
+  const [palettePick, setPalettePick] = useState<"normal" | PresetCount>("normal");
+  palettePickRef.current = palettePick;
+  const [wheelLight, setWheelLight] = useState(0);
+  const [reduceCount, setReduceCount] = useState<ReducedCount>(16);
+  const [reduceMenu, setReduceMenu] = useState<{ index: number; x: number; y: number } | null>(null);
+  const [recolorIndex, setRecolorIndex] = useState<number | null>(null);
+  const [recolorDraft, setRecolorDraft] = useState<{ index: number; pick: "normal" | PresetCount; light: number; slots: ReducedSlot[] } | null>(null);
+  const recolorSnapRef = useRef<{ id: string; pixels: Uint8ClampedArray; rest: Uint8ClampedArray | null }[] | null>(null);
+  const recolorDraftRef = useRef<{ index: number; pick: "normal" | PresetCount; light: number; slots: ReducedSlot[] } | null>(null);
+  const recolorPreviewRef = useRef<HTMLCanvasElement | null>(null);
+  const cancelRecolorRef = useRef(() => {});
+  const recolorOriginRef = useRef<ReducedSlot[]>([]);
+  const [recolorTrail, setRecolorTrail] = useState<RecolorTrail>({ past: [], future: [], slots: [] });
+  const recolorTrailRef = useRef(recolorTrail);
+  const [reduceConfirm, setReduceConfirm] = useState<ReducedCount | null>(null);
+  const [reduceMode, setReduceMode] = useState(false);
+  const [reduceModeAsk, setReduceModeAsk] = useState(false);
+  const [paletteBank, setPaletteBank] = useState<PaletteBank>(() => emptyPaletteBank());
+  const paletteBankRef = useRef(paletteBank);
+  paletteBankRef.current = paletteBank;
+  const [bankOpen, setBankOpen] = useState(false);
+  const [bankOverwrite, setBankOverwrite] = useState<number | null>(null);
+  const [reduceDialog, setReduceDialog] = useState<{ count: ReducedCount; nonce: number; palette: ReducedPalette } | null>(null);
+  const [reduceHueOn, setReduceHueOn] = useState(false);
+  const [reduceHuePick, setReduceHuePick] = useState(REDUCE_HUE_DEFAULT ? reduceHueKey(REDUCE_HUE_DEFAULT) : "");
+  const [reduceHueLive, setReduceHueLive] = useState<string | null>(null);
+  const [reduceHueOpen, setReduceHueOpen] = useState(false);
+  const [reduceValueOn, setReduceValueOn] = useState(false);
+  const [reduceDitherOn, setReduceDitherOn] = useState(false);
+  const [reduceDitherStrength, setReduceDitherStrength] = useState(100);
+  const [reduceBrightness, setReduceBrightness] = useState(0);
+  const [reduceContrast, setReduceContrast] = useState(0);
+  const [reduceEdgeOn, setReduceEdgeOn] = useState(false);
+  const [reduceEdgeStrength, setReduceEdgeStrength] = useState(100);
+  const [reducePreview, setReducePreview] = useState<{ count: ReducedCount; palette: ReducedPalette } | null>(null);
   const [selection, setSelection] = useState<PixelSelection | null>(null);
   const [selectKind, setSelectKind] = useState<"rect" | "lasso" | "wand" | "color">("rect");
   const [shapeOpen, setShapeOpen] = useState(false);
@@ -745,8 +1773,8 @@ export function PixelBoard() {
   const [floatMove, setFloatMove] = useState<FloatLive | null>(null);
   const [warp, setWarp] = useState<WarpLive | null>(null);
   const [warpText, setWarpText] = useState<{ field: string; text: string } | null>(null);
-  const [tabOver, setTabOver] = useState<string | null>(null);
-  const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [tabOver, setTabOver] = useState<PixelTabDrop | null>(null);
+  const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number; kind: "tab" | "folder" } | null>(null);
   const [layerRows, setLayerRows] = useState<LayerRow[]>(() => (seed.current?.layers ?? []).map((layer) => ({ id: layer.id, name: layer.name, visible: layer.visible, opacity: layer.opacity, kind: layer.kind })));
   const [activeLayerId, setActiveLayerId] = useState(seed.current.activeLayerId);
   const [layerWidth, setLayerWidth] = useState(pixelLayerWidth);
@@ -756,9 +1784,13 @@ export function PixelBoard() {
   const opacityDrag = useRef<{ id: string; armed: boolean } | null>(null);
   const [layerGap, setLayerGap] = useState<number | null>(null);
   const [layerDragId, setLayerDragId] = useState<string | null>(null);
-  const [layerMenu, setLayerMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [layerMenu, setLayerMenu] = useState<{ id: string; x: number; y: number; mode?: "edit" | "gif" } | null>(null);
+  const [markerMenu, setMarkerMenu] = useState<{ id: number; x: number; y: number } | null>(null);
+  const [gifAsk, setGifAsk] = useState<{ scope: "all" | "layer"; layerId: string | null; scale: number; dest: "library" | "pick"; busy: boolean; step: number } | null>(null);
+  const gifLock = useRef(false);
   const [renameId, setRenameId] = useState<string | null>(null);
   const [tabRenameId, setTabRenameId] = useState<string | null>(null);
+  const [folderRenameId, setFolderRenameId] = useState<string | null>(null);
   const [opacityOpenId, setOpacityOpenId] = useState<string | null>(null);
   const [opacityPos, setOpacityPos] = useState<{ x: number; y: number } | null>(null);
   const renameIdRef = useRef<string | null>(null);
@@ -769,18 +1801,24 @@ export function PixelBoard() {
   const swallowClickRef = useRef(false);
   const commitNameRef = useRef<(id: string, value: string) => void>(() => undefined);
   const layerDrag = useRef<{ id: string; y: number; moved: boolean; pointer: number } | null>(null);
+  const layerEdge = useRef(createEdgeScroller());
   const moveRef = useRef<{ pointer: number; layerId: string; kind: "pixel" | "image"; x: number; y: number; dx: number; dy: number; plane: ImagePlane | null; peers: MovePeer[] } | null>(null);
   const multiRefRef = useRef<Set<string>>(new Set());
   const [multiRef, setMultiRef] = useState<string[]>([]);
+  const multiDrag = useRef<MultiDrag | null>(null);
+  const multiPointer = useRef(false);
   const [layerMoving, setLayerMoving] = useState(false);
   const suppressLayerClick = useRef(false);
   const layerListRef = useRef<HTMLDivElement>(null);
   const [histRev, setHistRev] = useState(0);
   const tabDrag = useRef<{ id: string; x: number; y: number; moved: boolean } | null>(null);
-  const tabOverRef = useRef<string | null>(null);
+  const tabEdge = useRef(createEdgeScroller());
+  const tabOverRef = useRef<PixelTabDrop | null>(null);
   const suppressTabClick = useRef(false);
   const tabRenameIdRef = useRef<string | null>(null);
   tabRenameIdRef.current = tabRenameId;
+  const folderRenameIdRef = useRef<string | null>(null);
+  folderRenameIdRef.current = folderRenameId;
   const tabRenameCancel = useRef(false);
   const swallowTabClickRef = useRef(false);
   const commitTabNameRef = useRef<(id: string, value: string) => void>(() => undefined);
@@ -823,6 +1861,8 @@ export function PixelBoard() {
   const selectKindMenuRef = useRef<HTMLDivElement | null>(null);
   const [selectKindPos, setSelectKindPos] = useState<{ x: number; y: number } | null>(null);
   const selectMaskRef = useRef<HTMLCanvasElement>(null);
+  const warpGuideRef = useRef<HTMLCanvasElement>(null);
+  const warpOutsideDownRef = useRef<(event: PointerEvent) => void>(() => undefined);
   const selectHistories = useRef(new Map<string, { undo: (PixelSelection | null)[]; redo: (PixelSelection | null)[] }>());
   const moveArmedRef = useRef(false);
   moveArmedRef.current = moveArmed;
@@ -841,6 +1881,8 @@ export function PixelBoard() {
   trimRef.current = trim;
   const dimHistories = useRef(new Map<string, { undo: CanvasDim[]; redo: CanvasDim[] }>());
   const warpDrag = useRef<{ pointer: number; kind: WarpHandle; cx: number; cy: number; scaleX: number; scaleY: number; degrees: number; startX: number; startY: number; lock: boolean } | null>(null);
+  const beginWarpPointerRef = useRef<(clientX: number, clientY: number, pointerId: number) => boolean>(() => false);
+  const moveWarpRef = useRef<(event: { clientX: number; clientY: number; pointerId: number }) => void>(() => undefined);
   const selectDrag = useRef<
     | { kind: "new"; x: number; y: number; moved: boolean; pointer: number }
     | { kind: "lasso"; points: { x: number; y: number }[]; before: PixelSelection | null; moved: boolean; pointer: number }
@@ -849,7 +1891,7 @@ export function PixelBoard() {
     | null
   >(null);
   const gradDrag = useRef<{ x: number; y: number; x1: number; y1: number; pointer: number } | null>(null);
-  const ellipseDrag = useRef<{ x: number; y: number; pointer: number; before: Uint8ClampedArray } | null>(null);
+  const ellipseDrag = useRef<{ x: number; y: number; pointer: number; before: Uint8ClampedArray; kind: ShapeStamp } | null>(null);
   const symmetryRef = useRef<SymmetryAxis | null>(null);
   const symmetryDrag = useRef<{ x: number; y: number; pointer: number; moved: boolean } | null>(null);
   const abandonEllipseRef = useRef<(repaint: boolean) => void>(() => undefined);
@@ -881,6 +1923,88 @@ export function PixelBoard() {
     if (next.has(id)) next.delete(id);
     else next.add(id);
     replaceMultiRef([...next]);
+  };
+
+  const paintMultiRef = (updates: { id: string; on: boolean }[]) => {
+    const tab = currentTab();
+    if (!tab || updates.length === 0) return;
+    const next = new Set(multiRefRef.current);
+    let changed = false;
+    for (const update of updates) {
+      if (update.id === tab.activeLayerId) continue;
+      if (!tab.layers.some((layer) => layer.id === update.id)) continue;
+      if (update.on === next.has(update.id)) continue;
+      if (update.on) next.add(update.id);
+      else next.delete(update.id);
+      changed = true;
+    }
+    if (changed) replaceMultiRef([...next]);
+  };
+
+  const sweepMultiDrag = (drag: MultiDrag, clientX: number, clientY: number) => {
+    const list = layerListRef.current;
+    if (!list) {
+      drag.x = clientX;
+      drag.y = clientY;
+      return;
+    }
+    const updates: { id: string; on: boolean }[] = [];
+    list.querySelectorAll<HTMLLabelElement>(".pixel-layer-ref").forEach((label) => {
+      const row = label.closest<HTMLElement>("[data-layer-id]");
+      const id = row?.dataset.layerId;
+      if (!id || drag.seen.has(id)) return;
+      const input = label.querySelector("input");
+      if (!input || input.disabled) return;
+      const rect = label.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (!dragCrossesBox(drag.x, drag.y, clientX, clientY, rect)) return;
+      drag.seen.add(id);
+      updates.push({ id, on: drag.on });
+    });
+    paintMultiRef(updates);
+    drag.x = clientX;
+    drag.y = clientY;
+  };
+
+  const beginMultiDrag = (event: ReactPointerEvent<HTMLLabelElement>, id: string) => {
+    event.stopPropagation();
+    if (event.button !== 0) return;
+    const tab = currentTab();
+    if (!tab || id === tab.activeLayerId || !tab.layers.some((layer) => layer.id === id)) return;
+    event.preventDefault();
+    const on = !multiRefRef.current.has(id);
+    multiPointer.current = true;
+    paintMultiRef([{ id, on }]);
+    const drag: MultiDrag = { pointer: event.pointerId, on, seen: new Set([id]), x: event.clientX, y: event.clientY };
+    multiDrag.current = drag;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* the label still receives the gesture while the pointer stays over it */
+    }
+  };
+
+  const moveMultiDrag = (event: ReactPointerEvent<HTMLLabelElement>) => {
+    const drag = multiDrag.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    sweepMultiDrag(drag, event.clientX, event.clientY);
+  };
+
+  const endMultiDrag = (event: ReactPointerEvent<HTMLLabelElement>) => {
+    const drag = multiDrag.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    sweepMultiDrag(drag, event.clientX, event.clientY);
+    multiDrag.current = null;
+    window.setTimeout(() => {
+      multiPointer.current = false;
+    }, 0);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        /* already released */
+      }
+    }
   };
 
   const editTargets = (): PixelLayer[] => {
@@ -925,25 +2049,83 @@ export function PixelBoard() {
     if (tab) tab.pngDirty = true;
   };
 
-  const layerSnap = (beforePixels: Uint8ClampedArray | null) => {
+  type PixelSave =
+    | { mode: "all"; beforeActive?: Uint8ClampedArray }
+    | { mode: "none" }
+    | { mode: "layers"; ids: readonly string[]; before?: ReadonlyMap<string, { pixels: Uint8ClampedArray; rest?: ImagePlane | null }> };
+
+  const layerMeta = (layer: PixelLayer): LayerSnapMeta => ({
+    id: layer.id,
+    name: layer.name,
+    visible: layer.visible,
+    opacity: layer.opacity,
+    kind: layer.kind,
+    x: layer.x,
+    y: layer.y,
+    imgW: layer.imgW,
+    imgH: layer.imgH,
+    picks: layer.picks?.map(clonePickMarker),
+  });
+
+  const snapshotChanged = (tab: TabLive, save: PixelSave): HistoryLayerPixels[] => {
+    if (save.mode === "none") return [];
+    const ids = save.mode === "all" ? tab.layers.map((layer) => layer.id) : save.ids;
+    const seen = new Set<string>();
+    const out: HistoryLayerPixels[] = [];
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const layer = tab.layers.find((entry) => entry.id === id);
+      if (!layer) continue;
+      const prior = save.mode === "layers" ? save.before?.get(id) : undefined;
+      const pixels = prior
+        ? prior.pixels
+        : save.mode === "all" && save.beforeActive && layer.id === tab.activeLayerId && layer.kind !== "image"
+          ? save.beforeActive
+          : layer.kind !== "image" && layer.id === tab.activeLayerId
+            ? pixelsRef.current
+            : layer.pixels;
+      const rest = layer.kind === "image" ? null : cloneRest(prior && prior.rest !== undefined ? prior.rest : layer.rest);
+      out.push({ id, pixels: new Uint8ClampedArray(pixels), rest });
+    }
+    return out;
+  };
+
+  const saveIds = (ids: readonly string[]): PixelSave => (ids.length > 0 ? { mode: "layers", ids } : { mode: "none" });
+
+  const saveActiveBefore = (pixels: Uint8ClampedArray): PixelSave => {
+    const id = currentTab()?.activeLayerId;
+    if (!id) return { mode: "all" };
+    return { mode: "layers", ids: [id], before: new Map([[id, { pixels }]]) };
+  };
+
+  const bufferHasExactRgb = (data: Uint8ClampedArray, rgb: { r: number; g: number; b: number }) => {
+    for (let index = 0; index + 3 < data.length; index += 4) {
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      if ((data[index] ?? 0) === rgb.r && (data[index + 1] ?? 0) === rgb.g && (data[index + 2] ?? 0) === rgb.b) return true;
+    }
+    return false;
+  };
+
+  const bufferHasSwap = (data: Uint8ClampedArray, swaps: ReadonlyMap<number, { r: number; g: number; b: number }>) => {
+    if (swaps.size === 0) return false;
+    for (let index = 0; index + 3 < data.length; index += 4) {
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      if (swaps.has(rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0))) return true;
+    }
+    return false;
+  };
+
+  const pixelLayerIdsTouching = (hit: (pixels: Uint8ClampedArray) => boolean): string[] => {
     const tab = currentTab();
     if (!tab) return [];
-    const active = tab.activeLayerId;
-    const activeLayer = tab.layers.find((entry) => entry.id === active);
-    const useBefore = Boolean(beforePixels) && activeLayer?.kind !== "image";
-    return tab.layers.map((layer) => ({
-      id: layer.id,
-      name: layer.name,
-      visible: layer.visible,
-      opacity: layer.opacity,
-      kind: layer.kind,
-      x: layer.x,
-      y: layer.y,
-      imgW: layer.imgW,
-      imgH: layer.imgH,
-      pixels: new Uint8ClampedArray(useBefore && layer.id === active && beforePixels ? beforePixels : layer.pixels),
-      rest: cloneRest(layer.rest),
-    }));
+    const ids: string[] = [];
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const pixels = layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+      if (hit(pixels) || (layer.rest ? hit(layer.rest.pixels) : false)) ids.push(layer.id);
+    }
+    return ids;
   };
 
   const pixelPartial = (tab: TabLive | null) => {
@@ -1021,6 +2203,11 @@ export function PixelBoard() {
     return true;
   };
 
+  const warpSample = (quality: "preview" | "final") => ({
+    quality,
+    palette: reducedOnRef.current && reducedRef.current ? reducedRef.current.slots : null,
+  });
+
   const stackView = () => {
     const widthNow = sizeRef.current;
     const heightNow = heightRef.current;
@@ -1028,7 +2215,7 @@ export function PixelBoard() {
     let override = pixelsRef.current;
     const warpNow = warpRef.current;
     if (warpNow && warpNow.tabId === activeIdRef.current && warpNow.base.length === widthNow * heightNow * 4) {
-      override = warpPixels(warpNow.base, spanRef.current, warpNow.clip, warpNow.ox, warpNow.oy, warpNow, warpNow.scope === "selection" ? warpNow.beforeSelect : null).data;
+      override = warpPixels(warpNow.base, spanRef.current, warpNow.clip, warpNow.ox, warpNow.oy, warpNow, null, warpSample("preview")).data;
     }
     const moving = moveRef.current;
     if (!tab || tab.layers.length === 0) return override;
@@ -1078,24 +2265,10 @@ export function PixelBoard() {
     if (warpNow && warpNow.tabId === activeIdRef.current && warpNow.peers.length > 0) {
       const peerPreview = new Map<string, Uint8ClampedArray>();
       for (const peer of warpNow.peers) {
-        let clip = warpNow.clip;
-        let ox = warpNow.ox;
-        let oy = warpNow.oy;
-        if (warpNow.scope === "selection" && warpNow.beforeSelect) {
-          const copied = copyPixelSelection(peer.base, spanRef.current, warpNow.beforeSelect);
-          if (!copied) continue;
-          clip = copied;
-          const box = selectionBox(warpNow.beforeSelect);
-          ox = box.x;
-          oy = box.y;
-        } else {
-          const mask = new Uint8Array(widthNow * heightNow);
-          mask.fill(1);
-          clip = { w: widthNow, h: heightNow, rgba: peer.base, mask };
-          ox = 0;
-          oy = 0;
-        }
-        peerPreview.set(peer.id, warpPixels(peer.base, spanRef.current, clip, ox, oy, warpNow, warpNow.scope === "selection" ? warpNow.beforeSelect : null).data);
+        peerPreview.set(
+          peer.id,
+          warpPixels(peer.base, spanRef.current, peer.clip, peer.ox, peer.oy, warpNow, null, warpSample("preview")).data,
+        );
       }
       layers = layers.map((layer) => {
         const preview = peerPreview.get(layer.id);
@@ -1114,63 +2287,149 @@ export function PixelBoard() {
       });
     }
     const pixelEdit = (!activeLayer || activeLayer.kind !== "image") && !(floatNow && floatNow.image);
-    const shownLayers = moving && moving.kind === "image"
+    let shownLayers = moving && moving.kind === "image"
       ? layers.map((layer) => (layer.id === moving.layerId ? { ...layer, x: layer.x + moving.dx, y: layer.y + moving.dy } : layer))
       : layers;
-    return compositePixelLayers(shownLayers, widthNow, heightNow, pixelEdit ? { id: tab.activeLayerId, pixels: override } : null);
+    const reduceNow = reducePreviewRef.current;
+    if (reduceNow && tab && reduceNow.tabId === tab.id) {
+      const expected = widthNow * heightNow * 4;
+      const byId = new Map(reduceNow.view.map((layer) => [layer.id, layer.pixels]));
+      if ([...byId.values()].every((pixels) => pixels.length === expected)) {
+        shownLayers = shownLayers.map((layer) => {
+          const pixels = byId.get(layer.id);
+          if (!pixels || layer.kind === "image") return layer;
+          return { ...layer, pixels };
+        });
+        const activePixels = byId.get(tab.activeLayerId);
+        if (activePixels && pixelEdit) override = activePixels;
+      }
+    }
+    const activeView = pixelEdit ? { id: tab.activeLayerId, pixels: override } : null;
+    const direct = singleOpaquePixelBuffer(shownLayers, widthNow, heightNow, activeView);
+    if (direct) return direct;
+    return compositePixelLayers(shownLayers, widthNow, heightNow, activeView);
   };
 
-  const pushHistory = (beforePixels: Uint8ClampedArray, beforeSelect: PixelSelection | null) => {
+  const pushHistory = (
+    beforeSelect: PixelSelection | null,
+    save: PixelSave,
+    alphaUi?: AlphaUiSnap,
+    paletteUi?: PaletteUiSnap,
+    pixelDiffs?: HistoryPixelDiff[],
+  ) => {
     const id = activeIdRef.current;
     const tab = currentTab();
     if (!id || !tab) return;
+    const diffs = pixelDiffs?.filter((diff) => diff.cells.length > 0) ?? [];
     const hist = historyOf(id);
-    const active = tab.activeLayerId;
     hist.undo.push({
-      activeLayerId: active,
+      activeLayerId: tab.activeLayerId,
       origin: cloneOrigin(tab.origin),
-      layers: layerSnap(beforePixels),
+      layers: tab.layers.map(layerMeta),
+      changed: diffs.length > 0 ? [] : snapshotChanged(tab, save),
+      ...(diffs.length > 0 ? { diffs, diffSide: "before" as const } : {}),
+      picksBasis: tab.picksBasis ? { width: tab.picksBasis.width, height: tab.picksBasis.height } : null,
+      reduced: cloneReducedPalette(reducedRef.current),
+      reducedOn: reducedOnRef.current,
+      ...(alphaUi ? { alphaUi: { edit: alphaUi.edit, step: alphaUi.step, on: alphaUi.on } } : {}),
+      ...(paletteUi ? { paletteUi: { reduceMode: paletteUi.reduceMode, palettePick: paletteUi.palettePick } } : {}),
     });
-    if (hist.undo.length > 40) hist.undo.shift();
+    if (hist.undo.length > PIXEL_HISTORY_LIMIT) hist.undo.shift();
     hist.redo = [];
     const dims = dimHistoryOf(id);
     dims.undo.push({ width: sizeRef.current, height: heightRef.current });
-    if (dims.undo.length > 40) dims.undo.shift();
+    if (dims.undo.length > PIXEL_HISTORY_LIMIT) dims.undo.shift();
     dims.redo = [];
     const bag = selectHistoryOf(id);
     bag.undo.push(clonePixelSelection(beforeSelect));
-    if (bag.undo.length > 40) bag.undo.shift();
+    if (bag.undo.length > PIXEL_HISTORY_LIMIT) bag.undo.shift();
     bag.redo = [];
     setHistRev((value) => value + 1);
   };
 
-  const rememberEdit = () => {
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+  const rememberEdit = (save: PixelSave = { mode: "all" }) => {
+    pushHistory(selectionRef.current, save);
   };
 
-  const applyHistory = (snap: DocSnap, select: PixelSelection | null | undefined, dim: CanvasDim) => {
+  const dropRedo = () => {
+    const id = activeIdRef.current;
+    if (!id) return;
+    const history = historyOf(id);
+    const dims = dimHistoryOf(id);
+    const bag = selectHistoryOf(id);
+    if (history.redo.length === 0 && dims.redo.length === 0 && bag.redo.length === 0) return;
+    history.redo = [];
+    dims.redo = [];
+    bag.redo = [];
+    setHistRev((value) => value + 1);
+  };
+
+  const changedOf = (snap: DocSnap): HistoryLayerPixels[] => {
+    if (Array.isArray(snap.changed)) return snap.changed;
+    return snap.layers.flatMap((layer) => {
+      const pixels = (layer as { pixels?: Uint8ClampedArray }).pixels;
+      if (!pixels) return [];
+      return [{ id: layer.id, pixels, rest: (layer as { rest?: ImagePlane | null }).rest ?? null }];
+    });
+  };
+
+  const applyHistory = (snap: DocSnap, select: PixelSelection | null | undefined, dim: CanvasDim): boolean => {
     const tab = currentTab();
-    if (!tab || snap.layers.length === 0) return;
-    const keptVisible = new Map(tab.layers.map((layer) => [layer.id, layer.visible]));
-    const layers: PixelLayer[] = snap.layers.map((layer) => ({
-      id: layer.id,
-      name: layer.name,
-      visible: keptVisible.has(layer.id) ? keptVisible.get(layer.id)! : layer.visible,
-      opacity: clampLayerOpacity(layer.opacity ?? 100),
-      kind: layer.kind === "image" ? "image" : "pixel",
-      x: layer.kind === "image" ? layer.x : 0,
-      y: layer.kind === "image" ? layer.y : 0,
-      imgW: layer.kind === "image" ? layer.imgW : dim.width,
-      imgH: layer.kind === "image" ? layer.imgH : dim.height,
-      pixels: new Uint8ClampedArray(layer.pixels),
-      png: "",
-      rest: layer.kind === "image" ? null : cloneRest(layer.rest),
-      restPng: "",
-    }));
+    if (!tab || snap.layers.length === 0) return false;
+    const restored = restoreHistoryLayerPixels(
+      snap.layers,
+      changedOf(snap),
+      tab.layers.map((layer) => ({
+        id: layer.id,
+        visible: layer.visible,
+        pixels: layer.kind !== "image" && layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels,
+        rest: layer.kind === "image" ? null : layer.rest,
+      })),
+    );
+    if (!restored) return false;
+    const pixelsOf = new Map(restored.map((layer) => [layer.id, layer]));
+    const layers: PixelLayer[] = [];
+    for (const layer of snap.layers) {
+      const pixels = pixelsOf.get(layer.id);
+      if (!pixels) return false;
+      const kind = layer.kind === "image" ? "image" : "pixel";
+      layers.push({
+        id: layer.id,
+        name: layer.name,
+        visible: pixels.visible,
+        opacity: clampLayerOpacity(layer.opacity ?? 100),
+        kind,
+        x: kind === "image" ? layer.x : 0,
+        y: kind === "image" ? layer.y : 0,
+        imgW: kind === "image" ? layer.imgW : dim.width,
+        imgH: kind === "image" ? layer.imgH : dim.height,
+        pixels: pixels.pixels,
+        png: "",
+        rest: kind === "image" ? null : pixels.rest,
+        restPng: "",
+        picks: layer.picks?.map(clonePickMarker),
+      });
+    }
     const active = layers.find((layer) => layer.id === snap.activeLayerId) ?? layers[0];
     const pixelTarget = active && active.kind !== "image" ? active : layers.find((layer) => layer.kind !== "image");
-    if (!active || !pixelTarget || pixelTarget.pixels.length !== dim.width * dim.height * 4) return;
-    if (active.kind === "image" && active.pixels.length !== active.imgW * active.imgH * 4) return;
+    if (!active || !pixelTarget || pixelTarget.pixels.length !== dim.width * dim.height * 4) return false;
+    if (active.kind === "image" && active.pixels.length !== active.imgW * active.imgH * 4) return false;
+    if (snap.diffs && snap.diffs.length > 0) {
+      const side = snap.diffSide === "after" ? "after" : "before";
+      for (const diff of snap.diffs) {
+        const layer = layers.find((entry) => entry.id === diff.id);
+        if (!layer || !historyPixelDiffFits(diff, layer.pixels.length)) return false;
+      }
+      for (const diff of snap.diffs) {
+        const layer = layers.find((entry) => entry.id === diff.id);
+        if (!layer || !applyHistoryPixelDiff(layer.pixels, diff, side)) return false;
+      }
+    }
+    if (reducePreviewRef.current) {
+      reducePreviewRef.current = null;
+      setReducePreview(null);
+      setReduceConfirm(null);
+    }
     const previousActive = tab.activeLayerId;
     assignGrid(dim.width, dim.height);
     tab.layers = layers;
@@ -1178,13 +2437,44 @@ export function PixelBoard() {
     tab.pixels = pixelTarget.pixels;
     pixelsRef.current = pixelTarget.pixels;
     tab.origin = cloneOrigin(snap.origin);
+    if (snap.picksBasis !== undefined) {
+      tab.picksBasis = snap.picksBasis ? { width: snap.picksBasis.width, height: snap.picksBasis.height } : null;
+    }
+    if ("reduced" in snap) {
+      const nextReduced = cloneReducedPalette(snap.reduced);
+      tab.reduced = nextReduced;
+      tab.reducedOn = snap.reducedOn === true;
+      reducedRef.current = nextReduced;
+      reducedOnRef.current = tab.reducedOn;
+      setReduced(nextReduced);
+      setReducedOn(tab.reducedOn);
+      setRecolorIndex(null);
+      setReduceMenu(null);
+    }
+    if (tab.reducedOn) reduceModeIds.current.add(tab.id);
+    else reduceModeIds.current.delete(tab.id);
+    setReduceMode(tab.reducedOn);
+    if (snap.paletteUi) {
+      setPalettePick(snap.paletteUi.palettePick);
+      palettePickRef.current = snap.paletteUi.palettePick;
+      setReduceModeAsk(false);
+    }
     tab.pngDirty = true;
     if (select !== undefined) rememberSelection(select);
     if (active.id !== previousActive) clearMultiRef();
     else {
       const live = new Set(layers.map((layer) => layer.id));
-      const kept = [...multiRefRef.current].filter((id) => live.has(id) && id !== active.id);
+      const kept = [...multiRefRef.current].filter((entry) => live.has(entry) && entry !== active.id);
       if (kept.length !== multiRefRef.current.size) replaceMultiRef(kept);
+    }
+    if (snap.alphaUi) {
+      alphaEditRef.current = snap.alphaUi.edit;
+      alphaStepRef.current = snap.alphaUi.step;
+      alphaOnRef.current = snap.alphaUi.on;
+      tab.alphaOn = snap.alphaUi.on;
+      setAlphaEdit(snap.alphaUi.edit);
+      setAlphaStep(snap.alphaUi.step);
+      setAlphaOn(snap.alphaUi.on);
     }
     const partial = pixelPartial(tab);
     alphaUsedRef.current = partial;
@@ -1195,20 +2485,58 @@ export function PixelBoard() {
     paint();
     scheduleSave();
     setHistRev((value) => value + 1);
+    return true;
   };
 
-  const captureDoc = (): DocSnap | null => {
+  const captureInverse = (against: DocSnap): DocSnap | null => {
     const tab = currentTab();
     if (!tab) return null;
-    const active = tab.activeLayerId;
+    const diffIds = new Set((against.diffs ?? []).map((diff) => diff.id));
+    const wanted = new Set(
+      historyRedoChangedIds(
+        against.layers.map((layer) => layer.id),
+        [...changedOf(against).map((layer) => layer.id), ...diffIds],
+        tab.layers.map((layer) => layer.id),
+      ),
+    );
+    const changed: HistoryLayerPixels[] = [];
+    for (const layer of tab.layers) {
+      if (!wanted.has(layer.id) || diffIds.has(layer.id)) continue;
+      const pixels = layer.kind !== "image" && layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+      changed.push({
+        id: layer.id,
+        pixels: new Uint8ClampedArray(pixels),
+        rest: layer.kind === "image" ? null : cloneRest(layer.rest),
+      });
+    }
+    let diffs: HistoryPixelDiff[] | undefined;
+    if (against.diffs && against.diffs.length > 0) {
+      const refresh = against.diffSide === "after" ? "before" : "after";
+      const next: HistoryPixelDiff[] = [];
+      for (const diff of against.diffs) {
+        const layer = tab.layers.find((entry) => entry.id === diff.id);
+        if (!layer) return null;
+        const pixels = layer.kind !== "image" && layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+        const inverted = invertHistoryPixelDiff(diff, pixels, refresh);
+        if (!inverted) return null;
+        next.push(inverted);
+      }
+      diffs = next;
+    }
     return {
-      activeLayerId: active,
+      activeLayerId: tab.activeLayerId,
       origin: cloneOrigin(tab.origin),
-      layers: layerSnap(null),
+      layers: tab.layers.map(layerMeta),
+      changed,
+      ...(diffs ? { diffs, diffSide: against.diffSide === "after" ? "before" as const : "after" as const } : {}),
+      picksBasis: tab.picksBasis ? { width: tab.picksBasis.width, height: tab.picksBasis.height } : null,
+      reduced: cloneReducedPalette(reducedRef.current),
+      reducedOn: reducedOnRef.current,
     };
   };
 
   const undoPixels = () => {
+    if (pickModeRef.current || reducePreviewRef.current || recolorDraftRef.current) return;
     if (warpRef.current || canvasRef.current || trimRef.current || floatMoveRef.current?.mode === "menu") return;
     abandonEllipseRef.current(true);
     symmetryDrag.current = null;
@@ -1216,22 +2544,33 @@ export function PixelBoard() {
     if (pasteRef.current) cancelPaste();
     const id = activeIdRef.current;
     if (!id || !readyRef.current || askRef.current) return;
+    if (drawingRef.current || penLiveRef.current) commitStrokeHistory();
     const history = historyOf(id);
-    if (history.undo.length === 0) return;
-    const current = captureDoc();
-    const prev = history.undo.pop();
-    if (!current || !prev) return;
-    history.redo.push(current);
+    const prev = history.undo[history.undo.length - 1];
+    if (!prev) return;
+    const current = captureInverse(prev);
+    if (!current) return;
+    if (prev.alphaUi) current.alphaUi = { edit: alphaEditRef.current, step: alphaStepRef.current, on: alphaOnRef.current };
+    if (prev.paletteUi) current.paletteUi = { reduceMode: reduceModeIds.current.has(id), palettePick: palettePickRef.current };
     const dims = dimHistoryOf(id);
-    const prevDim = dims.undo.pop() ?? { width: sizeRef.current, height: heightRef.current };
-    dims.redo.push({ width: sizeRef.current, height: heightRef.current });
     const bag = selectHistoryOf(id);
-    const prevSelect = bag.undo.length > 0 ? bag.undo.pop() : undefined;
-    if (prevSelect !== undefined) bag.redo.push(clonePixelSelection(selectionRef.current));
-    applyHistory(prev, prevSelect === undefined ? undefined : prevSelect, prevDim);
+    const currentDim = { width: sizeRef.current, height: heightRef.current };
+    const prevDim = dims.undo[dims.undo.length - 1] ?? currentDim;
+    const prevSelect = bag.undo.length > 0 ? bag.undo[bag.undo.length - 1] : undefined;
+    const currentSelect = clonePixelSelection(selectionRef.current);
+    if (!applyHistory(prev, prevSelect === undefined ? undefined : prevSelect, prevDim)) return;
+    history.undo.pop();
+    history.redo.push(current);
+    if (dims.undo.length > 0) dims.undo.pop();
+    dims.redo.push(currentDim);
+    if (prevSelect !== undefined) {
+      bag.undo.pop();
+      bag.redo.push(currentSelect);
+    }
   };
 
   const redoPixels = () => {
+    if (pickModeRef.current || reducePreviewRef.current || recolorDraftRef.current) return;
     if (warpRef.current || canvasRef.current || trimRef.current || floatMoveRef.current?.mode === "menu") return;
     abandonEllipseRef.current(true);
     symmetryDrag.current = null;
@@ -1240,22 +2579,52 @@ export function PixelBoard() {
     const id = activeIdRef.current;
     if (!id || !readyRef.current || askRef.current) return;
     const history = historyOf(id);
-    if (history.redo.length === 0) return;
-    const current = captureDoc();
-    const next = history.redo.pop();
-    if (!current || !next) return;
-    history.undo.push(current);
+    const next = history.redo[history.redo.length - 1];
+    if (!next) return;
+    const current = captureInverse(next);
+    if (!current) return;
+    if (next.alphaUi) current.alphaUi = { edit: alphaEditRef.current, step: alphaStepRef.current, on: alphaOnRef.current };
+    if (next.paletteUi) current.paletteUi = { reduceMode: reduceModeIds.current.has(id), palettePick: palettePickRef.current };
     const dims = dimHistoryOf(id);
-    const nextDim = dims.redo.pop() ?? { width: sizeRef.current, height: heightRef.current };
-    dims.undo.push({ width: sizeRef.current, height: heightRef.current });
     const bag = selectHistoryOf(id);
-    const nextSelect = bag.redo.length > 0 ? bag.redo.pop() : undefined;
-    if (nextSelect !== undefined) bag.undo.push(clonePixelSelection(selectionRef.current));
-    applyHistory(next, nextSelect === undefined ? undefined : nextSelect, nextDim);
+    const currentDim = { width: sizeRef.current, height: heightRef.current };
+    const nextDim = dims.redo[dims.redo.length - 1] ?? currentDim;
+    const nextSelect = bag.redo.length > 0 ? bag.redo[bag.redo.length - 1] : undefined;
+    const currentSelect = clonePixelSelection(selectionRef.current);
+    if (!applyHistory(next, nextSelect === undefined ? undefined : nextSelect, nextDim)) return;
+    history.redo.pop();
+    history.undo.push(current);
+    if (dims.redo.length > 0) dims.redo.pop();
+    dims.undo.push(currentDim);
+    if (nextSelect !== undefined) {
+      bag.redo.pop();
+      bag.undo.push(currentSelect);
+    }
   };
 
   const syncSheet = () => {
-    setSheet(tabsRef.current.map((tab) => ({ id: tab.id, name: tab.name })));
+    const ids = tabsRef.current.map((tab) => tab.id);
+    const layout = normalizePixelTabs(ids, foldersRef.current, orderRef.current);
+    foldersRef.current = layout.folders;
+    orderRef.current = layout.order;
+    const rows: PixelSheetRow[] = [];
+    for (const slot of layout.order) {
+      if (slot.kind === "tab") {
+        const tab = tabsRef.current.find((entry) => entry.id === slot.id);
+        if (tab) rows.push({ kind: "tab", id: tab.id, name: tab.name, nested: false });
+        continue;
+      }
+      const folder = layout.folders.find((entry) => entry.id === slot.id);
+      if (!folder) continue;
+      rows.push({ kind: "folder", id: folder.id, name: folder.name, collapsed: folder.collapsed, count: folder.tabIds.length });
+      if (folder.collapsed) continue;
+      for (const id of folder.tabIds) {
+        const tab = tabsRef.current.find((entry) => entry.id === id);
+        if (tab) rows.push({ kind: "tab", id: tab.id, name: tab.name, nested: true });
+      }
+    }
+    sheetRef.current = rows;
+    setSheet(rows);
     setActiveId(activeIdRef.current);
   };
 
@@ -1276,12 +2645,47 @@ export function PixelBoard() {
     alphaUsedRef.current = partial;
     tab.extracted = extractedRef.current;
     tab.used = usedRef.current;
+    tab.reduced = reducedRef.current;
+    tab.reducedOn = reducedOnRef.current;
     tab.select = selectionRef.current;
     tab.symmetry = symmetryRef.current;
     tab.pngDirty = true;
   };
 
+  const beginPickChrome = () => {
+    if (tabsHold.current) return;
+    tabsHold.current = { folded: tabsFoldedRef.current, touched: false };
+    setTabsFolded(true);
+  };
+
+  const endPickChrome = () => {
+    const hold = tabsHold.current;
+    if (!hold) return;
+    tabsHold.current = null;
+    if (!hold.touched) setTabsFolded(hold.folded);
+  };
+
+  const toggleTabFold = () => {
+    if (tabsHold.current) tabsHold.current.touched = true;
+    setTabsFolded((current) => !current);
+  };
+
+  const haltMarkerPlay = () => {
+    const playing = markerPlayRef.current || playRafRef.current !== 0;
+    markerPlayRef.current = false;
+    if (playRafRef.current) cancelAnimationFrame(playRafRef.current);
+    playRafRef.current = 0;
+    if (playing) setMarkerPlay(false);
+  };
+
   const showTab = (tab: TabLive) => {
+    if (activeIdRef.current !== tab.id) {
+      pickSyncGen.current += 1;
+      pickWanted.current = false;
+      haltMarkerPlay();
+      endPickChrome();
+      setPickMode(false);
+    }
     if (floatMoveRef.current) {
       floatDrag.current = null;
       floatMoveRef.current = null;
@@ -1305,6 +2709,20 @@ export function PixelBoard() {
     setAlphaUsed(tab.alphaUsed);
     setExtracted(tab.extracted);
     setUsed(tab.used);
+    reducedRef.current = tab.reduced;
+    reducedOnRef.current = tab.reducedOn;
+    setReduced(tab.reduced);
+    setReducedOn(tab.reducedOn);
+    setReducedInitial(tab.reducedInitial ?? null);
+    if (tab.reducedOn) reduceModeIds.current.add(tab.id);
+    else reduceModeIds.current.delete(tab.id);
+    setReduceMode(tab.reducedOn);
+    setReduceModeAsk(false);
+    setRecolorIndex(null);
+    setReduceMenu(null);
+    setReduceConfirm(null);
+    reducePreviewRef.current = null;
+    setReducePreview(null);
     setAlphaEdit(false);
     alphaEditRef.current = false;
     selectionRef.current = tab.select;
@@ -1319,7 +2737,7 @@ export function PixelBoard() {
     setRev((value) => value + 1);
   };
 
-  const paintOverview = (pixels: Uint8ClampedArray, viewW: number, viewH: number) => {
+  const paintOverview = (pixels: Uint8ClampedArray, viewW: number, viewH: number, prepared?: ImageData) => {
     const node = overviewRef.current;
     if (!node || viewW < 1 || viewH < 1 || pixels.length !== viewW * viewH * 4) return;
     if (node.width !== viewW) node.width = viewW;
@@ -1327,13 +2745,17 @@ export function PixelBoard() {
     const ctx = node.getContext("2d");
     if (!ctx) return;
     ctx.imageSmoothingEnabled = false;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), viewW, viewH), 0, 0);
+    const image = prepared && prepared.width === viewW && prepared.height === viewH && prepared.data.length === pixels.length ? prepared : ctx.createImageData(viewW, viewH);
+    if (image !== prepared) image.data.set(pixels);
+    ctx.putImageData(image, 0, 0);
     const fit = integerPixelFit(256, 256, viewW, viewH);
     node.style.width = `${fit.width}px`;
     node.style.height = `${fit.height}px`;
   };
 
   const paint = () => {
+    dirtyRef.current = null;
+    if (markerPlayRef.current) return;
     const canvas = viewRef.current;
     const widthNow = sizeRef.current;
     const heightNow = heightRef.current;
@@ -1359,8 +2781,10 @@ export function PixelBoard() {
         const row = Math.min(stack.length - from, canvasNow.width * 4);
         if (row > 0) shown.set(stack.subarray(from, from + row), ((preview.oldY + y) * viewW + preview.oldX) * 4);
       }
-      ctx.putImageData(new ImageData(shown, viewW, viewH), 0, 0);
-      paintOverview(shown, viewW, viewH);
+      const image = ctx.createImageData(viewW, viewH);
+      image.data.set(shown);
+      ctx.putImageData(image, 0, 0);
+      paintOverview(shown, viewW, viewH, image);
       return;
     }
     if (data.length !== widthNow * heightNow * 4) return;
@@ -1370,8 +2794,79 @@ export function PixelBoard() {
     const guidesOn = layered?.layers.some((layer) => layer.kind === "image" && layer.visible) ?? false;
     const partial = pixelPartial(layered);
     const shown = guidesOn ? stack : alphaEditRef.current ? previewAlpha(stack, span) : partial && !alphaOnRef.current ? bakeOpaque(stack) : stack;
-    ctx.putImageData(new ImageData(new Uint8ClampedArray(shown), widthNow, heightNow), 0, 0);
-    paintOverview(stack, widthNow, heightNow);
+    const image = ctx.createImageData(widthNow, heightNow);
+    image.data.set(shown);
+    ctx.putImageData(image, 0, 0);
+    paintOverview(stack, widthNow, heightNow, shown === stack ? image : undefined);
+  };
+
+  const paintTouched = () => {
+    const rect = dirtyRef.current;
+    dirtyRef.current = null;
+    if (!rect) return;
+    const canvas = viewRef.current;
+    const widthNow = sizeRef.current;
+    const heightNow = heightRef.current;
+    const data = pixelsRef.current;
+    const tab = currentTab();
+    const overview = overviewRef.current;
+    const blocked =
+      markerPlayRef.current ||
+      warpRef.current ||
+      floatMoveRef.current ||
+      moveRef.current ||
+      reducePreviewRef.current ||
+      pasteRef.current ||
+      trimRef.current ||
+      canvasRef.current;
+    const tooBig = rect.w < 1 || rect.h < 1 || rect.w * rect.h * 2 >= widthNow * heightNow;
+    const overviewFit = !overview || (overview.width === widthNow && overview.height === heightNow);
+    const sized =
+      canvas != null &&
+      tab != null &&
+      tab.layers.length > 0 &&
+      widthNow > 0 &&
+      heightNow > 0 &&
+      data.length === widthNow * heightNow * 4 &&
+      canvas.width === widthNow &&
+      canvas.height === heightNow &&
+      rect.x >= 0 &&
+      rect.y >= 0 &&
+      rect.x + rect.w <= widthNow &&
+      rect.y + rect.h <= heightNow &&
+      overviewFit;
+    if (blocked || tooBig || !sized || !canvas || !tab) {
+      paint();
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const activeLayer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    const pixelEdit = !activeLayer || activeLayer.kind !== "image";
+    const activeView = pixelEdit ? { id: tab.activeLayerId, pixels: pixelsRef.current } : null;
+    const raw = compositePixelRect(tab.layers, widthNow, heightNow, rect, activeView);
+    if (!raw || raw.x !== rect.x || raw.y !== rect.y || raw.w !== rect.w || raw.h !== rect.h || raw.pixels.length !== rect.w * rect.h * 4) {
+      paint();
+      return;
+    }
+    const guidesOn = tab.layers.some((layer) => layer.kind === "image" && layer.visible);
+    const bake = !guidesOn && !alphaEditRef.current && !alphaOnRef.current && pixelPartial(tab);
+    const shown = guidesOn ? raw.pixels : alphaEditRef.current ? previewAlpha(raw.pixels, { width: raw.w, height: raw.h }) : bake ? bakeOpaque(raw.pixels) : raw.pixels;
+    const image = ctx.createImageData(raw.w, raw.h);
+    image.data.set(shown);
+    ctx.putImageData(image, raw.x, raw.y);
+    if (!overview) return;
+    const octx = overview.getContext("2d");
+    if (!octx) {
+      paint();
+      return;
+    }
+    if (shown === raw.pixels) octx.putImageData(image, raw.x, raw.y);
+    else {
+      const copy = octx.createImageData(raw.w, raw.h);
+      copy.data.set(raw.pixels);
+      octx.putImageData(copy, raw.x, raw.y);
+    }
   };
 
   const abandonEllipse = (repaint: boolean) => {
@@ -1434,6 +2929,7 @@ export function PixelBoard() {
               restW: layer.rest?.width ?? 0,
               restH: layer.rest?.height ?? 0,
               restPng: layer.restPng,
+              ...(layer.picks && layer.picks.length > 0 ? { picks: layer.picks.map(clonePickMarker) } : {}),
             });
           }
           const flat = compositePixelLayers(live.layers, live.width, live.height, null, { guides: false });
@@ -1460,6 +2956,10 @@ export function PixelBoard() {
             originId: live.origin?.id ?? null,
             originName: live.origin?.name ?? "",
             projectName: live.projectName,
+            picksBasis: live.picksBasis,
+            reduced: live.reduced,
+            reducedOn: live.reducedOn,
+            reducedInitial: live.reducedInitial,
             layers: layerSaved,
           });
           continue;
@@ -1482,6 +2982,10 @@ export function PixelBoard() {
           originId: live.origin?.id ?? null,
           originName: live.origin?.name ?? "",
           projectName: live.projectName,
+          picksBasis: live.picksBasis,
+          reduced: live.reduced,
+          reducedOn: live.reducedOn,
+          reducedInitial: live.reducedInitial,
           layers: live.layers.map((layer) => ({
             id: layer.id,
             name: layer.name,
@@ -1498,10 +3002,12 @@ export function PixelBoard() {
             restW: layer.rest?.width ?? 0,
             restH: layer.rest?.height ?? 0,
             restPng: layer.restPng,
+            ...(layer.picks && layer.picks.length > 0 ? { picks: layer.picks.map(clonePickMarker) } : {}),
           })),
         });
       }
-      await writeKv(PIXEL_TABS_KEY, JSON.stringify({ active, tabs: saved }));
+      const layout = normalizePixelTabs(saved.map((tab) => tab.id), foldersRef.current, orderRef.current);
+      await writeKv(PIXEL_TABS_KEY, JSON.stringify({ active: activeIdRef.current || active, tabs: saved, folders: layout.folders, order: layout.order }));
       const current = saved.find((tab) => tab.id === active) ?? saved[0];
       if (!current?.png) return;
       await writeKv(PIXEL_SIZE_KEY, String(current.size));
@@ -1516,6 +3022,12 @@ export function PixelBoard() {
   const persistRef = useRef(persist);
   persistRef.current = persist;
 
+  const flushLayout = () => {
+    if (!readyRef.current) return;
+    const layout = normalizePixelTabs(tabsRef.current.map((tab) => tab.id), foldersRef.current, orderRef.current);
+    void writePixelLayout(layout.folders, layout.order);
+  };
+
   const scheduleSave = () => {
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
@@ -1523,9 +3035,249 @@ export function PixelBoard() {
     }, 200);
   };
 
+  const persistStamps = (list: PixelStamp[]) => {
+    const payload = encodeStampList(list);
+    const job = stampTail.current.catch(() => undefined).then(() => writeKv(PIXEL_STAMPS_KEY, payload));
+    stampTail.current = job.then(
+      () => undefined,
+      () => undefined,
+    );
+  };
+
+  const publishStamps = (list: PixelStamp[]) => {
+    stampsRef.current = list;
+    setStamps(list);
+    persistStamps(list);
+  };
+
+  const registerStamp = () => {
+    if (!readyRef.current || !stampsReady.current || reducePreviewRef.current) return;
+    const tab = currentTab();
+    const layer = tab?.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!tab || !layer || layer.kind === "image") {
+      notify("画像レイヤーはスタンプにできません。通常レイヤーを選んでください。");
+      return;
+    }
+    const plane = pixelLayerPlane(pixelsRef.current, sizeRef.current, heightRef.current, layer.rest);
+    const cut = trimStampPixels(plane.pixels, plane.width, plane.height);
+    if (!cut) {
+      notify("このレイヤーには描画がありません。");
+      return;
+    }
+    const id = `stamp-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+    const name = nextStampName(stampsRef.current.map((entry) => entry.name));
+    void encodePng(cut.rgba, cut.width, cut.height).then((png) => {
+      if (!png) {
+        notify("スタンプを保存できませんでした。");
+        return;
+      }
+      const next = [...stampsRef.current, { id, name, width: cut.width, height: cut.height, rgba: cut.rgba, png }];
+      publishStamps(next);
+      setStampId(id);
+    });
+  };
+
+  const placeChosenStamp = (x: number, y: number) => {
+    const chosen = stampsRef.current.find((entry) => entry.id === stampIdRef.current);
+    if (!chosen) {
+      notify("使うスタンプを一覧から選んでください。");
+      return;
+    }
+    const tab = currentTab();
+    const layer = tab?.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!tab || !layer || layer.kind === "image") {
+      notify("画像レイヤーにはスタンプを置けません。通常レイヤーを選んでください。");
+      return;
+    }
+    const before = pixelsRef.current;
+    const next = new Uint8ClampedArray(before);
+    const origin = stampOrigin(x, y, chosen.width, chosen.height);
+    paintStamp(next, sizeRef.current, heightRef.current, chosen, origin.x, origin.y, selectionRef.current);
+    if (!pushPixelChange(layer.id, before, next)) return;
+    pixelsRef.current = next;
+    layer.pixels = next;
+    layer.png = "";
+    tab.pixels = next;
+    tab.pngDirty = true;
+    if (hasPartialAlpha(next)) noteAlpha();
+    if (extractedRef.current) refreshUsed();
+    dirtyRef.current = unionPixelRect(null, origin.x, origin.y, chosen.width, chosen.height, sizeRef.current, heightRef.current);
+    if (!dirtyRef.current) {
+      paint();
+      return;
+    }
+    paintTouched();
+    scheduleSave();
+  };
+
+  const commitStampName = () => {
+    const edit = stampEditRef.current;
+    if (!edit) return;
+    stampEditRef.current = null;
+    setStampEdit(null);
+    const name = edit.text.trim().slice(0, 40);
+    if (!name) return;
+    const current = stampsRef.current.find((entry) => entry.id === edit.id);
+    if (!current || current.name === name) return;
+    publishStamps(stampsRef.current.map((entry) => (entry.id === edit.id ? { ...entry, name } : entry)));
+  };
+
+  const removeStamp = (id: string) => {
+    const next = stampsRef.current.filter((entry) => entry.id !== id);
+    publishStamps(next);
+    if (stampIdRef.current === id) {
+      setStampId(null);
+      if (toolRef.current === "stamp") setTool("pen");
+    }
+    if (stampEditRef.current?.id === id) {
+      stampEditRef.current = null;
+      setStampEdit(null);
+    }
+    setStampDelete(null);
+  };
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const raw = await readKvString(PIXEL_STAMPS_KEY, "");
+        const stored = parseStampList(raw);
+        const loaded: PixelStamp[] = [];
+        for (const entry of stored) {
+          const rgba = await decodePng(entry.png, entry.width, entry.height);
+          if (!alive) return;
+          if (!rgba || rgba.length !== entry.width * entry.height * 4) continue;
+          loaded.push({ id: entry.id, name: entry.name, width: entry.width, height: entry.height, png: entry.png, rgba });
+        }
+        if (!alive) return;
+        stampsRef.current = loaded;
+        setStamps(loaded);
+      } finally {
+        if (!alive) return;
+        stampsReady.current = true;
+        setStampsLoaded(true);
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const paintStampGhost = (cell: { x: number; y: number } | null) => {
+    stampHoverRef.current = cell;
+    const node = stampGhostRef.current;
+    if (!node) return;
+    const scale = Math.max(1, zoomRef.current);
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    const edgeW = Math.max(1, width * scale);
+    const edgeH = Math.max(1, height * scale);
+    if (node.width !== edgeW) node.width = edgeW;
+    if (node.height !== edgeH) node.height = edgeH;
+    const ctx = node.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, edgeW, edgeH);
+    if (!cell || toolRef.current !== "stamp" || reducePreviewRef.current) return;
+    const chosen = stampsRef.current.find((entry) => entry.id === stampIdRef.current);
+    if (!chosen) return;
+    const origin = stampOrigin(cell.x, cell.y, chosen.width, chosen.height);
+    ctx.fillStyle = "rgba(47, 128, 255, 0.5)";
+    for (let y = 0; y < chosen.height; y += 1) {
+      const dy = origin.y + y;
+      if (dy < 0 || dy >= height) continue;
+      for (let x = 0; x < chosen.width; x += 1) {
+        if ((chosen.rgba[(y * chosen.width + x) * 4 + 3] ?? 0) <= 0) continue;
+        const dx = origin.x + x;
+        if (dx < 0 || dx >= width) continue;
+        ctx.fillRect(dx * scale, dy * scale, scale, scale);
+      }
+    }
+  };
+
+  useLayoutEffect(() => {
+    const canvas = stampPreviewRef.current;
+    const chosen = stamps.find((entry) => entry.id === stampId) ?? null;
+    if (!canvas) return;
+    if (!chosen) {
+      canvas.width = 1;
+      canvas.height = 1;
+      return;
+    }
+    const fit = Math.min(64 / chosen.width, 64 / chosen.height);
+    const scale = fit >= 1 ? 1 : fit;
+    const viewW = Math.max(1, Math.round(chosen.width * scale));
+    const viewH = Math.max(1, Math.round(chosen.height * scale));
+    canvas.width = viewW;
+    canvas.height = viewH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const source = document.createElement("canvas");
+    source.width = chosen.width;
+    source.height = chosen.height;
+    const sourceCtx = source.getContext("2d");
+    if (!sourceCtx) return;
+    sourceCtx.putImageData(new ImageData(new Uint8ClampedArray(chosen.rgba), chosen.width, chosen.height), 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, viewW, viewH);
+    ctx.drawImage(source, 0, 0, viewW, viewH);
+  }, [stamps, stampId, stampOpen]);
+
+  useLayoutEffect(() => {
+    if (tool !== "stamp") {
+      stampHoverRef.current = null;
+      return;
+    }
+    paintStampGhost(stampHoverRef.current);
+  }, [tool, stampId, stamps, zoom, size, height, reducePreview]);
+
   useLayoutEffect(() => {
     paint();
-  }, [size, height, rev, ready, alphaEdit, alphaOn, alphaUsed, canvasSize, trim, floatMove]);
+  }, [size, height, rev, ready, alphaEdit, alphaOn, alphaUsed, canvasSize, trim, floatMove, reducePreview]);
+
+  useEffect(() => {
+    onMarkerStudioRef.current?.(pickMode);
+    if (pickMode) return;
+    markerPlayRef.current = false;
+    if (playRafRef.current) cancelAnimationFrame(playRafRef.current);
+    playRafRef.current = 0;
+    setMarkerZoom(null);
+  }, [pickMode]);
+
+  useEffect(() => {
+    if (!pickMode) {
+      markerEntered.current = false;
+      setMarkerMenu(null);
+      setLayerMenu((current) => (current?.mode === "gif" ? null : current));
+      setGifAsk((current) => (current?.busy ? current : null));
+      return;
+    }
+    if (markerEntered.current) return;
+    markerEntered.current = true;
+    setLayerMenu(null);
+    setTabMenu(null);
+    setMarkerMenu(null);
+    setOpacityOpenId(null);
+    const tab = tabsRef.current.find((entry) => entry.id === activeIdRef.current);
+    const layer = tab?.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!layer || layer.kind === "image") {
+      setPickSelected(null);
+      setPickDraft(null);
+      setPickTool(null);
+      return;
+    }
+    const first = layer.picks?.[0]?.id ?? null;
+    setPickSelected(first);
+    setPickDraft(first == null ? [] : null);
+    setPickTool("pen");
+  }, [pickMode]);
+
+  useEffect(() => {
+    return () => {
+      markerPlayRef.current = false;
+      if (playRafRef.current) cancelAnimationFrame(playRafRef.current);
+      onMarkerStudioRef.current?.(false);
+    };
+  }, []);
 
   useEffect(() => {
     if (!canvasDraft) return;
@@ -1537,6 +3289,18 @@ export function PixelBoard() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [canvasDraft]);
+
+  useEffect(() => {
+    if (!recolorDraft) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelRecolorRef.current();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [recolorDraft]);
 
   useLayoutEffect(() => {
     if (tool !== "select") return;
@@ -1632,70 +3396,22 @@ export function PixelBoard() {
     if (!node) return;
     const ctx = node.getContext("2d");
     if (!ctx) return;
-    const scale = Math.max(1, zoom);
     const resizing = canvasSize && canvasSize.tabId === activeId ? canvasSize : null;
     const trimming = trim && trim.tabId === activeId ? trim : null;
     const preview = resizing ? canvasPreviewFrame(resizing.width, resizing.height, resizing.nextW, resizing.nextH, resizing.ax, resizing.ay) : null;
     const viewW = preview ? preview.viewW : size;
     const viewH = preview ? preview.viewH : height;
-    const edgeW = viewW * scale;
-    const edgeH = viewH * scale;
-    if (node.width !== edgeW) node.width = edgeW;
-    if (node.height !== edgeH) node.height = edgeH;
-    ctx.clearRect(0, 0, edgeW, edgeH);
-    ctx.lineWidth = scale <= 3 ? 1 : 2;
-    ctx.strokeStyle = "#ffe14a";
-    ctx.lineCap = "square";
+    if (node.width !== viewW) node.width = viewW;
+    if (node.height !== viewH) node.height = viewH;
+    ctx.clearRect(0, 0, viewW, viewH);
+    ctx.imageSmoothingEnabled = false;
+    ctx.lineWidth = 1;
+    ctx.lineCap = "butt";
     ctx.lineJoin = "miter";
-    const floatOutline = floatMove
-      ? shiftPixelSelection(
-          floatMove.beforeSelect,
-          floatMove.x - (floatMove.clip.x ?? 0),
-          floatMove.y - (floatMove.clip.y ?? 0),
-          { width: size, height },
-          { width: size, height },
-        )
-      : selection;
-    const edges = (warp && warp.tabId === activeId) || resizing || trimming ? [] : selectionGridEdges(floatOutline, { width: size, height });
-    if (edges.length > 0) {
-      ctx.beginPath();
-      for (const segment of edges) {
-        ctx.moveTo(segment.x0 * scale, segment.y0 * scale);
-        ctx.lineTo(segment.x1 * scale, segment.y1 * scale);
-      }
-      ctx.stroke();
-    }
-    if (lassoDraft && lassoDraft.length > 0) {
-      ctx.beginPath();
-      const first = lassoDraft[0];
-      if (first) ctx.moveTo((first.x + 0.5) * scale, (first.y + 0.5) * scale);
-      for (let index = 1; index < lassoDraft.length; index += 1) {
-        const point = lassoDraft[index];
-        if (point) ctx.lineTo((point.x + 0.5) * scale, (point.y + 0.5) * scale);
-      }
-      if (lassoDraft.length > 1 && first) ctx.lineTo((first.x + 0.5) * scale, (first.y + 0.5) * scale);
-      ctx.stroke();
-    }
     if (gradLine) {
       const cells = gradientSpanCells({ width: size, height }, gradLine.x0, gradLine.y0, gradLine.x1, gradLine.y1, selection);
       ctx.fillStyle = "rgba(255, 214, 0, 0.72)";
-      for (const cell of cells) ctx.fillRect(cell.x * scale, cell.y * scale, scale, scale);
-    }
-    const guide = symmetryDraft ?? symmetry;
-    if (guide) {
-      const span = clipAxisLine(guide, { width: size, height });
-      if (span) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.setLineDash([Math.max(3, scale), Math.max(2, Math.round(scale * 0.7))]);
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = "#2ee6ff";
-        ctx.lineCap = "butt";
-        ctx.moveTo(span.x0 * scale, span.y0 * scale);
-        ctx.lineTo(span.x1 * scale, span.y1 * scale);
-        ctx.stroke();
-        ctx.restore();
-      }
+      for (const cell of cells) ctx.fillRect(cell.x, cell.y, 1, 1);
     }
     if (paste && clip) {
       const preview = document.createElement("canvas");
@@ -1712,55 +3428,7 @@ export function PixelBoard() {
         }
         preview.getContext("2d")?.putImageData(pixels, 0, 0);
         ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(preview, paste.x * scale, paste.y * scale, clip.w * scale, clip.h * scale);
-      }
-      const landed = pastedSelection(clip, paste.x, paste.y, { width: size, height });
-      const outline = selectionGridEdges(landed, { width: size, height });
-      if (outline.length > 0) {
-        ctx.beginPath();
-        ctx.setLineDash([Math.max(2, scale), Math.max(2, scale)]);
-        ctx.strokeStyle = "#7dffb3";
-        ctx.lineWidth = scale <= 3 ? 1 : 2;
-        for (const segment of outline) {
-          ctx.moveTo(segment.x0 * scale, segment.y0 * scale);
-          ctx.lineTo(segment.x1 * scale, segment.y1 * scale);
-        }
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
-    if (warp && warp.tabId === activeId) {
-      const corners = warpCorners(warp.clip, warp);
-      const handles = [
-        corners[0]!,
-        corners[1]!,
-        corners[2]!,
-        corners[3]!,
-        { x: (corners[0]!.x + corners[1]!.x) / 2, y: (corners[0]!.y + corners[1]!.y) / 2 },
-        { x: (corners[1]!.x + corners[2]!.x) / 2, y: (corners[1]!.y + corners[2]!.y) / 2 },
-        { x: (corners[2]!.x + corners[3]!.x) / 2, y: (corners[2]!.y + corners[3]!.y) / 2 },
-        { x: (corners[3]!.x + corners[0]!.x) / 2, y: (corners[3]!.y + corners[0]!.y) / 2 },
-      ];
-      ctx.beginPath();
-      ctx.strokeStyle = "#7df0ff";
-      ctx.lineWidth = 1;
-      corners.forEach((corner, index) => {
-        const x = corner.x * scale;
-        const y = corner.y * scale;
-        if (index === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.closePath();
-      ctx.stroke();
-      ctx.fillStyle = "#7df0ff";
-      for (const handle of handles) ctx.fillRect(handle.x * scale - 3, handle.y * scale - 3, 6, 6);
-      const spins = warpRotateHandles(warp.clip, warp, 26 / Math.max(1, scale));
-      ctx.strokeStyle = "#ffe14a";
-      ctx.lineWidth = 2;
-      for (const handle of spins) {
-        ctx.beginPath();
-        ctx.arc(handle.x * scale, handle.y * scale, 5, 0, Math.PI * 2);
-        ctx.stroke();
+        ctx.drawImage(preview, paste.x, paste.y);
       }
     }
     if (resizing && preview) {
@@ -1770,7 +3438,7 @@ export function PixelBoard() {
           const ox = preview.nextX + x - preview.oldX;
           const oy = preview.nextY + y - preview.oldY;
           if (ox >= 0 && oy >= 0 && ox < resizing.width && oy < resizing.height) continue;
-          ctx.fillRect((preview.nextX + x) * scale, (preview.nextY + y) * scale, scale, scale);
+          ctx.fillRect(preview.nextX + x, preview.nextY + y, 1, 1);
         }
       }
       ctx.fillStyle = "rgba(255, 70, 70, 0.38)";
@@ -1779,25 +3447,91 @@ export function PixelBoard() {
           const nx = preview.oldX + x - preview.nextX;
           const ny = preview.oldY + y - preview.nextY;
           if (nx >= 0 && ny >= 0 && nx < resizing.nextW && ny < resizing.nextH) continue;
-          ctx.fillRect((preview.oldX + x) * scale, (preview.oldY + y) * scale, scale, scale);
+          ctx.fillRect(preview.oldX + x, preview.oldY + y, 1, 1);
         }
       }
       ctx.strokeStyle = "#7df0ff";
       ctx.lineWidth = 1;
-      ctx.strokeRect(preview.nextX * scale + 0.5, preview.nextY * scale + 0.5, Math.max(1, resizing.nextW * scale - 1), Math.max(1, resizing.nextH * scale - 1));
+      ctx.strokeRect(preview.nextX + 0.5, preview.nextY + 0.5, Math.max(1, resizing.nextW - 1), Math.max(1, resizing.nextH - 1));
     }
     if (trimming) {
       const box = trimming.bounds;
       ctx.fillStyle = "rgba(255, 70, 70, 0.38)";
-      if (box.top > 0) ctx.fillRect(0, 0, viewW * scale, box.top * scale);
-      if (box.bottom > 0) ctx.fillRect(0, (box.y + box.h) * scale, viewW * scale, box.bottom * scale);
-      if (box.left > 0) ctx.fillRect(0, box.y * scale, box.left * scale, box.h * scale);
-      if (box.right > 0) ctx.fillRect((box.x + box.w) * scale, box.y * scale, box.right * scale, box.h * scale);
+      if (box.top > 0) ctx.fillRect(0, 0, viewW, box.top);
+      if (box.bottom > 0) ctx.fillRect(0, box.y + box.h, viewW, box.bottom);
+      if (box.left > 0) ctx.fillRect(0, box.y, box.left, box.h);
+      if (box.right > 0) ctx.fillRect(box.x + box.w, box.y, box.right, box.h);
       ctx.strokeStyle = "#7df0ff";
       ctx.lineWidth = 1;
-      ctx.strokeRect(box.x * scale + 0.5, box.y * scale + 0.5, Math.max(1, box.w * scale - 1), Math.max(1, box.h * scale - 1));
+      ctx.strokeRect(box.x + 0.5, box.y + 0.5, Math.max(1, box.w - 1), Math.max(1, box.h - 1));
     }
-  }, [selection, lassoDraft, gradLine, symmetry, symmetryDraft, paste, clip, warp, canvasSize, trim, activeId, size, height, zoom, floatMove]);
+  }, [selection, gradLine, paste, clip, canvasSize, trim, activeId, size, height]);
+
+  useLayoutEffect(() => {
+    const node = warpGuideRef.current;
+    if (!node) return;
+    const live = warp && warp.tabId === activeId ? warp : null;
+    const canvas = viewRef.current;
+    if (!live || !canvas || size < 1 || height < 1) {
+      if (node.width !== 0) node.width = 0;
+      return;
+    }
+    const cssW = node.clientWidth;
+    const cssH = node.clientHeight;
+    if (cssW < 1 || cssH < 1) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const bw = Math.max(1, Math.round(cssW * dpr));
+    const bh = Math.max(1, Math.round(cssH * dpr));
+    if (node.width !== bw) node.width = bw;
+    if (node.height !== bh) node.height = bh;
+    const ctx = node.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+    const canvasRect = canvas.getBoundingClientRect();
+    const guideRect = node.getBoundingClientRect();
+    if (canvasRect.width < 1 || canvasRect.height < 1) return;
+    const mapX = (x: number) => canvasRect.left - guideRect.left + ((mirrorView ? size - x : x) / size) * canvasRect.width;
+    const mapY = (y: number) => canvasRect.top - guideRect.top + (y / height) * canvasRect.height;
+    const corners = warpCorners(live.clip, live);
+    ctx.beginPath();
+    ctx.strokeStyle = "#7df0ff";
+    ctx.lineWidth = 1;
+    ctx.lineJoin = "miter";
+    corners.forEach((corner, index) => {
+      const x = mapX(corner.x);
+      const y = mapY(corner.y);
+      if (index === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.closePath();
+    ctx.stroke();
+    const c0 = corners[0];
+    const c1 = corners[1];
+    const c2 = corners[2];
+    const c3 = corners[3];
+    if (!c0 || !c1 || !c2 || !c3) return;
+    const handles = [
+      c0,
+      c1,
+      c2,
+      c3,
+      { x: (c0.x + c1.x) / 2, y: (c0.y + c1.y) / 2 },
+      { x: (c1.x + c2.x) / 2, y: (c1.y + c2.y) / 2 },
+      { x: (c2.x + c3.x) / 2, y: (c2.y + c3.y) / 2 },
+      { x: (c3.x + c0.x) / 2, y: (c3.y + c0.y) / 2 },
+    ];
+    ctx.fillStyle = "#7df0ff";
+    for (const handle of handles) ctx.fillRect(mapX(handle.x) - 3, mapY(handle.y) - 3, 6, 6);
+    const spins = warpRotateHandles(live.clip, live, (26 / canvasRect.width) * size);
+    ctx.strokeStyle = "#ffe14a";
+    ctx.lineWidth = 2;
+    for (const handle of spins) {
+      ctx.beginPath();
+      ctx.arc(mapX(handle.x), mapY(handle.y), 5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }, [warp, activeId, pan.x, pan.y, zoom, size, height, followBox.stageW, followBox.stageH, pickMode, mirrorView]);
 
   useLayoutEffect(() => {
     const node = stageRef.current;
@@ -1811,6 +3545,38 @@ export function PixelBoard() {
     observer.observe(node);
     return () => observer.disconnect();
   }, []);
+
+  useLayoutEffect(() => {
+    const dock = dockRef.current;
+    if (!dock) return;
+    const measure = () => {
+      const rows = dock.querySelector(".pixel-tool-rows");
+      const bottom = dock.querySelector(".pixel-bottom");
+      if (!(rows instanceof HTMLElement)) return;
+      const style = getComputedStyle(dock);
+      const pad = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const gap = parseFloat(style.rowGap || style.gap) || 0;
+      const rule = dock.querySelector(".pixel-menu-rule");
+      let ruleSpace = 0;
+      if (rule instanceof HTMLElement) {
+        const ruleStyle = getComputedStyle(rule);
+        ruleSpace = rule.offsetHeight + (parseFloat(ruleStyle.marginTop) || 0) + (parseFloat(ruleStyle.marginBottom) || 0) + gap;
+      }
+      const bottomMin = bottom instanceof HTMLElement ? parseFloat(getComputedStyle(bottom).minHeight) || 0 : 0;
+      const next = Math.ceil(rows.scrollHeight + bottomMin + pad + gap + ruleSpace);
+      dockMinRef.current = next;
+      setDockMin((current) => (current === next ? current : next));
+      setDockPx((current) => (current != null && current < next ? next : current));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(dock);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [alphaUsed]);
 
   useLayoutEffect(() => {
     const stage = stageRef.current;
@@ -1886,6 +3652,15 @@ export function PixelBoard() {
     const onWheel = (event: WheelEvent) => {
       if (!readyRef.current || event.deltaY === 0) return;
       event.preventDefault();
+      if (pickModeRef.current) {
+        const fit = markerFitRef.current;
+        if (!(fit > 0)) return;
+        const current = markerZoomRef.current ?? fit;
+        const next = Math.min(fit, Math.max(1, current + (event.deltaY < 0 ? 1 : -1)));
+        markerZoomRef.current = next >= fit - 0.05 ? null : next;
+        setMarkerZoom(markerZoomRef.current);
+        return;
+      }
       const current = zoomRef.current;
       const next = clampZoom(current + (event.deltaY < 0 ? 1 : -1));
       if (next === current) return;
@@ -1918,6 +3693,9 @@ export function PixelBoard() {
     let alive = true;
     void recallPixel().then(async (saved) => {
       if (!alive) return;
+      const loadedBank = parsePaletteBank(saved.bankRaw);
+      paletteBankRef.current = loadedBank;
+      setPaletteBank(loadedBank);
       const loaded: TabLive[] = [];
       let active = "";
       let parsed: { active?: unknown; tabs?: unknown } | null = null;
@@ -1966,6 +3744,7 @@ export function PixelBoard() {
               restW?: unknown;
               restH?: unknown;
               restPng?: unknown;
+              picks?: unknown;
             };
             const png = typeof layer.png === "string" ? layer.png : "";
             const kind: PixelLayerKind = layer.kind === "image" ? "image" : "pixel";
@@ -1996,6 +3775,7 @@ export function PixelBoard() {
                 png,
                 rest: null,
                 restPng: "",
+                picks: readLayerPicks(layer.picks),
               });
               continue;
             }
@@ -2039,6 +3819,7 @@ export function PixelBoard() {
               png,
               rest,
               restPng: rest ? restPng : "",
+              picks: readLayerPicks(layer.picks),
             });
           }
         }
@@ -2086,6 +3867,10 @@ export function PixelBoard() {
           symmetry: symmetryAxisOf(record.symmetry),
           origin: originName || originId ? { id: originId, name: originName } : null,
           projectName: typeof record.projectName === "string" ? record.projectName.replace(/[/\\]/g, "").slice(0, 120) : "",
+          picksBasis: readPickBasis(record.picksBasis),
+          reduced: parseReducedPalette(record.reduced),
+          reducedOn: record.reducedOn === true,
+          reducedInitial: parseReducedPalette(record.reducedInitial),
         });
       }
       if (loaded.length === 0) {
@@ -2115,6 +3900,24 @@ export function PixelBoard() {
       if (!alive) return;
       active = typeof parsed?.active === "string" && loaded.some((tab) => tab.id === parsed?.active) ? parsed.active : (loaded[0]?.id ?? "");
       tabsRef.current = loaded;
+      let layoutValue: unknown = parsed;
+      try {
+        const layoutRaw = await readKvString(PIXEL_TAB_LAYOUT_KEY, "");
+        if (!alive) return;
+        if (layoutRaw) {
+          const extra = JSON.parse(layoutRaw) as { folders?: unknown; order?: unknown };
+          if (extra && typeof extra === "object" && (Array.isArray(extra.folders) || Array.isArray(extra.order))) {
+            layoutValue = { ...(parsed ?? {}), folders: extra.folders, order: extra.order };
+          }
+        }
+      } catch {
+        layoutValue = parsed;
+      }
+      if (!alive) return;
+      const savedLayout = readPixelTabLayout(layoutValue);
+      const layout = normalizePixelTabs(loaded.map((tab) => tab.id), savedLayout.folders, savedLayout.order);
+      foldersRef.current = layout.folders;
+      orderRef.current = layout.order;
       const first = loaded.find((tab) => tab.id === active) ?? loaded[0];
       if (!first) return;
       readyRef.current = true;
@@ -2141,27 +3944,43 @@ export function PixelBoard() {
     return () => {
       alive = false;
       window.clearTimeout(saveTimer.current);
+      flushLayout();
       void persistRef.current();
       flushPixelInk();
     };
   }, []);
 
+  const colorInReduced = (color: { r: number; g: number; b: number }) =>
+    (reducedRef.current?.slots ?? []).some((slot) => slot != null && slot.r === color.r && slot.g === color.g && slot.b === color.b);
+
   const activeColor = (): PixelColor => {
     if (toolRef.current === "eraser" || colorRef.current === "clear") return PIXEL_CLEAR;
-    if (isRgbPick(colorRef.current)) return { r: colorRef.current.r, g: colorRef.current.g, b: colorRef.current.b, a: 255 };
-    return PIXEL_PALETTE[colorRef.current] ?? PIXEL_PALETTE[PIXEL_DEFAULT_INDEX]!;
+    const raw = isRgbPick(colorRef.current) ? { r: colorRef.current.r, g: colorRef.current.g, b: colorRef.current.b, a: 255 } : (PIXEL_PALETTE[colorRef.current] ?? PIXEL_PALETTE[PIXEL_DEFAULT_INDEX]!);
+    if (!reducedOnRef.current || colorInReduced(raw)) return raw;
+    const nearest = nearestReducedRgb(raw, reducedRef.current?.slots ?? []);
+    return nearest ? { r: nearest.r, g: nearest.g, b: nearest.b, a: 255 } : raw;
+  };
+
+  const paintColor = (): PixelColor | null => {
+    const color = activeColor();
+    if (reducedOnRef.current && color.a > 0 && !colorInReduced(color)) return null;
+    return color;
   };
 
   const ellipseInk = () => {
     if (alphaEditRef.current) return { mode: "alpha" as const, alpha: alphaByte(alphaStepRef.current) };
-    return { mode: "rgba" as const, color: activeColor() };
+    const color = paintColor();
+    if (!color) return null;
+    return { mode: "rgba" as const, color };
   };
 
   const previewEllipse = (x1: number, y1: number) => {
     const drag = ellipseDrag.current;
     if (!drag) return;
     const next = new Uint8ClampedArray(drag.before);
-    paintEllipse(next, spanRef.current, drag.x, drag.y, x1, y1, ellipseInk(), selectionRef.current);
+    const ink = ellipseInk();
+    if (!ink) return;
+    paintShape(next, spanRef.current, drag.x, drag.y, x1, y1, ink, selectionRef.current, drag.kind);
     pixelsRef.current = next;
     const tab = currentTab();
     if (tab) tab.pixels = next;
@@ -2196,20 +4015,46 @@ export function PixelBoard() {
     const selected = selectionRef.current;
     const image = activeImage();
     if (image) {
-      const color = toolRef.current === "eraser" || colorRef.current === "clear" ? PIXEL_CLEAR : activeColor();
+      const color = toolRef.current === "eraser" || colorRef.current === "clear" ? PIXEL_CLEAR : paintColor();
+      if (!color) return;
       const ink = color.a <= 0 ? PIXEL_CLEAR : { r: color.r, g: color.g, b: color.b, a: 255 };
+      const brush = Math.max(1, Math.min(16, Math.round(guideSizeRef.current) || 1));
       applyPlane(image, stampGuideBrush(toPlane(image), x, y, ink, guideSizeRef.current, sizeRef.current, heightRef.current, selected));
+      dirtyRef.current = unionPixelRect(
+        dirtyRef.current,
+        x - Math.floor((brush - 1) / 2),
+        y - Math.floor((brush - 1) / 2),
+        brush,
+        brush,
+        sizeRef.current,
+        heightRef.current,
+      );
       return;
     }
     if (selected && !selectionHas(selected, x, y, span)) return;
     if (alphaEditRef.current) {
       const alpha = toolRef.current === "eraser" ? 255 : alphaByte(alphaStepRef.current);
-      if (writeAlpha(pixelsRef.current, spanRef.current, x, y, alpha) && alpha < 255) noteAlpha();
+      if (writeAlpha(pixelsRef.current, spanRef.current, x, y, alpha)) {
+        if (alpha < 255) noteAlpha();
+        dirtyRef.current = unionPixelRect(dirtyRef.current, x, y, 1, 1, sizeRef.current, heightRef.current);
+      }
       return;
     }
-    const color = activeColor();
+    const color = paintColor();
+    if (!color) return;
+    const before = readPixel(pixelsRef.current, span, x, y);
     if (color.a <= 0) writePixel(pixelsRef.current, spanRef.current, x, y, PIXEL_CLEAR);
-    else writeRgb(pixelsRef.current, spanRef.current, x, y, color);
+    else {
+      writeRgb(pixelsRef.current, spanRef.current, x, y, color);
+      const afterInk = readPixel(pixelsRef.current, span, x, y);
+      if (before.r !== afterInk.r || before.g !== afterInk.g || before.b !== afterInk.b || before.a !== afterInk.a) {
+        strokeInkRef.current = { r: color.r, g: color.g, b: color.b, a: 255 };
+      }
+    }
+    const after = readPixel(pixelsRef.current, span, x, y);
+    if (before.r !== after.r || before.g !== after.g || before.b !== after.b || before.a !== after.a) {
+      dirtyRef.current = unionPixelRect(dirtyRef.current, x, y, 1, 1, sizeRef.current, heightRef.current);
+    }
     noteUsed(color);
   };
 
@@ -2225,7 +4070,8 @@ export function PixelBoard() {
     }
     const before = strokeBefore.current;
     if (before && perfectRef.current && toolRef.current === "pen") {
-      commitPerfectPixel(strokePoints.current, pixelsRef.current, before, spanRef.current, { x, y }, stamp);
+      const dropped = commitPerfectPixel(strokePoints.current, pixelsRef.current, before, spanRef.current, { x, y }, stamp);
+      if (dropped) dirtyRef.current = unionPixelRect(dirtyRef.current, dropped.x, dropped.y, 1, 1, sizeRef.current, heightRef.current);
       return;
     }
     stamp(x, y);
@@ -2238,8 +4084,10 @@ export function PixelBoard() {
       stamp(x, y);
       return;
     }
-    if (perfectRef.current && toolRef.current === "pen") notePerfectStep(strokePoints.current, { x, y });
-    else {
+    if (perfectRef.current && toolRef.current === "pen") {
+      const dropped = notePerfectStep(strokePoints.current, { x, y });
+      if (dropped) dirtyRef.current = unionPixelRect(dirtyRef.current, dropped.x, dropped.y, 1, 1, sizeRef.current, heightRef.current);
+    } else {
       const prev = strokePoints.current[strokePoints.current.length - 1];
       if (!prev || prev.x !== x || prev.y !== y) strokePoints.current.push({ x, y });
     }
@@ -2281,7 +4129,7 @@ export function PixelBoard() {
     const span = spanRef.current;
     if (drag.kind === "new") {
       drag.moved = true;
-      const rect = pixelRect(drag.x, drag.y, cell.x, cell.y, span);
+      const rect = openSelectionRect(drag.x, drag.y, cell.x, cell.y, sizeRef.current, heightRef.current);
       rememberSelection(rect ? { kind: "rect", rect } : null);
       return;
     }
@@ -2330,7 +4178,7 @@ export function PixelBoard() {
     if (drag.kind === "lasso") {
       setLassoDraft(null);
       const next = drag.moved ? lassoMask(drag.points, spanRef.current) : null;
-      if (drag.moved || drag.before) pushHistory(new Uint8ClampedArray(pixelsRef.current), drag.before);
+      if (drag.moved || drag.before) pushHistory(drag.before, { mode: "none" });
       rememberSelection(next);
       return true;
     }
@@ -2356,7 +4204,7 @@ export function PixelBoard() {
         }
         if (changed) {
           applyPlane(image, drag.plane);
-          pushHistory(new Uint8ClampedArray(pixelsRef.current), drag.origin);
+          pushHistory(drag.origin, { mode: "layers", ids: [image.id] });
           applyPlane(image, after);
         }
         const tab = currentTab();
@@ -2377,7 +4225,7 @@ export function PixelBoard() {
           }
         }
       }
-      if (changed) pushHistory(before, drag.origin);
+      if (changed) pushHistory(drag.origin, saveActiveBefore(before));
       if (tab) {
         tab.pixels = pixelsRef.current;
         const layer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
@@ -2408,8 +4256,11 @@ export function PixelBoard() {
     schedulePixelInk();
   };
 
-  const noteDrop = (pick: ColorPick) => {
-    const next = rememberDrop(dropsRef.current, pick);
+  const notePaint = (color: { r: number; g: number; b: number; a?: number }) => {
+    if ((color.a ?? 255) <= 0) return;
+    const pick: ColorPick = paletteIndex(color) ?? { r: color.r, g: color.g, b: color.b };
+    const next = rememberUsedColor(dropsRef.current, pick);
+    if (next === dropsRef.current) return;
     dropsRef.current = next;
     pixelInk.drops = next;
     setDrops(next);
@@ -2424,8 +4275,14 @@ export function PixelBoard() {
       return;
     }
     const pick: ColorPick = pixel.a <= 0 ? "clear" : (paletteIndex(pixel) ?? { r: pixel.r, g: pixel.g, b: pixel.b });
+    if (reducedOnRef.current && pixel.a > 0) {
+      const nearest = nearestReducedRgb(pixel, reducedRef.current?.slots ?? []);
+      if (!nearest) return;
+      const snapped: ColorPick = paletteIndex(nearest) ?? nearest;
+      chooseColor(snapped);
+      return;
+    }
     chooseColor(pick);
-    noteDrop(pick);
   };
 
   const editImageView = (mutate: (data: Uint8ClampedArray) => void) => {
@@ -2444,7 +4301,7 @@ export function PixelBoard() {
       }
     }
     if (!changed) return true;
-    rememberEdit();
+    rememberEdit({ mode: "layers", ids: [image.id] });
     applyPlane(image, commitCanvasDiff(toPlane(image), before, after, width, height));
     paint();
     scheduleSave();
@@ -2452,17 +4309,21 @@ export function PixelBoard() {
   };
 
   const copyPixels = () => {
+    if (reducePreviewRef.current) return;
     const selectionNow = selectionRef.current;
-    if (!selectionNow) return;
     const image = activeImage();
-    const data = image ? projectImagePlane(toPlane(image), sizeRef.current, heightRef.current) : pixelsRef.current;
-    const next = copyPixelSelection(data, spanRef.current, selectionNow);
+    const widthNow = sizeRef.current;
+    const heightNow = heightRef.current;
+    const data = image ? projectImagePlane(toPlane(image), widthNow, heightNow) : pixelsRef.current;
+    const selection = selectionNow ?? { kind: "rect" as const, rect: { x: 0, y: 0, w: widthNow, h: heightNow } };
+    const next = copyPixelSelection(data, spanRef.current, selection);
     if (!next) return;
     pixelClipboard.clip = next;
     setClip(next);
   };
 
   const cutPixels = () => {
+    if (reducePreviewRef.current) return;
     if (denyHidden()) return;
     const selectionNow = selectionRef.current;
     if (!selectionNow) return;
@@ -2487,6 +4348,7 @@ export function PixelBoard() {
   };
 
   const beginPaste = () => {
+    if (reducePreviewRef.current) return;
     if (floatMoveRef.current || pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
     if (denyHidden()) return;
     const nextClip = pixelClipboard.clip;
@@ -2509,6 +4371,7 @@ export function PixelBoard() {
   };
 
   const beginFloat = (mode: "menu" | "tool") => {
+    if (reducePreviewRef.current) return;
     if (floatMoveRef.current || pasteRef.current || warpRef.current || trimRef.current || canvasRef.current) return;
     const selectionNow = selectionRef.current;
     if (!selectionNow) return;
@@ -2604,7 +4467,7 @@ export function PixelBoard() {
           }
         }
       }
-      if (changed || moved) pushHistory(new Uint8ClampedArray(pixelsRef.current), float.beforeSelect);
+      if (changed || moved) pushHistory(float.beforeSelect, saveIds([...(changed ? [float.layerId] : []), ...float.peers.map((peer) => peer.id)]));
       if (changed) applyPlane(layer, nextPlane);
       const peersWrote = changed || moved ? commitFloatPeers(float) : false;
       rememberSelection(nextSelect);
@@ -2641,7 +4504,7 @@ export function PixelBoard() {
         }
       }
     }
-    if (changed || moved) pushHistory(new Uint8ClampedArray(pixelsRef.current), float.beforeSelect);
+    if (changed || moved) pushHistory(float.beforeSelect, saveIds([...(changed ? [float.layerId] : []), ...float.peers.map((peer) => peer.id)]));
     if (changed) {
       layer.pixels = placed.pixels;
       layer.rest = placed.rest;
@@ -2684,6 +4547,29 @@ export function PixelBoard() {
     return () => window.removeEventListener("pointerdown", onPointerDown, true);
   }, []);
 
+  useEffect(() => {
+    const down = (event: PointerEvent) => warpOutsideDownRef.current(event);
+    const move = (event: PointerEvent) => {
+      if (!warpDrag.current || warpDrag.current.pointer !== event.pointerId) return;
+      moveWarpRef.current(event);
+    };
+    const up = (event: PointerEvent) => {
+      if (!warpDrag.current || warpDrag.current.pointer !== event.pointerId) return;
+      if (event.target === viewRef.current) return;
+      warpDrag.current = null;
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
+
   const cancelFloat = () => {
     const float = floatMoveRef.current;
     if (!float) return;
@@ -2722,7 +4608,11 @@ export function PixelBoard() {
     if (!float || !nextClip) return;
     if (denyHidden()) return;
     if (activeImage()) {
-      editImageView((data) => stampPixelClip(data, spanRef.current, nextClip, float.x, float.y, selectionRef.current));
+      editImageView((data) => {
+        const before = new Uint8ClampedArray(data);
+        stampPixelClip(data, spanRef.current, nextClip, float.x, float.y);
+        if (reducedOnRef.current) constrainChangedRgb(data, before, reducedRef.current?.slots ?? []);
+      });
       pasteDrag.current = null;
       pasteRef.current = null;
       setPaste(null);
@@ -2733,7 +4623,8 @@ export function PixelBoard() {
     const before = new Uint8ClampedArray(pixelsRef.current);
     const beforeSelect = clonePixelSelection(selectionRef.current);
     const next = new Uint8ClampedArray(before);
-    stampPixelClip(next, span, nextClip, float.x, float.y, selectionRef.current);
+    stampPixelClip(next, span, nextClip, float.x, float.y);
+    if (reducedOnRef.current) constrainChangedRgb(next, before, reducedRef.current?.slots ?? []);
     let changed = false;
     for (let index = 0; index < next.length; index += 1) {
       if (next[index] !== before[index]) {
@@ -2752,7 +4643,7 @@ export function PixelBoard() {
       if (layer) layer.pixels = next;
       tab.pngDirty = true;
     }
-    pushHistory(before, beforeSelect);
+    pushHistory(beforeSelect, saveActiveBefore(before));
     const partial = hasPartialAlpha(next);
     alphaUsedRef.current = partial;
     if (tab) tab.alphaUsed = partial;
@@ -2762,8 +4653,342 @@ export function PixelBoard() {
     scheduleSave();
   };
 
+  const beginWarpPointer = (clientX: number, clientY: number, pointerId: number) => {
+    const canvas = viewRef.current;
+    const current = warpRef.current;
+    if (!canvas || !current || current.tabId !== activeIdRef.current) return false;
+    if (!readyRef.current || panDrag.current) return false;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return false;
+    const point = pointAtOpen(clientX, clientY, canvas, sizeRef.current, heightRef.current);
+    if (!point) return false;
+    const kind = warpHandleAtPoint(point, (10 / rect.width) * sizeRef.current, (26 / rect.width) * sizeRef.current, current.clip, current);
+    if (!kind) return false;
+    try {
+      canvas.setPointerCapture(pointerId);
+    } catch {
+      /* the window listener keeps the drag alive */
+    }
+    warpDrag.current = {
+      pointer: pointerId,
+      kind,
+      cx: current.cx,
+      cy: current.cy,
+      scaleX: current.scaleX,
+      scaleY: current.scaleY,
+      degrees: current.degrees,
+      startX: point.x,
+      startY: point.y,
+      lock: current.lock,
+    };
+    return true;
+  };
+  beginWarpPointerRef.current = beginWarpPointer;
+  warpOutsideDownRef.current = (event) => {
+    const current = warpRef.current;
+    if (!current || current.tabId !== activeIdRef.current || event.button !== 0) return;
+    const canvas = viewRef.current;
+    const guide = warpGuideRef.current;
+    if (!canvas || !guide || event.target === canvas) return;
+    const bounds = guide.getBoundingClientRect();
+    if (event.clientX < bounds.left || event.clientY < bounds.top || event.clientX > bounds.right || event.clientY > bounds.bottom) return;
+    const raw = event.target;
+    const target = raw instanceof Element ? raw : raw instanceof Node ? raw.parentElement : null;
+    if (target?.closest("button, a, label, input, textarea, select, .pixel-select-menu, .pixel-warp, .pixel-dock, [role='dialog'], .canvas-flip-overlay")) return;
+    if (!beginWarpPointerRef.current(event.clientX, event.clientY, event.pointerId)) return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  const snapshotPenLive = (approach: boolean) => {
+    const tab = currentTab();
+    const image = activeImage();
+    if (image) {
+      return {
+        image: true,
+        approach,
+        before: new Uint8ClampedArray(image.pixels),
+        x: image.x,
+        y: image.y,
+        imgW: image.imgW,
+        imgH: image.imgH,
+        layerId: image.id,
+      };
+    }
+    return {
+      image: false,
+      approach,
+      before: new Uint8ClampedArray(pixelsRef.current),
+      x: 0,
+      y: 0,
+      imgW: 0,
+      imgH: 0,
+      layerId: tab?.activeLayerId ?? "",
+    };
+  };
+
+  const pushPixelChange = (id: string, before: Uint8ClampedArray, after: Uint8ClampedArray): boolean => {
+    if (!id) return false;
+    if (before.length !== after.length || (before.length & 3) !== 0) {
+      pushHistory(selectionRef.current, { mode: "layers", ids: [id], before: new Map([[id, { pixels: before }]]) });
+      return true;
+    }
+    const count = countChangedPixels(before, after);
+    if (count == null) {
+      pushHistory(selectionRef.current, { mode: "layers", ids: [id], before: new Map([[id, { pixels: before }]]) });
+      return true;
+    }
+    if (count === 0) return false;
+    if (historyPixelDiffPrefersFull(count, after.length)) {
+      pushHistory(selectionRef.current, { mode: "layers", ids: [id], before: new Map([[id, { pixels: before }]]) });
+      return true;
+    }
+    const diff = historyPixelDiff(id, before, after);
+    if (!diff) {
+      pushHistory(selectionRef.current, { mode: "layers", ids: [id], before: new Map([[id, { pixels: before }]]) });
+      return true;
+    }
+    pushHistory(selectionRef.current, { mode: "none" }, undefined, undefined, [diff]);
+    return true;
+  };
+
+  const commitStrokeHistory = (): boolean => {
+    const live = penLiveRef.current;
+    penLiveRef.current = null;
+    drawingRef.current = false;
+    strokeBefore.current = null;
+    strokePoints.current = [];
+    lastRef.current = null;
+    if (!live || !live.layerId) return false;
+    const image = activeImage();
+    if (live.image) {
+      if (!image || image.id !== live.layerId) return false;
+      const geometryChanged =
+        image.x !== live.x ||
+        image.y !== live.y ||
+        image.imgW !== live.imgW ||
+        image.imgH !== live.imgH ||
+        image.pixels.length !== live.before.length;
+      if (geometryChanged) {
+        const drawn = { pixels: image.pixels, x: image.x, y: image.y, imgW: image.imgW, imgH: image.imgH };
+        image.pixels = live.before;
+        image.x = live.x;
+        image.y = live.y;
+        image.imgW = live.imgW;
+        image.imgH = live.imgH;
+        pushHistory(selectionRef.current, { mode: "layers", ids: [image.id] });
+        image.pixels = drawn.pixels;
+        image.x = drawn.x;
+        image.y = drawn.y;
+        image.imgW = drawn.imgW;
+        image.imgH = drawn.imgH;
+        return true;
+      }
+      return pushPixelChange(image.id, live.before, image.pixels);
+    }
+    return pushPixelChange(live.layerId, live.before, pixelsRef.current);
+  };
+
+  const beginPenApproach = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!tipDown(event) || (toolRef.current !== "pen" && toolRef.current !== "eraser")) return;
+    if (pickModeRef.current || reducePreviewRef.current) return;
+    if (!readyRef.current || askRef.current || panDrag.current) return;
+    if (pasteRef.current || warpRef.current || trimRef.current || canvasRef.current || floatMoveRef.current) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("button, a, input, textarea, select, canvas, [role='dialog']")) return;
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* the move still ends on pointerup */
+    }
+    penApproachRef.current = { pointer: event.pointerId, started: false, blocked: false };
+    watchPointer(event.pointerId);
+  };
+
+  const movePenApproach = (event: { pointerId: number; clientX: number; clientY: number; nativeEvent?: PointerEvent; getCoalescedEvents?: () => PointerEvent[] }) => {
+    const approach = penApproachRef.current;
+    if (!approach || approach.pointer !== event.pointerId || approach.blocked) return;
+    const canvas = viewRef.current;
+    if (!canvas) return;
+    const native = event.nativeEvent ?? event;
+    const samples = typeof native.getCoalescedEvents === "function" ? native.getCoalescedEvents() : [];
+    const points = samples.length > 0 ? samples : [native];
+    let changed = false;
+    for (const point of points) {
+      const cell = cellAt(point.clientX, point.clientY, canvas, sizeRef.current, heightRef.current);
+      if (!cell) continue;
+      if (!approach.started) {
+        if (denyHidden()) {
+          approach.blocked = true;
+          return;
+        }
+        approach.started = true;
+        drawingRef.current = true;
+        lastRef.current = cell;
+        strokePoints.current = [];
+        penLiveRef.current = snapshotPenLive(true);
+        const mirroring = Boolean(symmetryRef.current) && (toolRef.current === "pen" || toolRef.current === "eraser");
+        strokeBefore.current =
+          (mirroring || (perfectRef.current && toolRef.current === "pen")) && penLiveRef.current ? penLiveRef.current.before : null;
+        dropRedo();
+        drawDot(cell.x, cell.y);
+        changed = true;
+        continue;
+      }
+      const last = lastRef.current ?? cell;
+      for (const step of bresenham(last.x, last.y, cell.x, cell.y)) drawDot(step.x, step.y);
+      lastRef.current = cell;
+      changed = true;
+    }
+    if (changed) paintTouched();
+  };
+
+  const endPenApproach = (event: { pointerId: number }) => {
+    const approach = penApproachRef.current;
+    if (!approach || approach.pointer !== event.pointerId) return;
+    penApproachRef.current = null;
+    if (!approach.started) {
+      penLiveRef.current = null;
+      return;
+    }
+    endStroke();
+  };
+
+  const beginOutsideGesture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!tipDown(event)) return;
+    if (pickModeRef.current || reducePreviewRef.current) return;
+    if (!readyRef.current || askRef.current || panDrag.current) return;
+    if (pasteRef.current || warpRef.current || trimRef.current || canvasRef.current || floatMoveRef.current) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest("button, a, input, textarea, select, canvas, [role='dialog']")) return;
+    const tool = toolRef.current;
+    const shape = tool === "line" || tool === "ellipse" || tool === "ellipseFill" || tool === "rect" || tool === "rectFill" ? tool : null;
+    if (tool !== "select" && tool !== "symmetry" && !shape) return;
+    const canvas = viewRef.current;
+    if (!canvas) return;
+    const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+    if (!cell) return;
+    if (activeImage() && tool !== "select") {
+      notify("画像レイヤーでは、ペン・消しゴム・移動・範囲の移動が使えます。通常レイヤーには描きません。");
+      return;
+    }
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* the move still ends on pointerup */
+    }
+    if (tool === "select") {
+      const current = selectionRef.current;
+      if (selectKindRef.current === "wand" || selectKindRef.current === "color") {
+        if (current) rememberSelection(null);
+        return;
+      }
+      if (selectKindRef.current === "lasso") {
+        selectDrag.current = { kind: "lasso", points: [{ x: cell.x, y: cell.y }], before: clonePixelSelection(current), moved: false, pointer: event.pointerId };
+        setSelecting(true);
+        if (current) rememberSelection(null);
+        setLassoDraft([{ x: cell.x, y: cell.y }]);
+        watchPointer(event.pointerId);
+        return;
+      }
+      selectDrag.current = { kind: "new", x: cell.x, y: cell.y, moved: false, pointer: event.pointerId };
+      setSelecting(true);
+      watchPointer(event.pointerId);
+      return;
+    }
+    if (tool === "symmetry") {
+      symmetryDrag.current = { x: cell.x, y: cell.y, pointer: event.pointerId, moved: false };
+      setSymmetryDraft(null);
+      watchPointer(event.pointerId);
+      return;
+    }
+    if (!shape || denyHidden() || (!alphaEditRef.current && !paintColor())) return;
+    ellipseDrag.current = { x: cell.x, y: cell.y, pointer: event.pointerId, before: new Uint8ClampedArray(pixelsRef.current), kind: shape };
+    previewEllipse(cell.x, cell.y);
+    watchPointer(event.pointerId);
+  };
+
+  const moveOutsideGesture = (event: { pointerId: number; clientX: number; clientY: number }) => {
+    const canvas = viewRef.current;
+    if (!canvas) return;
+    const symmetryDragNow = symmetryDrag.current;
+    if (symmetryDragNow && symmetryDragNow.pointer === event.pointerId) {
+      const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      if (!cell || (cell.x === symmetryDragNow.x && cell.y === symmetryDragNow.y)) return;
+      symmetryDragNow.moved = true;
+      setSymmetryDraft({ x0: symmetryDragNow.x, y0: symmetryDragNow.y, x1: cell.x, y1: cell.y });
+      return;
+    }
+    const ellipse = ellipseDrag.current;
+    if (ellipse && ellipse.pointer === event.pointerId) {
+      const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      if (!cell) return;
+      previewEllipse(cell.x, cell.y);
+      return;
+    }
+    const drag = selectDrag.current;
+    if (drag && drag.pointer === event.pointerId && (drag.kind === "new" || drag.kind === "lasso")) {
+      const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      if (!cell) return;
+      applySelectDrag(drag, cell);
+    }
+  };
+
+  const endOutsideGesture = (event: { pointerId: number; clientX: number; clientY: number }) => {
+    if (finishSymmetry(event.pointerId, event.clientX, event.clientY)) return;
+    if (finishEllipse(event.pointerId, event.clientX, event.clientY)) return;
+    if (finishSelect(event.pointerId)) return;
+  };
+
+  const watchPointer = (pointerId: number) => {
+    pointerWatchRef.current?.();
+    const move = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      movePenApproach(event);
+      moveOutsideGesture(event);
+    };
+    let end: (event: PointerEvent) => void = () => undefined;
+    const stop = () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
+      if (pointerWatchRef.current === stop) pointerWatchRef.current = null;
+    };
+    end = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      stop();
+      endPenApproach(event);
+      endOutsideGesture(event);
+    };
+    pointerWatchRef.current = stop;
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
+  };
+
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (renameIdRef.current || tabRenameIdRef.current) return;
+    if (pickModeRef.current) {
+      if (event.button === 1) return;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (reducePreviewRef.current) {
+      if (event.button === 1) {
+        event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    if (renameIdRef.current || tabRenameIdRef.current || folderRenameIdRef.current) return;
     if (event.button === 1) {
       event.preventDefault();
       return;
@@ -2783,59 +5008,7 @@ export function PixelBoard() {
     if (warpRef.current && warpRef.current.tabId === activeIdRef.current && event.button === 0) {
       event.preventDefault();
       event.stopPropagation();
-      if (!readyRef.current || panDrag.current) return;
-      const canvas = viewRef.current;
-      const point = canvas ? pointAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current) : null;
-      if (!canvas || !point) return;
-      const current = warpRef.current;
-      const rect = canvas.getBoundingClientRect();
-      const hit = (10 / rect.width) * sizeRef.current;
-      const corners = warpCorners(current.clip, current);
-      const mids = [
-        { kind: "n" as const, x: (corners[0]!.x + corners[1]!.x) / 2, y: (corners[0]!.y + corners[1]!.y) / 2 },
-        { kind: "e" as const, x: (corners[1]!.x + corners[2]!.x) / 2, y: (corners[1]!.y + corners[2]!.y) / 2 },
-        { kind: "s" as const, x: (corners[2]!.x + corners[3]!.x) / 2, y: (corners[2]!.y + corners[3]!.y) / 2 },
-        { kind: "w" as const, x: (corners[3]!.x + corners[0]!.x) / 2, y: (corners[3]!.y + corners[0]!.y) / 2 },
-      ];
-      const points: { kind: WarpHandle; x: number; y: number }[] = [
-        { kind: "nw", ...corners[0]! },
-        { kind: "ne", ...corners[1]! },
-        { kind: "se", ...corners[2]! },
-        { kind: "sw", ...corners[3]! },
-        ...mids,
-        ...warpRotateHandles(current.clip, current, (26 / rect.width) * sizeRef.current).map((handle) => ({ kind: "rotate" as const, ...handle })),
-      ];
-      let kind: WarpHandle | null = null;
-      let best = hit;
-      for (const handle of points) {
-        const distance = Math.hypot(point.x - handle.x, point.y - handle.y);
-        if (distance <= best) {
-          best = distance;
-          kind = handle.kind;
-        }
-      }
-      if (kind == null) {
-        const local = warpLocal(current.clip, current, point.x, point.y);
-        if (local.x >= 0 && local.y >= 0 && local.x <= current.clip.w && local.y <= current.clip.h) kind = "move";
-      }
-      if (kind == null) return;
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch {
-        /* the move still ends on pointerup */
-      }
-      warpDrag.current = {
-        pointer: event.pointerId,
-        kind,
-        cx: current.cx,
-        cy: current.cy,
-        scaleX: current.scaleX,
-        scaleY: current.scaleY,
-        degrees: current.degrees,
-        startX: point.x,
-        startY: point.y,
-        lock: current.lock,
-      };
+      beginWarpPointer(event.clientX, event.clientY, event.pointerId);
       return;
     }
     const blocked = (canvasRef.current && canvasRef.current.tabId === activeIdRef.current) || (trimRef.current && trimRef.current.tabId === activeIdRef.current);
@@ -2914,6 +5087,12 @@ export function PixelBoard() {
       setLayerMoving(true);
       return;
     }
+    if (toolRef.current === "stamp") {
+      if (denyHidden()) return;
+      paintStampGhost(cell);
+      placeChosenStamp(cell.x, cell.y);
+      return;
+    }
     const imageNow = activeImage();
     if (imageNow && toolRef.current !== "pen" && toolRef.current !== "eraser" && toolRef.current !== "select") {
       notify("画像レイヤーでは、ペン・消しゴム・移動・範囲の移動が使えます。通常レイヤーには描きません。");
@@ -2939,18 +5118,19 @@ export function PixelBoard() {
         };
         return;
       }
-      const picked = selectionSource();
       if (selectKindRef.current === "wand") {
-        const before = clonePixelSelection(current);
-        const next = magicWandMask(picked, spanRef.current, cell.x, cell.y);
-        pushHistory(new Uint8ClampedArray(pixelsRef.current), before);
+        const image = activeImage();
+        const source = image ? projectImagePlane(toPlane(image), sizeRef.current, heightRef.current) : pixelsRef.current;
+        const next = magicWandMask(source, spanRef.current, cell.x, cell.y);
+        if (!next) return;
+        pushHistory(clonePixelSelection(current), { mode: "none" });
         rememberSelection(next);
         return;
       }
       if (selectKindRef.current === "color") {
         const before = clonePixelSelection(current);
-        const next = colorSelectMask(picked, spanRef.current, cell.x, cell.y);
-        pushHistory(new Uint8ClampedArray(pixelsRef.current), before);
+        const next = colorSelectMask(selectionSource(), spanRef.current, cell.x, cell.y);
+        pushHistory(before, { mode: "none" });
         rememberSelection(next);
         return;
       }
@@ -2974,8 +5154,10 @@ export function PixelBoard() {
       setGradLine({ x0: cell.x, y0: cell.y, x1: cell.x, y1: cell.y });
       return;
     }
-    if (toolRef.current === "ellipse") {
-      ellipseDrag.current = { x: cell.x, y: cell.y, pointer: event.pointerId, before: new Uint8ClampedArray(pixelsRef.current) };
+    const shape = toolRef.current === "line" || toolRef.current === "ellipse" || toolRef.current === "ellipseFill" || toolRef.current === "rect" || toolRef.current === "rectFill" ? toolRef.current : null;
+    if (shape) {
+      if (!alphaEditRef.current && !paintColor()) return;
+      ellipseDrag.current = { x: cell.x, y: cell.y, pointer: event.pointerId, before: new Uint8ClampedArray(pixelsRef.current), kind: shape };
       previewEllipse(cell.x, cell.y);
       return;
     }
@@ -2991,23 +5173,34 @@ export function PixelBoard() {
         painted = floodAlpha(pixelsRef.current, spanRef.current, cell.x, cell.y, alphaByte(alphaStepRef.current), selectionRef.current);
         if (painted > 0) noteAlpha();
       } else {
-        const color = activeColor();
+        const color = paintColor();
+        if (!color) return;
         painted = floodRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current);
-        if (painted > 0) noteUsed(color);
+        if (painted > 0) {
+          noteUsed(color);
+          notePaint(color);
+        }
       }
-      if (painted > 0) pushHistory(before, selectionRef.current);
+      if (painted > 0) {
+        const id = currentTab()?.activeLayerId;
+        if (id) pushPixelChange(id, before, pixelsRef.current);
+        else pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
+      }
       paint();
       scheduleSave();
       return;
     }
     if (toolRef.current === "replace") {
-      const color = activeColor();
-      if (color.a <= 0) return;
+      const color = paintColor();
+      if (!color || color.a <= 0) return;
       const before = new Uint8ClampedArray(pixelsRef.current);
       const painted = replaceRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current);
       if (painted <= 0) return;
-      pushHistory(before, selectionRef.current);
+      const id = currentTab()?.activeLayerId;
+      if (id) pushPixelChange(id, before, pixelsRef.current);
+      else pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
       noteUsed(color);
+      notePaint(color);
       const tab = currentTab();
       if (tab) tab.pngDirty = true;
       paint();
@@ -3017,15 +5210,24 @@ export function PixelBoard() {
     drawingRef.current = true;
     lastRef.current = cell;
     strokePoints.current = [];
+    strokeInkRef.current = null;
+    penLiveRef.current = snapshotPenLive(false);
     const mirroring = Boolean(symmetryRef.current) && (toolRef.current === "pen" || toolRef.current === "eraser");
     strokeBefore.current =
-      mirroring || (perfectRef.current && toolRef.current === "pen") ? new Uint8ClampedArray(pixelsRef.current) : null;
-    rememberEdit();
+      (mirroring || (perfectRef.current && toolRef.current === "pen")) && penLiveRef.current ? penLiveRef.current.before : null;
+    dropRedo();
     drawDot(cell.x, cell.y);
-    paint();
+    paintTouched();
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (reducePreviewRef.current) return;
+    if (toolRef.current === "stamp") {
+      const hoverCanvas = viewRef.current;
+      const hover = hoverCanvas ? cellAt(event.clientX, event.clientY, hoverCanvas, sizeRef.current, heightRef.current) : null;
+      const previous = stampHoverRef.current;
+      if (!hover || !previous || previous.x !== hover.x || previous.y !== hover.y) paintStampGhost(hover);
+    }
     const moving = moveRef.current;
     if (moving && moving.pointer === event.pointerId) {
       const canvas = viewRef.current;
@@ -3038,10 +5240,6 @@ export function PixelBoard() {
       moving.dx = dx;
       moving.dy = dy;
       paint();
-      return;
-    }
-    if (warpDrag.current && warpDrag.current.pointer === event.pointerId) {
-      moveWarp(event);
       return;
     }
     const floating = pasteDrag.current;
@@ -3068,7 +5266,7 @@ export function PixelBoard() {
     if (symmetryDragNow && symmetryDragNow.pointer === event.pointerId) {
       const canvas = viewRef.current;
       if (!canvas) return;
-      const cell = cellAtClamped(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
       if (!cell || (cell.x === symmetryDragNow.x && cell.y === symmetryDragNow.y)) return;
       symmetryDragNow.moved = true;
       setSymmetryDraft({ x0: symmetryDragNow.x, y0: symmetryDragNow.y, x1: cell.x, y1: cell.y });
@@ -3078,7 +5276,7 @@ export function PixelBoard() {
     if (ellipse && ellipse.pointer === event.pointerId) {
       const canvas = viewRef.current;
       if (!canvas) return;
-      const cell = cellAtClamped(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      const cell = cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
       if (!cell) return;
       previewEllipse(cell.x, cell.y);
       return;
@@ -3098,7 +5296,9 @@ export function PixelBoard() {
     if (drag && drag.pointer === event.pointerId) {
       const canvas = viewRef.current;
       if (!canvas) return;
-      const cell = drag.kind === "lasso" ? cellAtClamped(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current) : cellAt(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
+      const cell = drag.kind === "new" || drag.kind === "lasso"
+        ? cellAtOpen(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current)
+        : cellAt(event.clientX, event.clientY, canvas, sizeRef.current, heightRef.current);
       if (!cell) return;
       applySelectDrag(drag, cell);
       return;
@@ -3118,7 +5318,7 @@ export function PixelBoard() {
       lastRef.current = cell;
       changed = true;
     }
-    if (changed) paint();
+    if (changed) paintTouched();
   };
 
   const beginPan = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -3129,7 +5329,9 @@ export function PixelBoard() {
     setSymmetryDraft(null);
     event.preventDefault();
     event.stopPropagation();
-    drawingRef.current = false;
+    if (drawingRef.current || penLiveRef.current) {
+      if (commitStrokeHistory()) scheduleSave();
+    } else drawingRef.current = false;
     lastRef.current = null;
     panDrag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: panRef.current.x, panY: panRef.current.y };
     setPanning(true);
@@ -3171,7 +5373,7 @@ export function PixelBoard() {
     symmetryDrag.current = null;
     setSymmetryDraft(null);
     const canvas = viewRef.current;
-    const cell = canvas ? cellAtClamped(clientX, clientY, canvas, sizeRef.current, heightRef.current) : null;
+    const cell = canvas ? cellAtOpen(clientX, clientY, canvas, sizeRef.current, heightRef.current) : null;
     const placed = drag.moved && cell && (cell.x !== drag.x || cell.y !== drag.y);
     if (!placed) {
       if (!drag.moved && symmetryRef.current) {
@@ -3197,7 +5399,7 @@ export function PixelBoard() {
     if (!drag || drag.pointer !== pointerId) return false;
     ellipseDrag.current = null;
     const canvas = viewRef.current;
-    const cell = canvas ? cellAtClamped(clientX, clientY, canvas, sizeRef.current, heightRef.current) : null;
+    const cell = canvas ? cellAtOpen(clientX, clientY, canvas, sizeRef.current, heightRef.current) : null;
     if (!cell) {
       pixelsRef.current = drag.before;
       const tab = currentTab();
@@ -3212,7 +5414,12 @@ export function PixelBoard() {
     }
     const next = new Uint8ClampedArray(drag.before);
     const ink = ellipseInk();
-    const changed = paintEllipse(next, spanRef.current, drag.x, drag.y, cell.x, cell.y, ink, selectionRef.current);
+    if (!ink) {
+      pixelsRef.current = drag.before;
+      paint();
+      return true;
+    }
+    const changed = paintShape(next, spanRef.current, drag.x, drag.y, cell.x, cell.y, ink, selectionRef.current, drag.kind);
     if (changed <= 0) {
       pixelsRef.current = drag.before;
       const tab = currentTab();
@@ -3226,10 +5433,13 @@ export function PixelBoard() {
       return true;
     }
     pixelsRef.current = next;
-    pushHistory(drag.before, selectionRef.current);
+    pushHistory(selectionRef.current, saveActiveBefore(drag.before));
     if (ink.mode === "alpha") {
       if (ink.alpha < 255) noteAlpha();
-    } else if (ink.color.a > 0) noteUsed(ink.color);
+    } else if (ink.color.a > 0) {
+      noteUsed(ink.color);
+      notePaint(ink.color);
+    }
     const tab = currentTab();
     if (tab) {
       tab.pixels = next;
@@ -3253,8 +5463,23 @@ export function PixelBoard() {
     const endY = cell?.y ?? drag.y1;
     const before = new Uint8ClampedArray(pixelsRef.current);
     const changed = applyPixelGradient(pixelsRef.current, spanRef.current, drag.x, drag.y, endX, endY, selectionRef.current);
-    if (!changed) return true;
-    pushHistory(before, selectionRef.current);
+    const palette = reducedRef.current;
+    const fitted = reducedOnRef.current ? fitReducedGradient(pixelsRef.current, before, palette?.slots ?? []) : null;
+    if (!changed || !buffersDiffer(before, pixelsRef.current)) {
+      pixelsRef.current = before;
+      const tab = currentTab();
+      if (tab) {
+        tab.pixels = before;
+        const layer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+        if (layer && layer.kind !== "image") layer.pixels = before;
+      }
+      paint();
+      return true;
+    }
+    pushHistory(selectionRef.current, saveActiveBefore(before));
+    if (palette && fitted && fitted.slots.some((slot, index) => !sameReducedSlot(slot, palette.slots[index] ?? null))) {
+      publishReduced({ count: palette.count, slots: fitted.slots, generated: palette.generated.map((slot) => (slot ? { ...slot } : null)) }, true);
+    }
     const mid = readPixel(pixelsRef.current, spanRef.current, (drag.x + endX) / 2, (drag.y + endY) / 2);
     if (mid.a > 0) noteUsed({ r: mid.r, g: mid.g, b: mid.b, a: 255 });
     const tab = currentTab();
@@ -3307,7 +5532,8 @@ export function PixelBoard() {
       return true;
     }
     if (layer.kind === "image") {
-      pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+      const peerIds = drag.peers.filter((peer) => peer.kind !== "image").map((peer) => peer.id);
+      pushHistory(selectionRef.current, saveIds(peerIds));
       layer.x += drag.dx;
       layer.y += drag.dy;
       layer.png = "";
@@ -3322,7 +5548,8 @@ export function PixelBoard() {
       return true;
     }
     const next = shiftContentPlane(drag.plane, drag.dx, drag.dy, sizeRef.current, heightRef.current);
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    const peerIds = drag.peers.filter((peer) => peer.kind !== "image").map((peer) => peer.id);
+    pushHistory(selectionRef.current, { mode: "layers", ids: [layer.id, ...peerIds] });
     pixelsRef.current = next.pixels;
     layer.pixels = next.pixels;
     layer.rest = next.rest;
@@ -3359,14 +5586,15 @@ export function PixelBoard() {
     if (event && finishEllipse(event.pointerId, event.clientX, event.clientY)) return;
     if (event && finishGrad(event.pointerId, event.clientX, event.clientY)) return;
     if (event && finishSelect(event.pointerId)) return;
-    strokeBefore.current = null;
-    strokePoints.current = [];
-    if (!drawingRef.current) return;
-    drawingRef.current = false;
-    lastRef.current = null;
-    strokeBefore.current = null;
-    strokePoints.current = [];
-    scheduleSave();
+    const live = penLiveRef.current;
+    const drawing = drawingRef.current || live != null;
+    const approach = live?.approach === true;
+    const pushed = drawing ? commitStrokeHistory() : false;
+    const painted = strokeInkRef.current;
+    strokeInkRef.current = null;
+    if (!drawing) return;
+    if (painted && toolRef.current !== "eraser") notePaint(painted);
+    if (!approach || pushed) scheduleSave();
   };
 
   const cancelStroke = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -3429,6 +5657,7 @@ export function PixelBoard() {
   };
 
   const beginWarp = () => {
+    if (reducePreviewRef.current) return;
     if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
     if (denyHidden()) return;
     if (activeImage()) {
@@ -3459,21 +5688,33 @@ export function PixelBoard() {
     }
     const peers: WarpPeer[] = [];
     const tab = currentTab();
+    const beforeSelect = clonePixelSelection(selectionNow);
     if (tab) {
       for (const layer of editTargets()) {
         if (layer.id === tab.activeLayerId) continue;
-        peers.push({
-          id: layer.id,
-          image: layer.kind === "image",
-          base: layer.kind === "image" ? projectImagePlane(toPlane(layer), widthNow, heightNow) : new Uint8ClampedArray(layer.pixels),
-        });
+        const base = layer.kind === "image" ? projectImagePlane(toPlane(layer), widthNow, heightNow) : new Uint8ClampedArray(layer.pixels);
+        let peerClip: PixelClip | null = null;
+        let peerOx = 0;
+        let peerOy = 0;
+        if (scope === "selection" && beforeSelect) {
+          peerClip = copyPixelSelection(base, spanRef.current, beforeSelect);
+          if (!peerClip) continue;
+          const box = selectionBox(beforeSelect);
+          peerOx = box.x;
+          peerOy = box.y;
+        } else {
+          const mask = new Uint8Array(widthNow * heightNow);
+          mask.fill(1);
+          peerClip = { w: widthNow, h: heightNow, rgba: base, mask };
+        }
+        peers.push({ id: layer.id, image: layer.kind === "image", base, clip: peerClip, ox: peerOx, oy: peerOy });
       }
     }
     setWarpText(null);
     publishWarp({
       tabId,
       base: new Uint8ClampedArray(data),
-      beforeSelect: clonePixelSelection(selectionNow),
+      beforeSelect,
       clip,
       ox,
       oy,
@@ -3482,7 +5723,7 @@ export function PixelBoard() {
       scaleX: 1,
       scaleY: 1,
       degrees: 0,
-      filter: "nearest",
+      filter: "dot",
       lock: false,
       scope,
       peers,
@@ -3498,6 +5739,7 @@ export function PixelBoard() {
   };
 
   const beginCanvas = () => {
+    if (reducePreviewRef.current) return;
     if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
     if (canvasDraft) {
       setCanvasDraft(null);
@@ -3548,10 +5790,11 @@ export function PixelBoard() {
     setCanvasSize(null);
     setCanvasDraft(null);
     if (!changed) {
+      haltMarkerPlay();
       paint();
       return;
     }
-    pushHistory(current.base, current.beforeSelect);
+    pushHistory(current.beforeSelect, { mode: "all", beforeActive: current.base });
     const tab = currentTab();
     if (tab) {
       for (const layer of tab.layers) {
@@ -3589,11 +5832,510 @@ export function PixelBoard() {
     if (tab) tab.alphaUsed = partial;
     setAlphaUsed(partial);
     if (!alphaEditRef.current) refreshUsed();
+    haltMarkerPlay();
     paint();
+    scheduleSave();
+    if (current.nextW !== widthNow || current.nextH !== heightNow) fitStageView(current.nextW, current.nextH);
+    pickSyncGen.current += 1;
+    pickWanted.current = false;
+    endPickChrome();
+    setPickMode(false);
+  };
+
+  const enterLayerPicks = () => {
+    if (reducePreviewRef.current) return;
+    const tab = currentTab();
+    if (!tab || !readyRef.current) return;
+    if (pickMode) {
+      pickWanted.current = false;
+      haltMarkerPlay();
+      endPickChrome();
+      setPickMode(false);
+      paint();
+      return;
+    }
+    if (pickSyncLock.current) return;
+    if (pasteRef.current || warpRef.current || trimRef.current || canvasRef.current || floatMoveRef.current) return;
+    pickWanted.current = true;
+    const priorBasis = tab.picksBasis ? { width: tab.picksBasis.width, height: tab.picksBasis.height } : null;
+    const prior = tab.layers.map((layer) => ({ id: layer.id, picks: layer.picks }));
+    const result = syncPixelPicks({
+      width: sizeRef.current,
+      height: heightRef.current,
+      basis: tab.picksBasis,
+      layers: tab.layers.map((layer) => ({ id: layer.id, kind: layer.kind, picks: layer.picks })),
+    });
+    if (!result.ok || result.layers.length !== tab.layers.length || result.layers.some((layer, index) => layer.id !== tab.layers[index]?.id)) {
+      notify("マーカーの位置を更新できませんでした。以前のマーカーを保持しています。");
+      beginPickChrome();
+      setPickMode(true);
+      return;
+    }
+    if (!result.changed) {
+      beginPickChrome();
+      setPickMode(true);
+      return;
+    }
+    for (let index = 0; index < tab.layers.length; index += 1) {
+      tab.layers[index]!.picks = result.layers[index]!.picks;
+    }
+    const committed = { width: result.basis.width, height: result.basis.height };
+    tab.picksBasis = committed;
+    const gen = pickSyncGen.current;
+    const tabId = tab.id;
+    pickSyncLock.current = true;
+    void persistRef.current().then(
+      () => {
+        pickSyncLock.current = false;
+        if (!pickWanted.current || pickSyncGen.current !== gen || activeIdRef.current !== tabId) return;
+        beginPickChrome();
+        setPickMode(true);
+      },
+      () => {
+        pickSyncLock.current = false;
+        const live = tabsRef.current.find((entry) => entry.id === tabId);
+        if (live && live.picksBasis === committed) {
+          for (let index = 0; index < prior.length; index += 1) {
+            const layer = live.layers[index];
+            if (!layer || layer.id !== prior[index]!.id) continue;
+            layer.picks = prior[index]!.picks;
+          }
+          live.picksBasis = priorBasis;
+        }
+        notify("マーカーの位置を保存できませんでした。以前のマーカーを保持しています。");
+        if (pickWanted.current && pickSyncGen.current === gen && activeIdRef.current === tabId) {
+          beginPickChrome();
+          setPickMode(true);
+        }
+      },
+    );
+  };
+
+  const markerPixelLayer = () => {
+    const tab = currentTab();
+    if (!tab) return null;
+    const layer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!layer || layer.kind === "image") return null;
+    return layer;
+  };
+
+  const commitActivePicks = (picks: DotPickMarker[]) => {
+    const layer = markerPixelLayer();
+    if (!layer) return;
+    layer.picks = picks.length > 0 ? picks.map(clonePickMarker) : undefined;
+    setPickTick((value) => value + 1);
     scheduleSave();
   };
 
+  const leaveMarkerStudio = () => {
+    haltMarkerPlay();
+    pickWanted.current = false;
+    endPickChrome();
+    setPickMode(false);
+    setPickTool(null);
+    setPickDraft(null);
+    paint();
+  };
+
+  const placeMotionMarker = (motion: PickMotion, clientX: number, clientY: number) => {
+    if (markerPlayRef.current) return;
+    const layer = markerPixelLayer();
+    const frame = frameRef.current;
+    if (!layer || !frame) return;
+    const rect = frame.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) return;
+    const visualU = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const u = viewMirror.x ? 1 - visualU : visualU;
+    const v = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+    const existing = layer.picks ?? [];
+    const marker = createPickMarker(nextPickId(existing));
+    marker.motion = motion;
+    marker.u = u;
+    marker.v = v;
+    marker.angle = 0;
+    marker.span = PICK_SPAN_DEFAULT;
+    const draft = pickDraftRef.current;
+    // A draft is the uncommitted range that used to be saved by 「マーカー追加」.
+    // Dropping copies that range into the new marker. An existing marker is left
+    // alone, and the new one starts empty so the two ranges are never shared.
+    marker.cells = draft ? draft.map((cell) => ({ x: cell.x, y: cell.y })) : [];
+    commitActivePicks([...existing, marker]);
+    setPickDraft(null);
+    setPickSelected(marker.id);
+    setPickTool((current) => current ?? "pen");
+  };
+
+  const pointInMarkerFrame = (x: number, y: number) => {
+    const frame = frameRef.current;
+    if (!frame) return false;
+    const rect = frame.getBoundingClientRect();
+    return x >= rect.left && y >= rect.top && x <= rect.right && y <= rect.bottom;
+  };
+
+  const beginMotionDrag = (event: ReactPointerEvent<HTMLButtonElement>, motion: PickMotion) => {
+    if (event.button !== 0 || markerPlayRef.current || !markerPixelLayer()) return;
+    event.preventDefault();
+    event.stopPropagation();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* a lost pointer still ends on pointerup */
+    }
+    motionDragRef.current = { pointerId: event.pointerId, motion, originX: event.clientX, originY: event.clientY, moved: false };
+  };
+
+  const moveMotionDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = motionDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    if (!drag.moved && pointerIsClick(event.clientX - drag.originX, event.clientY - drag.originY)) return;
+    drag.moved = true;
+    setMotionGhost({ motion: drag.motion, x: event.clientX, y: event.clientY, over: pointInMarkerFrame(event.clientX, event.clientY) });
+  };
+
+  const endMotionDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = motionDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    motionDragRef.current = null;
+    setMotionGhost(null);
+    if (!drag.moved || !pointInMarkerFrame(event.clientX, event.clientY)) return;
+    placeMotionMarker(drag.motion, event.clientX, event.clientY);
+  };
+
+  const cancelMotionDrag = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (motionDragRef.current?.pointerId !== event.pointerId) return;
+    motionDragRef.current = null;
+    setMotionGhost(null);
+  };
+
+  const deleteActiveMarker = () => {
+    if (markerPlayRef.current) return;
+    if (pickDraftRef.current) {
+      setPickDraft([]);
+      return;
+    }
+    const layer = markerPixelLayer();
+    const id = pickSelectedRef.current;
+    if (!layer || id == null) return;
+    const next = (layer.picks ?? []).filter((marker) => marker.id !== id);
+    commitActivePicks(next);
+    const first = next[0]?.id ?? null;
+    setPickSelected(first);
+    if (first == null) {
+      setPickDraft([]);
+      setPickTool("pen");
+    }
+  };
+
+  const duplicateMarker = (id: number) => {
+    if (markerPlayRef.current || pickDraftRef.current) return;
+    const layer = markerPixelLayer();
+    if (!layer) return;
+    const copy = duplicatePickMarker(layer.picks ?? [], id);
+    if (!copy) return;
+    copy.u = Math.min(1, copy.u + 0.08);
+    copy.v = Math.min(1, copy.v + 0.08);
+    if (copy.arrows) copy.arrows = copy.arrows.map((arrow) => ({ ...arrow, u: Math.min(1, arrow.u + 0.08), v: Math.min(1, arrow.v + 0.08) }));
+    pickDraftRef.current = null;
+    setPickDraft(null);
+    commitActivePicks([...(layer.picks ?? []), copy]);
+    setPickSelected(copy.id);
+    setPickTool((current) => current ?? "pen");
+  };
+
+  const duplicateActiveMarker = () => {
+    const id = pickSelectedRef.current;
+    if (id == null) return;
+    duplicateMarker(id);
+  };
+
+  const snapshotMarkerLayers = (onlyId: string | null) => {
+    const tab = currentTab();
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    if (!tab || width < 1 || height < 1) return null;
+    const chosen = onlyId == null ? tab.layers : tab.layers.filter((layer) => layer.id === onlyId);
+    if (chosen.length === 0) return null;
+    return chosen.map((layer) => {
+      const image = layer.kind === "image";
+      const planeW = image ? layer.imgW : width;
+      const planeH = image ? layer.imgH : height;
+      const live = !image && layer.id === tab.activeLayerId ? pixelsRef.current : null;
+      const raw = live && planeW > 0 && planeH > 0 && live.length >= planeW * planeH * 4 ? live : layer.pixels;
+      const need = planeW * planeH * 4;
+      const pixels = planeW > 0 && planeH > 0 && raw.length >= need ? new Uint8ClampedArray(raw.subarray(0, need)) : createPixels(Math.max(planeW, 1), Math.max(planeH, 1));
+      return {
+        id: layer.id,
+        visible: layer.visible,
+        opacity: layer.opacity,
+        kind: layer.kind,
+        x: image ? layer.x : 0,
+        y: image ? layer.y : 0,
+        imgW: image ? layer.imgW : undefined,
+        imgH: image ? layer.imgH : undefined,
+        pixels,
+        picks: image ? undefined : (layer.picks ?? []).map(clonePickMarker),
+      };
+    });
+  };
+
+  const openMarkerGif = (scope: "all" | "layer", layerId: string | null) => {
+    if (gifLock.current || gifAsk) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    if (width < 1 || height < 1) {
+      notify("GIFを作れなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+      return;
+    }
+    if (scope === "layer" && !currentTab()?.layers.some((layer) => layer.id === layerId)) {
+      notify("書き出すレイヤーが見つからないので、GIFは追加していません。キャンバスとマーカーはそのままです。");
+      return;
+    }
+    setMarkerMenu(null);
+    setLayerMenu(null);
+    setGifAsk({ scope, layerId, scale: defaultMarkerGifScale(width, height), dest: "library", busy: false, step: 0 });
+  };
+
+  const runMarkerGif = () => {
+    if (gifLock.current) return;
+    const ask = gifAsk;
+    if (!ask || ask.busy) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    if (!markerGifScaleFits(width, height, ask.scale)) {
+      notify("この倍率ではGIFにできないので、追加していません。キャンバスとマーカーはそのままです。");
+      return;
+    }
+    const tab = currentTab();
+    const layerName = ask.scope === "layer" ? tab?.layers.find((entry) => entry.id === ask.layerId)?.name : undefined;
+    if (ask.scope === "layer" && layerName == null) {
+      notify("書き出すレイヤーが見つからないので、GIFは追加していません。キャンバスとマーカーはそのままです。");
+      return;
+    }
+    const layers = snapshotMarkerLayers(ask.scope === "layer" ? ask.layerId : null);
+    if (!layers) {
+      notify("GIFを作れなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+      return;
+    }
+    const baseName = tab?.origin?.name || tab?.name || "pixel";
+    const solo = ask.scope === "layer";
+    const encode = () =>
+      encodeMarkerGif({
+        layers,
+        width,
+        height,
+        scale: ask.scale,
+        solo,
+        onFrame: (done) => {
+          setGifAsk((current) => (current && current.busy ? { ...current, step: done } : current));
+        },
+      });
+    gifLock.current = true;
+    setGifAsk({ ...ask, busy: true, step: 0 });
+    void (async () => {
+      let saved = false;
+      let cancelled = false;
+      try {
+        if (ask.dest === "pick") {
+          const suggested = markerGifFileName(baseName, ask.scale, [], layerName);
+          const destination = openMarkerGifDestination(suggested);
+          if (!destination) {
+            notify("この環境では保存先を選べません。GIFは作っていません。キャンバスとマーカーはそのままです。");
+            return;
+          }
+          let target: Awaited<typeof destination.ready>;
+          try {
+            target = await destination.ready;
+          } catch (error) {
+            if (markerSaveCancel(error)) {
+              cancelled = true;
+              notify("保存先の選択をキャンセルしたので、GIFは作っていません。");
+              return;
+            }
+            notify("保存先を選べませんでした。GIFは作っていません。キャンバスとマーカーはそのままです。");
+            return;
+          }
+          const bytes = await encode();
+          if (!bytes) {
+            notify("GIFを作れなかったので、保存していません。キャンバスとマーカーはそのままです。");
+            return;
+          }
+          try {
+            if (destination.kind === "directory") {
+              const name = await writeGifIntoDirectory(target as Awaited<(typeof destination & { kind: "directory" })["ready"]>, bytes, baseName, ask.scale, layerName);
+              notify(`「${name}」を選んだフォルダに保存しました。キャンバスとマーカーはそのままです。`);
+            } else if (destination.kind === "desktop") {
+              const name = await writeGifOnDesktop(target as string, bytes, baseName, ask.scale, layerName);
+              notify(`「${name}」を選んだフォルダに保存しました。キャンバスとマーカーはそのままです。`);
+            } else {
+              const handle = target as Awaited<(typeof destination & { kind: "file" })["ready"]>;
+              await writeGifToHandle(handle, bytes);
+              notify(`「${handle.name || destination.suggested}」を選んだ場所に保存しました。キャンバスとマーカーはそのままです。`);
+            }
+            saved = true;
+          } catch {
+            notify("選んだ保存先に書き込めなかったので、GIFは保存していません。キャンバスとマーカーはそのままです。");
+          }
+          return;
+        }
+        const bytes = await encode();
+        if (!bytes) {
+          notify("GIFを作れなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+          return;
+        }
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        const id = await addMarkerGif({
+          gif: new Blob([copy], { type: "image/gif" }),
+          baseName,
+          scale: ask.scale,
+          layerName,
+        });
+        saved = id != null;
+      } catch {
+        notify("GIFを作れなかったので、フォルダには追加していません。キャンバスとマーカーはそのままです。");
+      } finally {
+        gifLock.current = false;
+        if (saved || cancelled) setGifAsk(null);
+        else setGifAsk((current) => (current ? { ...current, busy: false } : current));
+      }
+    })();
+  };
+
+  const patchActivePick = (patch: { angle?: number; span?: number }) => {
+    if (markerPlayRef.current || pickDraftRef.current) return;
+    const layer = markerPixelLayer();
+    const id = pickSelectedRef.current;
+    if (!layer || id == null) return;
+    const next = (layer.picks ?? []).map((marker) => {
+      if (marker.id !== id) return marker;
+      const arrows = marker.arrows ?? [];
+      const target = arrows.length > 0 ? arrows[arrows.length - 1]?.id : undefined;
+      return {
+        ...marker,
+        ...patch,
+        arrows:
+          target == null
+            ? marker.arrows
+            : arrows.map((arrow) =>
+                arrow.id === target
+                  ? {
+                      ...arrow,
+                      ...(patch.angle != null ? { angle: patch.angle } : {}),
+                      ...(patch.span != null ? { span: patch.span } : {}),
+                    }
+                  : arrow,
+              ),
+      };
+    });
+    commitActivePicks(next);
+  };
+
+  const paintMarkerSelection = (cells: readonly DotPickCell[], mode: "add" | "erase") => {
+    if (markerPlayRef.current) return;
+    const draft = pickDraftRef.current;
+    if (draft) {
+      const base = createPickMarker(0);
+      base.cells = draft;
+      const next = withPickCells(base, cells, mode).cells;
+      pickDraftRef.current = next;
+      setPickDraft(next);
+      return;
+    }
+    const layer = markerPixelLayer();
+    const id = pickSelectedRef.current;
+    if (!layer || id == null) return;
+    const current = layer.picks ?? [];
+    if (!current.some((marker) => marker.id === id)) return;
+    commitActivePicks(current.map((marker) => (marker.id === id ? withPickCells(marker, cells, mode) : marker)));
+  };
+
+  const setActiveCells = (cells: readonly DotPickCell[]) => {
+    if (markerPlayRef.current) return;
+    const clean = withPickCells({ ...createPickMarker(0), cells: [] }, cells, "add").cells;
+    const draft = pickDraftRef.current;
+    if (draft) {
+      pickDraftRef.current = clean;
+      setPickDraft(clean);
+      return;
+    }
+    const layer = markerPixelLayer();
+    const id = pickSelectedRef.current;
+    if (!layer || id == null) return;
+    const current = layer.picks ?? [];
+    if (!current.some((marker) => marker.id === id)) return;
+    commitActivePicks(current.map((marker) => (marker.id === id ? { ...marker, cells: clean } : marker)));
+  };
+
+  const selectAllOpaque = () => {
+    const widthNow = sizeRef.current;
+    const heightNow = heightRef.current;
+    const data = pixelsRef.current;
+    if (data.length !== widthNow * heightNow * 4) return;
+    setActiveCells(opaquePickCells(widthNow, heightNow, (x, y) => (data[(y * widthNow + x) * 4 + 3] ?? 0) > 0));
+  };
+
+  const aimMarker = (id: number, angle: number) => {
+    if (markerPlayRef.current) return;
+    const layer = markerPixelLayer();
+    if (!layer) return;
+    const wrapped = wrapAngle(angle);
+    const next = (layer.picks ?? []).map((marker) => {
+      if (marker.id !== id) return marker;
+      const arrows = marker.arrows ?? [];
+      const target = arrows.length > 0 ? arrows[arrows.length - 1]?.id : undefined;
+      return {
+        ...marker,
+        angle: wrapped,
+        arrows: target == null ? marker.arrows : arrows.map((arrow) => (arrow.id === target ? { ...arrow, angle: wrapped } : arrow)),
+      };
+    });
+    commitActivePicks(next);
+  };
+
+  const selectMarker = (id: number) => {
+    pickDraftRef.current = null;
+    setPickDraft(null);
+    setPickSelected(id);
+    setPickTool((current) => current ?? "pen");
+  };
+
+  const toggleMarkerPlay = () => {
+    if (markerPlayRef.current) {
+      haltMarkerPlay();
+      paint();
+      return;
+    }
+    const tab = currentTab();
+    if (!tab || !tab.layers.some((layer) => layer.kind !== "image" && pickMarkersMove(layer.picks ?? []))) return;
+    playOriginRef.current = performance.now();
+    markerPlayRef.current = true;
+    setMarkerPlay(true);
+    const loop = (now: number) => {
+      if (!markerPlayRef.current) return;
+      const canvas = viewRef.current;
+      const live = currentTab();
+      const widthNow = sizeRef.current;
+      const heightNow = heightRef.current;
+      if (!canvas || !live || widthNow < 1 || heightNow < 1) {
+        playRafRef.current = requestAnimationFrame(loop);
+        return;
+      }
+      const frame = compositeMarkerFrame(live.layers, widthNow, heightNow, now - playOriginRef.current);
+      if (canvas.width !== widthNow || canvas.height !== heightNow) {
+        canvas.width = widthNow;
+        canvas.height = heightNow;
+      }
+      const ctx = canvas.getContext("2d");
+      if (ctx && frame.length === widthNow * heightNow * 4) ctx.putImageData(new ImageData(new Uint8ClampedArray(frame), widthNow, heightNow), 0, 0);
+      playRafRef.current = requestAnimationFrame(loop);
+    };
+    playRafRef.current = requestAnimationFrame(loop);
+  };
+
   const applyCanvasDraft = () => {
+    if (reducePreviewRef.current) return;
     const draft = canvasDraft;
     const tabId = activeIdRef.current;
     if (!draft || !tabId) return;
@@ -3603,6 +6345,7 @@ export function PixelBoard() {
     if (pasteRef.current || warpRef.current || trimRef.current) return;
     const widthNow = sizeRef.current;
     const heightNow = heightRef.current;
+    if ((nextW > PIXEL_CANVAS_LIMIT && nextW !== widthNow) || (nextH > PIXEL_CANVAS_LIMIT && nextH !== heightNow)) return;
     if (pixelsRef.current.length !== widthNow * heightNow * 4) return;
     canvasRef.current = {
       tabId,
@@ -3619,6 +6362,7 @@ export function PixelBoard() {
   };
 
   const beginTrim = () => {
+    if (reducePreviewRef.current) return;
     if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
     if (activeImage()) {
       notify("画像レイヤーを選択中はトリミングしません。通常レイヤーを選んでください。");
@@ -3671,7 +6415,7 @@ export function PixelBoard() {
       paint();
       return;
     }
-    pushHistory(current.base, current.beforeSelect);
+    pushHistory(current.beforeSelect, { mode: "all", beforeActive: current.base });
     const tab = currentTab();
     if (tab) {
       for (const layer of tab.layers) {
@@ -3720,34 +6464,19 @@ export function PixelBoard() {
     const heightNow = heightRef.current;
     if (current.base.length !== widthNow * heightNow * 4) return;
     warpDrag.current = null;
-    const result = warpPixels(current.base, spanRef.current, current.clip, current.ox, current.oy, current, current.scope === "selection" ? current.beforeSelect : null);
+    const result = warpPixels(current.base, spanRef.current, current.clip, current.ox, current.oy, current, null, warpSample("final"));
     let changed = buffersDiffer(current.base, result.data);
     const peerResults: { peer: WarpPeer; data: Uint8ClampedArray }[] = [];
     for (const peer of current.peers) {
-      let clip = current.clip;
-      let ox = current.ox;
-      let oy = current.oy;
-      if (current.scope === "selection" && current.beforeSelect) {
-        const copied = copyPixelSelection(peer.base, spanRef.current, current.beforeSelect);
-        if (!copied) continue;
-        clip = copied;
-        const box = selectionBox(current.beforeSelect);
-        ox = box.x;
-        oy = box.y;
-      } else {
-        const mask = new Uint8Array(widthNow * heightNow);
-        mask.fill(1);
-        clip = { w: widthNow, h: heightNow, rgba: peer.base, mask };
-        ox = 0;
-        oy = 0;
-      }
-      const warped = warpPixels(peer.base, spanRef.current, clip, ox, oy, current, current.scope === "selection" ? current.beforeSelect : null);
+      const warped = warpPixels(peer.base, spanRef.current, peer.clip, peer.ox, peer.oy, current, null, warpSample("final"));
       if (buffersDiffer(peer.base, warped.data)) peerResults.push({ peer, data: warped.data });
     }
     const nextSelect = current.scope === "selection" ? result.selection : current.beforeSelect;
     warpRef.current = null;
     setWarp(null);
     setWarpText(null);
+    setShapeOpen(false);
+    setTool("select");
     if (!changed && peerResults.length === 0 && current.scope !== "selection") {
       paint();
       return;
@@ -3767,7 +6496,17 @@ export function PixelBoard() {
         tab.pngDirty = true;
       }
     }
-    if (changed || peerResults.length > 0) pushHistory(current.base, current.beforeSelect);
+    if (changed || peerResults.length > 0) {
+      const ids: string[] = [];
+      const before = new Map<string, { pixels: Uint8ClampedArray }>();
+      const activeId = currentTab()?.activeLayerId;
+      if (changed && activeId) {
+        ids.push(activeId);
+        before.set(activeId, { pixels: current.base });
+      }
+      for (const job of peerResults) ids.push(job.peer.id);
+      pushHistory(current.beforeSelect, { mode: "layers", ids, before });
+    }
     if (tab) {
       for (const job of peerResults) {
         const layer = tab.layers.find((entry) => entry.id === job.peer.id);
@@ -3790,7 +6529,7 @@ export function PixelBoard() {
     scheduleSave();
   };
 
-  const moveWarp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+  const moveWarp = (event: { clientX: number; clientY: number; pointerId: number }) => {
     const drag = warpDrag.current;
     const current = warpRef.current;
     const canvas = viewRef.current;
@@ -3838,8 +6577,10 @@ export function PixelBoard() {
       scaleY: clampWarpScale(current.clip.h, scaleY),
     });
   };
+  moveWarpRef.current = moveWarp;
 
   const askWipe = () => {
+    if (reducePreviewRef.current) return;
     if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
     if (denyHidden()) return;
     const tab = currentTab();
@@ -3865,7 +6606,13 @@ export function PixelBoard() {
       if (buffersDiffer(source, after) || (clearRest && layer.rest != null) || layer.id === tab.activeLayerId) jobs.push({ kind: "pixel", layer, after, clearRest });
     }
     if (jobs.length === 0) return;
-    rememberEdit();
+    const wiped = jobs.flatMap((job) => {
+      if (job.kind === "image") return [job.layer.id];
+      const source = job.layer.id === tab.activeLayerId ? pixelsRef.current : job.layer.pixels;
+      if (buffersDiffer(source, job.after) || (job.clearRest && job.layer.rest != null)) return [job.layer.id];
+      return [];
+    });
+    rememberEdit(saveIds(wiped));
     for (const job of jobs) {
       if (job.kind === "image") {
         applyPlane(job.layer, commitCanvasDiff(toPlane(job.layer), job.before, job.after, sizeRef.current, heightRef.current));
@@ -3892,6 +6639,68 @@ export function PixelBoard() {
     scheduleSave();
   };
 
+  const clearPartialInk = () => {
+    if (reducePreviewRef.current) return;
+    if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || pasteRef.current || floatMoveRef.current) return;
+    if (denyHidden()) return;
+    const tab = currentTab();
+    if (!tab) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    const need = width * height * 4;
+    const next = new Map<string, Uint8ClampedArray>();
+    const nextRest = new Map<string, Uint8ClampedArray>();
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const source = layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+      if (source.length === need) {
+        const cleared = clearTransparencyEdits(source);
+        if (cleared) next.set(layer.id, cleared);
+      }
+      if (layer.rest) {
+        const clearedRest = clearTransparencyEdits(layer.rest.pixels);
+        if (clearedRest) nextRest.set(layer.id, clearedRest);
+      }
+    }
+    if (next.size === 0 && nextRest.size === 0) return;
+    pushHistory(selectionRef.current, saveIds([...next.keys(), ...nextRest.keys()]), {
+      edit: alphaEditRef.current,
+      step: alphaStepRef.current,
+      on: alphaOnRef.current,
+    });
+    for (const layer of tab.layers) {
+      const copy = next.get(layer.id);
+      if (copy) {
+        layer.pixels = copy;
+        layer.png = "";
+        if (layer.id === tab.activeLayerId) {
+          pixelsRef.current = copy;
+          tab.pixels = copy;
+        }
+      }
+      const restPixels = nextRest.get(layer.id);
+      if (restPixels && layer.rest) {
+        layer.rest = { ...layer.rest, pixels: restPixels };
+        layer.restPng = "";
+      }
+    }
+    tab.pngDirty = true;
+    alphaEditRef.current = false;
+    alphaStepRef.current = 50;
+    alphaOnRef.current = true;
+    tab.alphaOn = true;
+    setAlphaEdit(false);
+    setAlphaStep(50);
+    setAlphaOn(true);
+    const partial = pixelPartial(tab);
+    alphaUsedRef.current = partial;
+    tab.alphaUsed = partial;
+    setAlphaUsed(partial);
+    refreshUsed();
+    paint();
+    scheduleSave();
+  };
+
   const beginSplit = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -3903,7 +6712,8 @@ export function PixelBoard() {
     const move = (pointer: PointerEvent) => {
       const paneH = pane.getBoundingClientRect().height;
       const next = Math.round(startH + (startY - pointer.clientY));
-      const clamped = Math.max(112, Math.min(Math.max(112, paneH - 140), next));
+      const floor = dockMinRef.current;
+      const clamped = Math.max(floor, Math.min(Math.max(floor, paneH - 80), next));
       setDockPx(clamped);
     };
     const end = () => {
@@ -3936,7 +6746,13 @@ export function PixelBoard() {
       if (buffersDiffer(source, after) || layer.id === tab.activeLayerId) jobs.push({ kind: "pixel", layer, after });
     }
     if (jobs.length === 0) return;
-    rememberEdit();
+    const cleared = jobs.flatMap((job) => {
+      if (job.kind === "image") return [job.layer.id];
+      const source = job.layer.id === tab.activeLayerId ? pixelsRef.current : job.layer.pixels;
+      if (buffersDiffer(source, job.after)) return [job.layer.id];
+      return [];
+    });
+    rememberEdit(saveIds(cleared));
     for (const job of jobs) {
       if (job.kind === "image") {
         applyPlane(job.layer, commitCanvasDiff(toPlane(job.layer), job.before, job.after, sizeRef.current, heightRef.current));
@@ -3963,21 +6779,871 @@ export function PixelBoard() {
   };
 
   const invertSelectionMask = () => {
+    if (reducePreviewRef.current) return;
     const current = selectionRef.current;
     if (!current) return;
     const next = invertPixelSelection(current, spanRef.current);
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), current);
+    pushHistory(current, { mode: "none" });
     rememberSelection(next);
   };
 
+  const selectAllDrawn = () => {
+    if (pickModeRef.current || reducePreviewRef.current) return;
+    if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || pasteRef.current || floatMoveRef.current) return;
+    const tab = currentTab();
+    if (!tab) return;
+    const layer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!layer) return;
+    const span = { width: sizeRef.current, height: heightRef.current };
+    const transparency = alphaEditRef.current && layer.kind !== "image";
+    const data = transparency ? pixelsRef.current : layer.kind === "image" ? projectImagePlane(toPlane(layer), span.width, span.height) : pixelsRef.current;
+    const next = selectDrawnPixels(data, span, transparency ? "alpha" : "rgba");
+    const prev = selectionRef.current;
+    if (samePixelSelection(prev, next)) return;
+    selectDrag.current = null;
+    setSelecting(false);
+    setLassoDraft(null);
+    pushHistory(prev, { mode: "none" });
+    rememberSelection(next);
+  };
+
+  const penRgb = (): { r: number; g: number; b: number } | null => {
+    if (colorRef.current === "clear") return null;
+    if (isRgbPick(colorRef.current)) return { r: colorRef.current.r, g: colorRef.current.g, b: colorRef.current.b };
+    const cube = PIXEL_PALETTE[colorRef.current];
+    return cube ? { r: cube.r, g: cube.g, b: cube.b } : null;
+  };
+
+  const publishReduced = (palette: ReducedPalette | null, on: boolean) => {
+    const tab = currentTab();
+    reducedRef.current = palette;
+    reducedOnRef.current = on;
+    if (tab) {
+      tab.reduced = palette;
+      tab.reducedOn = on;
+    }
+    if (tab && on) reduceModeIds.current.add(tab.id);
+    else if (tab) reduceModeIds.current.delete(tab.id);
+    setReduced(palette);
+    setReducedOn(on);
+    setReduceMode(on);
+    scheduleSave();
+  };
+
+  const adoptReducedPen = (palette: ReducedPalette | null) => {
+    if (!palette) return;
+    const pen = penRgb();
+    if (pen && palette.slots.some((slot) => slot != null && slot.r === pen.r && slot.g === pen.g && slot.b === pen.b)) return;
+    const first = palette.slots.find((slot) => slot != null);
+    if (!first) return;
+    chooseColor(paletteIndex(first) ?? first);
+  };
+
+  const reduceBlocked = () => !readyRef.current || askRef.current != null || warpRef.current != null || canvasRef.current != null || trimRef.current != null || pasteRef.current != null || floatMoveRef.current != null;
+
+  const dropReducePreview = () => {
+    const had = reducePreviewRef.current != null;
+    reducePreviewRef.current = null;
+    setReducePreview(null);
+    setReduceConfirm(null);
+    return had;
+  };
+
+  const cancelReducePreview = () => {
+    if (!dropReducePreview()) return;
+    setRecolorIndex(null);
+    setReduceMenu(null);
+    paint();
+  };
+
+  const captureReduceSource = (): ReducePreviewLayer[] | null => {
+    const tab = currentTab();
+    if (!tab) return null;
+    const need = sizeRef.current * heightRef.current * 4;
+    const source: ReducePreviewLayer[] = [];
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const live = layer.id === tab.activeLayerId || layer.pixels === pixelsRef.current;
+      if (live) {
+        layer.pixels = pixelsRef.current;
+        tab.pixels = pixelsRef.current;
+      }
+      const pixels = live ? pixelsRef.current : layer.pixels;
+      if (pixels.length !== need) return null;
+      source.push({
+        id: layer.id,
+        pixels: new Uint8ClampedArray(pixels),
+        rest: cloneRest(layer.rest),
+      });
+    }
+    return source;
+  };
+
+  const reduceHueChoice = (): { r: number; g: number; b: number } | null => {
+    if (!reduceHueOnRef.current) return null;
+    const key = reduceHuePreviewKeyRef.current ?? reduceHueKeyRef.current;
+    const found = REDUCE_HUE_COLORS.find((color) => reduceHueKey(color) === key);
+    return found ? { r: found.r, g: found.g, b: found.b } : null;
+  };
+
+  const refreshReduceDialog = () => {
+    const existing = reduceDialogRef.current;
+    if (!existing) return;
+    const next = previewFromSource(existing.count, existing.source);
+    if (!next) return;
+    reduceDialogRef.current = next;
+    setReduceDialog((current) => (current ? { count: current.count, nonce: current.nonce + 1, palette: cloneReducedPalette(next.palette) ?? next.palette } : current));
+  };
+
+  const setReduceHueTune = (on: boolean, key = reduceHueKeyRef.current) => {
+    reduceHuePreviewKeyRef.current = null;
+    reduceHueDragRef.current = null;
+    reduceHueOnRef.current = on;
+    reduceHueKeyRef.current = key;
+    setReduceHueOn(on);
+    setReduceHuePick(key);
+    setReduceHueLive(null);
+    if (!on) setReduceHueOpen(false);
+    refreshReduceDialog();
+  };
+
+  const previewHueDrag = (key: string | null) => {
+    if (reduceHuePreviewKeyRef.current === key) return;
+    reduceHuePreviewKeyRef.current = key;
+    setReduceHueLive(key);
+    refreshReduceDialog();
+  };
+
+  const endHueDrag = (event: ReactPointerEvent<HTMLDivElement>, commit: boolean) => {
+    const drag = reduceHueDragRef.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    const key = commit ? hueChipAt(event.clientX, event.clientY) : null;
+    reduceHueDragRef.current = null;
+    reduceHuePreviewKeyRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (key) {
+      setReduceHueTune(true, key);
+      setReduceHueOpen(false);
+      return;
+    }
+    setReduceHueLive(null);
+    refreshReduceDialog();
+  };
+
+  const setReduceValueTune = (on: boolean) => {
+    const count = reduceDialogRef.current?.count;
+    if (on && (count === 4 || count === 8)) return;
+    reduceValueOnRef.current = on;
+    setReduceValueOn(on);
+    refreshReduceDialog();
+  };
+
+  const setReduceDitherTune = (on: boolean) => {
+    reduceDitherOnRef.current = on;
+    setReduceDitherOn(on);
+    refreshReduceDialog();
+  };
+
+  const setReduceDitherStrengthTune = (value: number) => {
+    const next = Math.min(100, Math.max(0, Math.round(value)));
+    reduceDitherStrengthRef.current = next;
+    setReduceDitherStrength(next);
+    if (reduceDitherOnRef.current) refreshReduceDialog();
+  };
+
+  const setReduceGrade = (which: "brightness" | "contrast", value: number) => {
+    const next = Math.min(100, Math.max(-100, Math.round(value)));
+    if (which === "brightness") {
+      reduceBrightnessRef.current = next;
+      setReduceBrightness(next);
+    } else {
+      reduceContrastRef.current = next;
+      setReduceContrast(next);
+    }
+    refreshReduceDialog();
+  };
+
+  const resetReduceGrade = () => {
+    reduceBrightnessRef.current = 0;
+    reduceContrastRef.current = 0;
+    setReduceBrightness(0);
+    setReduceContrast(0);
+    refreshReduceDialog();
+  };
+
+  const setReduceEdgeTune = (on: boolean) => {
+    reduceEdgeOnRef.current = on;
+    setReduceEdgeOn(on);
+    refreshReduceDialog();
+  };
+
+  const setReduceEdgeStrengthTune = (value: number) => {
+    const next = Math.min(100, Math.max(0, Math.round(value)));
+    reduceEdgeStrengthRef.current = next;
+    setReduceEdgeStrength(next);
+    if (reduceEdgeOnRef.current) refreshReduceDialog();
+  };
+
+  const previewFromSource = (count: ReducedCount, source: readonly ReducePreviewLayer[]): ReducePreview | null => {
+    const tab = currentTab();
+    if (!tab) return null;
+    const view: ReducePreviewLayer[] = source.map((layer) => ({
+      id: layer.id,
+      pixels: new Uint8ClampedArray(layer.pixels),
+      rest: cloneRest(layer.rest),
+    }));
+    const buffers: Uint8ClampedArray[] = [];
+    for (const layer of view) {
+      buffers.push(layer.pixels);
+      if (layer.rest) buffers.push(layer.rest.pixels);
+    }
+    const brightness = reduceBrightnessRef.current;
+    const contrast = reduceContrastRef.current;
+    if (brightness !== 0 || contrast !== 0) {
+      for (const buffer of buffers) gradeReducePixels(buffer, brightness, contrast);
+    }
+    const edgeOn = reduceEdgeOnRef.current && reduceEdgeStrengthRef.current > 0;
+    const graded: Uint8ClampedArray[] = [];
+    if (edgeOn) {
+      for (const layer of view) {
+        graded.push(new Uint8ClampedArray(layer.pixels));
+        if (layer.rest) graded.push(new Uint8ClampedArray(layer.rest.pixels));
+      }
+    }
+    const palette = planReducedImage(buffers, count, { hue: reduceHueChoice(), value: reduceValueOnRef.current });
+    if (reduceDitherOnRef.current) {
+      const width = sizeRef.current;
+      const height = heightRef.current;
+      for (const layer of view) {
+        applyCheckerDither(layer.pixels, width, height, palette, 0, 0, reduceDitherStrengthRef.current);
+        if (layer.rest) applyCheckerDither(layer.rest.pixels, layer.rest.width, layer.rest.height, palette, layer.rest.x, layer.rest.y, reduceDitherStrengthRef.current);
+      }
+    } else {
+      applyReducedImage(buffers, palette);
+    }
+    if (edgeOn) {
+      const width = sizeRef.current;
+      const height = heightRef.current;
+      let gradedIndex = 0;
+      for (const layer of view) {
+        const layerSource = graded[gradedIndex];
+        gradedIndex += 1;
+        if (layerSource) applyEdgePreserve(layer.pixels, layerSource, width, height, palette, reduceEdgeStrengthRef.current);
+        if (!layer.rest) continue;
+        const restSource = graded[gradedIndex];
+        gradedIndex += 1;
+        if (restSource) applyEdgePreserve(layer.rest.pixels, restSource, layer.rest.width, layer.rest.height, palette, reduceEdgeStrengthRef.current);
+      }
+    }
+    return { tabId: tab.id, count, palette, source: source.map((layer) => ({ id: layer.id, pixels: layer.pixels, rest: layer.rest })), view };
+  };
+
+  const showReducePreview = (count: ReducedCount) => {
+    if (reduceBlocked() || pickModeRef.current) return;
+    abandonEllipse(false);
+    const existing = reducePreviewRef.current;
+    const sameTab = existing != null && existing.tabId === activeIdRef.current;
+    if (sameTab && existing.count === count) return;
+    const source = sameTab ? existing.source : captureReduceSource();
+    if (!source) return;
+    const next = previewFromSource(count, source);
+    if (!next) return;
+    reducePreviewRef.current = next;
+    setReducePreview({ count: next.count, palette: cloneReducedPalette(next.palette) ?? next.palette });
+    setReduceCount(count);
+    setRecolorIndex(null);
+    setReduceMenu(null);
+    setReduceConfirm(null);
+    paint();
+  };
+
+  const commitReducePreview = () => {
+    const preview = reducePreviewRef.current;
+    if (!preview || reduceBlocked() || pickModeRef.current || preview.tabId !== activeIdRef.current) return;
+    const tab = currentTab();
+    if (!tab) return;
+    const need = sizeRef.current * heightRef.current * 4;
+    if (preview.view.some((layer) => layer.pixels.length !== need)) {
+      cancelReducePreview();
+      return;
+    }
+    setReduceConfirm(null);
+    setRecolorIndex(null);
+    setReduceMenu(null);
+    const changedIds: string[] = [];
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const view = preview.view.find((entry) => entry.id === layer.id);
+      if (!view) continue;
+      const live = layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+      const restDiffers =
+        Boolean(layer.rest) !== Boolean(view.rest) ||
+        (layer.rest != null &&
+          view.rest != null &&
+          (layer.rest.x !== view.rest.x ||
+            layer.rest.y !== view.rest.y ||
+            layer.rest.width !== view.rest.width ||
+            layer.rest.height !== view.rest.height ||
+            buffersDiffer(layer.rest.pixels, view.rest.pixels)));
+      if (buffersDiffer(live, view.pixels) || restDiffers) changedIds.push(layer.id);
+    }
+    pushHistory(selectionRef.current, saveIds(changedIds), undefined, {
+      reduceMode: reduceModeIds.current.has(tab.id),
+      palettePick: palettePickRef.current,
+    });
+    const byId = new Map(preview.view.map((layer) => [layer.id, layer]));
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const view = byId.get(layer.id);
+      if (!view) continue;
+      const nextPixels = new Uint8ClampedArray(view.pixels);
+      const live = layer.pixels === pixelsRef.current || layer.id === tab.activeLayerId;
+      layer.pixels = nextPixels;
+      if (live) {
+        pixelsRef.current = nextPixels;
+        tab.pixels = nextPixels;
+      }
+      layer.rest = cloneRest(view.rest);
+      layer.png = "";
+      layer.restPng = "";
+    }
+    tab.pngDirty = true;
+    const palette = cloneReducedPalette(preview.palette) ?? preview.palette;
+    reducePreviewRef.current = null;
+    setReducePreview(null);
+    publishReduced(palette, true);
+    const initial = cloneReducedPalette(palette);
+    tab.reducedInitial = initial;
+    setReducedInitial(initial);
+    adoptReducedPen(palette);
+    setReduceCount(palette.count);
+    reduceModeIds.current.add(tab.id);
+    setReduceMode(true);
+    if (extractedRef.current) refreshUsed();
+    paint();
+  };
+
+  const requestCommitReduce = () => {
+    const preview = reducePreviewRef.current;
+    if (!preview || reduceBlocked() || pickModeRef.current) return;
+    const current = reducedRef.current;
+    if (current && reducedCustomized(current)) {
+      setReduceConfirm(preview.count);
+      return;
+    }
+    commitReducePreview();
+  };
+
+  const dialogComposite = (preview: ReducePreview) => {
+    const tab = currentTab();
+    if (!tab || preview.tabId !== tab.id) return null;
+    const byId = new Map(preview.view.map((layer) => [layer.id, layer.pixels]));
+    return compositePixelLayers(
+      tab.layers.map((layer) => ({
+        id: layer.id,
+        visible: layer.visible,
+        opacity: layer.opacity,
+        kind: layer.kind,
+        x: layer.x,
+        y: layer.y,
+        imgW: layer.imgW,
+        imgH: layer.imgH,
+        pixels: byId.get(layer.id) ?? layer.pixels,
+      })),
+      sizeRef.current,
+      heightRef.current,
+      null,
+      { guides: true },
+    );
+  };
+
+  const paintReduceDialog = (preview: ReducePreview) => {
+    const canvas = reduceDialogCanvas.current;
+    const pixels = dialogComposite(preview);
+    if (!canvas || !pixels) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    const max = 256;
+    const scale = Math.max(1, Math.floor(Math.min(max / Math.max(1, width), max / Math.max(1, height))));
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext("2d");
+    const source = document.createElement("canvas");
+    source.width = width;
+    source.height = height;
+    const sourceCtx = source.getContext("2d");
+    if (!ctx || !sourceCtx) return;
+    sourceCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  };
+
+  const openReduceDialog = () => {
+    if (reduceBlocked() || pickModeRef.current || reducePreviewRef.current) return;
+    reduceHueOnRef.current = false;
+    reduceValueOnRef.current = false;
+    reduceDitherOnRef.current = false;
+    reduceDitherStrengthRef.current = 100;
+    reduceBrightnessRef.current = 0;
+    reduceContrastRef.current = 0;
+    reduceEdgeOnRef.current = false;
+    reduceEdgeStrengthRef.current = 100;
+    setReduceHueOn(false);
+    setReduceHueOpen(false);
+    setReduceValueOn(false);
+    setReduceDitherOn(false);
+    setReduceDitherStrength(100);
+    setReduceBrightness(0);
+    setReduceContrast(0);
+    setReduceEdgeOn(false);
+    setReduceEdgeStrength(100);
+    const count: ReducedCount = reduceMode ? 16 : (reducedRef.current?.count ?? reduceCount);
+    const source = captureReduceSource();
+    if (!source) return;
+    const next = previewFromSource(count, source);
+    if (!next) return;
+    reduceDialogRef.current = next;
+    setReduceDialog({ count, nonce: 1, palette: cloneReducedPalette(next.palette) ?? next.palette });
+  };
+
+  const chooseReduceCount = (count: ReducedCount) => {
+    const existing = reduceDialogRef.current;
+    if (!existing || existing.count === count) return;
+    const wasOn = reduceValueOnRef.current;
+    if ((count === 4 || count === 8) && wasOn) reduceValueOnRef.current = false;
+    const next = previewFromSource(count, existing.source);
+    if (!next) {
+      reduceValueOnRef.current = wasOn;
+      return;
+    }
+    if ((count === 4 || count === 8) && wasOn) setReduceValueOn(false);
+    reduceDialogRef.current = next;
+    setReduceCount(count);
+    setReduceDialog((current) => ({ count, nonce: (current?.nonce ?? 0) + 1, palette: cloneReducedPalette(next.palette) ?? next.palette }));
+  };
+
+  const closeReduceDialog = () => {
+    reduceHueDragRef.current = null;
+    reduceHuePreviewKeyRef.current = null;
+    reduceDitherOnRef.current = false;
+    reduceDitherStrengthRef.current = 100;
+    reduceBrightnessRef.current = 0;
+    reduceContrastRef.current = 0;
+    reduceEdgeOnRef.current = false;
+    reduceEdgeStrengthRef.current = 100;
+    reduceDialogRef.current = null;
+    setReduceDialog(null);
+    setReduceConfirm(null);
+    setReduceHueLive(null);
+    setReduceHueOpen(false);
+  };
+
+  const commitReduceDialog = () => {
+    const preview = reduceDialogRef.current;
+    if (!preview || reduceBlocked() || pickModeRef.current) return;
+    reducePreviewRef.current = preview;
+    reduceDialogRef.current = null;
+    reduceBrightnessRef.current = 0;
+    reduceContrastRef.current = 0;
+    reduceEdgeOnRef.current = false;
+    reduceEdgeStrengthRef.current = 100;
+    setReduceBrightness(0);
+    setReduceContrast(0);
+    setReduceEdgeOn(false);
+    setReduceEdgeStrength(100);
+    setReduceDialog(null);
+    commitReducePreview();
+  };
+
+  const requestReduceDialog = () => {
+    const preview = reduceDialogRef.current;
+    if (!preview || reduceBlocked() || pickModeRef.current) return;
+    const current = reducedRef.current;
+    if (current && reducedCustomized(current)) {
+      setReduceConfirm(preview.count);
+      return;
+    }
+    commitReduceDialog();
+  };
+
+  useLayoutEffect(() => {
+    const preview = reduceDialogRef.current;
+    if (!reduceDialog || !preview) return;
+    paintReduceDialog(preview);
+  }, [reduceDialog]);
+
+  const setPaletteMode = (on: boolean) => {
+    setRecolorIndex(null);
+    setReduceMenu(null);
+    if (!on) {
+      const hadPreview = dropReducePreview();
+      if (!hadPreview && !reducedOnRef.current) return;
+      publishReduced(reducedRef.current, false);
+      if (hadPreview) paint();
+      return;
+    }
+    if (reducedOnRef.current) return;
+    publishReduced(reducedRef.current, true);
+    if (reducedRef.current) adoptReducedPen(reducedRef.current);
+  };
+
+  const leaveReduceMode = () => {
+    const id = activeIdRef.current;
+    const inMode = id != null && reduceModeIds.current.has(id);
+    if (inMode || reducedOnRef.current || reducePreviewRef.current) {
+      pushHistory(selectionRef.current, { mode: "none" }, undefined, {
+        reduceMode: inMode,
+        palettePick: palettePickRef.current,
+      });
+    }
+    if (id) reduceModeIds.current.delete(id);
+    setReduceMode(false);
+    setReduceModeAsk(false);
+    setPalettePick("normal");
+    palettePickRef.current = "normal";
+    if (reducedOnRef.current || reducePreviewRef.current) setPaletteMode(false);
+  };
+
+  const commitReducedColor = (index: number, rgb: { r: number; g: number; b: number }) => {
+    const palette = reducedRef.current;
+    if (!palette || reduceBlocked() || reducePreviewRef.current || index < 0 || index >= palette.slots.length) return;
+    const current = palette.slots[index] ?? null;
+    if (current && current.r === rgb.r && current.g === rgb.g && current.b === rgb.b) {
+      setRecolorIndex(null);
+      return;
+    }
+    if (palette.slots.some((slot, slotIndex) => slotIndex !== index && slot != null && slot.r === rgb.r && slot.g === rgb.g && slot.b === rgb.b)) {
+      notify("その色はすでに減色パレットにあります。");
+      return;
+    }
+    const tab = currentTab();
+    if (!tab) return;
+    const pen = penRgb();
+    pushHistory(selectionRef.current, saveIds(current ? pixelLayerIdsTouching((data) => bufferHasExactRgb(data, current)) : []));
+    if (current) {
+      for (const layer of tab.layers) {
+        const live = layer.kind !== "image" && (layer.id === tab.activeLayerId || layer.pixels === pixelsRef.current);
+        const pixels = live ? pixelsRef.current : layer.pixels;
+        const painted = replaceExactRgb(pixels, current, rgb);
+        const restPainted = layer.kind !== "image" && layer.rest ? replaceExactRgb(layer.rest.pixels, current, rgb) : 0;
+        if (painted === 0 && restPainted === 0) continue;
+        if (live) {
+          layer.pixels = pixelsRef.current;
+          tab.pixels = pixelsRef.current;
+        }
+        if (painted > 0) layer.png = "";
+        if (restPainted > 0) layer.restPng = "";
+        tab.pngDirty = true;
+      }
+    }
+    const slots = palette.slots.map((slot, slotIndex) => (slotIndex === index ? { r: rgb.r, g: rgb.g, b: rgb.b } : slot ? { ...slot } : null));
+    publishReduced({ count: palette.count, slots, generated: palette.generated.map((slot) => (slot ? { ...slot } : null)) }, true);
+    if (current && pen && pen.r === current.r && pen.g === current.g && pen.b === current.b) chooseColor(paletteIndex(rgb) ?? rgb);
+    if (extractedRef.current) refreshUsed();
+    paint();
+    setRecolorIndex(null);
+    setReduceMenu(null);
+  };
+
+  const recolorSwaps = (slots: ReducedSlot[]) => {
+    const palette = reducedRef.current;
+    const swaps = new Map<number, { r: number; g: number; b: number }>();
+    if (!palette) return swaps;
+    palette.slots.forEach((slot, index) => {
+      const next = slots[index];
+      if (!slot || !next) return;
+      if (slot.r === next.r && slot.g === next.g && slot.b === next.b) return;
+      swaps.set(((slot.r & 255) << 16) | ((slot.g & 255) << 8) | (slot.b & 255), next);
+    });
+    return swaps;
+  };
+
+  const paintRecolor = (slots: ReducedSlot[]) => {
+    const snap = recolorSnapRef.current;
+    const tab = currentTab();
+    if (!snap || !tab) return;
+    const swaps = recolorSwaps(slots);
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const saved = snap.find((entry) => entry.id === layer.id);
+      if (!saved) continue;
+      const live = layer.id === tab.activeLayerId || layer.pixels === pixelsRef.current;
+      const pixels = live ? pixelsRef.current : layer.pixels;
+      restoreRemappedRgb(pixels, saved.pixels, swaps);
+      if (live) {
+        layer.pixels = pixelsRef.current;
+        tab.pixels = pixelsRef.current;
+      }
+      if (layer.rest && saved.rest) restoreRemappedRgb(layer.rest.pixels, saved.rest, swaps);
+    }
+    paint();
+    paintRecolorPreview();
+  };
+
+  const paintRecolorPreview = () => {
+    const canvas = recolorPreviewRef.current;
+    if (!canvas || !recolorDraftRef.current) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    const pixels = stackView();
+    if (width < 1 || height < 1 || pixels.length !== width * height * 4) return;
+    const scale = Math.max(1, Math.floor(Math.min(256 / width, 256 / height)));
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    const ctx = canvas.getContext("2d");
+    const source = document.createElement("canvas");
+    source.width = width;
+    source.height = height;
+    const sourceCtx = source.getContext("2d");
+    if (!ctx || !sourceCtx) return;
+    sourceCtx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  };
+
+  const beginRecolor = (index: number) => {
+    const palette = reducedRef.current;
+    const tab = currentTab();
+    if (!palette || !tab || reduceBlocked() || reducePreviewRef.current || pickModeRef.current) return;
+    if (index < 0 || index >= palette.slots.length) return;
+    const snap = tab.layers.flatMap((layer) => {
+      if (layer.kind === "image") return [];
+      const live = layer.id === tab.activeLayerId || layer.pixels === pixelsRef.current;
+      return [{
+        id: layer.id,
+        pixels: new Uint8ClampedArray(live ? pixelsRef.current : layer.pixels),
+        rest: layer.rest ? new Uint8ClampedArray(layer.rest.pixels) : null,
+      }];
+    });
+    const draft = {
+      index,
+      pick: "normal" as const,
+      light: 0,
+      slots: palette.slots.map((slot) => (slot ? { r: slot.r, g: slot.g, b: slot.b } : null)),
+    };
+    recolorSnapRef.current = snap;
+    recolorDraftRef.current = draft;
+    const trail = emptyRecolorTrail(draft.slots);
+    recolorOriginRef.current = trail.slots;
+    recolorTrailRef.current = trail;
+    setRecolorTrail(trail);
+    setRecolorDraft(draft);
+    setRecolorIndex(null);
+    setReduceMenu(null);
+  };
+
+  const cancelRecolor = () => {
+    if (!recolorDraftRef.current) return;
+    const palette = reducedRef.current;
+    if (palette) paintRecolor(palette.slots);
+    recolorSnapRef.current = null;
+    recolorDraftRef.current = null;
+    recolorOriginRef.current = [];
+    const trail = emptyRecolorTrail([]);
+    recolorTrailRef.current = trail;
+    setRecolorTrail(trail);
+    setRecolorDraft(null);
+  };
+  cancelRecolorRef.current = cancelRecolor;
+
+  const previewRecolor = (rgb: { r: number; g: number; b: number }) => {
+    const draft = recolorDraftRef.current;
+    if (!draft) return;
+    const current = draft.slots[draft.index] ?? null;
+    if (current && current.r === rgb.r && current.g === rgb.g && current.b === rgb.b) return;
+    if (draft.slots.some((slot, index) => index !== draft.index && slot != null && slot.r === rgb.r && slot.g === rgb.g && slot.b === rgb.b)) {
+      notify("その色はすでに減色パレットにあります。");
+      return;
+    }
+    const slots = draft.slots.map((slot, index) => (index === draft.index ? { r: rgb.r, g: rgb.g, b: rgb.b } : slot ? { ...slot } : null));
+    const trail = noteRecolorTrail(recolorTrailRef.current, slots);
+    recolorTrailRef.current = trail;
+    setRecolorTrail(trail);
+    const next = { ...draft, slots: trail.slots };
+    recolorDraftRef.current = next;
+    setRecolorDraft(next);
+    paintRecolor(trail.slots);
+  };
+
+  const showRecolorTrail = (trail: RecolorTrail) => {
+    const draft = recolorDraftRef.current;
+    if (!draft) return;
+    recolorTrailRef.current = trail;
+    setRecolorTrail(trail);
+    const next = { ...draft, slots: trail.slots.map((slot) => (slot ? { ...slot } : null)) };
+    recolorDraftRef.current = next;
+    setRecolorDraft(next);
+    paintRecolor(next.slots);
+  };
+
+  const undoRecolorDraft = () => {
+    const trail = undoRecolorTrail(recolorTrailRef.current);
+    if (trail === recolorTrailRef.current) return;
+    showRecolorTrail(trail);
+  };
+
+  const redoRecolorDraft = () => {
+    const trail = redoRecolorTrail(recolorTrailRef.current);
+    if (trail === recolorTrailRef.current) return;
+    showRecolorTrail(trail);
+  };
+
+  const resetRecolorDraft = () => {
+    const origin = recolorOriginRef.current;
+    const draft = recolorDraftRef.current;
+    if (!draft || origin.length === 0) return;
+    if (draft.slots.every((slot, index) => sameReducedSlot(slot, origin[index] ?? null))) return;
+    showRecolorTrail(resetRecolorTrail(origin));
+  };
+
+  const commitRecolor = () => {
+    const draft = recolorDraftRef.current;
+    const palette = reducedRef.current;
+    const tab = currentTab();
+    if (!draft || !palette || !tab) return;
+    const changed = draft.slots.some((slot, index) => {
+      const base = palette.slots[index] ?? null;
+      if (!slot && !base) return false;
+      if (!slot || !base) return true;
+      return slot.r !== base.r || slot.g !== base.g || slot.b !== base.b;
+    });
+    if (!changed) {
+      cancelRecolor();
+      return;
+    }
+    paintRecolor(palette.slots);
+    pushHistory(selectionRef.current, saveIds(pixelLayerIdsTouching((data) => bufferHasSwap(data, recolorSwaps(draft.slots)))));
+    paintRecolor(draft.slots);
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      layer.png = "";
+      if (layer.rest) layer.restPng = "";
+    }
+    tab.pngDirty = true;
+    const pen = penRgb();
+    publishReduced({
+      count: palette.count,
+      slots: draft.slots.map((slot) => (slot ? { r: slot.r, g: slot.g, b: slot.b } : null)),
+      generated: palette.generated.map((slot) => (slot ? { ...slot } : null)),
+    }, true);
+    if (pen) {
+      const index = palette.slots.findIndex((slot) => slot != null && slot.r === pen.r && slot.g === pen.g && slot.b === pen.b);
+      const next = index >= 0 ? draft.slots[index] : null;
+      if (next && (next.r !== pen.r || next.g !== pen.g || next.b !== pen.b)) chooseColor(paletteIndex(next) ?? next);
+    }
+    if (extractedRef.current) refreshUsed();
+    paint();
+    recolorSnapRef.current = null;
+    recolorDraftRef.current = null;
+    recolorOriginRef.current = [];
+    const trail = emptyRecolorTrail([]);
+    recolorTrailRef.current = trail;
+    setRecolorTrail(trail);
+    setRecolorDraft(null);
+  };
+
+  const editReducedPalette = () => {
+    const palette = reducedRef.current;
+    if (!palette) return;
+    const pen = penRgb();
+    const match = pen ? palette.slots.findIndex((slot) => slot != null && slot.r === pen.r && slot.g === pen.g && slot.b === pen.b) : -1;
+    beginRecolor(match >= 0 ? match : 0);
+  };
+
+  const rememberPaletteBank = (next: PaletteBank) => {
+    paletteBankRef.current = next;
+    setPaletteBank(next);
+    const job = pixelTail.catch(() => undefined).then(() => writeKv(PIXEL_PALETTE_BANK_KEY, encodePaletteBank(next)));
+    pixelTail = job.then(
+      () => undefined,
+      () => undefined,
+    );
+  };
+
+  const storeSavedPalette = (slotIndex: number) => {
+    const palette = reducedRef.current;
+    if (!palette || slotIndex < 0 || slotIndex >= 5) return;
+    rememberPaletteBank(putPaletteBank(paletteBankRef.current, palette.count, slotIndex, palette.slots));
+    setBankOverwrite(null);
+    setBankOpen(false);
+  };
+
+  const askSavePalette = (slotIndex: number) => {
+    const palette = reducedRef.current;
+    if (!palette) return;
+    const existing = paletteBankRef.current[palette.count]?.[slotIndex];
+    if (existing) {
+      setBankOverwrite(slotIndex);
+      return;
+    }
+    storeSavedPalette(slotIndex);
+  };
+
+  const applyPaletteSlots = (saved: readonly ReducedSlot[]) => {
+    const palette = reducedRef.current;
+    const tab = currentTab();
+    if (!palette || !tab || reduceBlocked() || reducePreviewRef.current || recolorDraftRef.current || pickModeRef.current) return;
+    if (saved.length !== palette.slots.length) return;
+    if (saved.every((slot, index) => sameReducedSlot(slot, palette.slots[index] ?? null))) return;
+    const swaps = paletteSlotSwaps(palette.slots, saved);
+    pushHistory(selectionRef.current, saveIds(pixelLayerIdsTouching((data) => bufferHasSwap(data, swaps))));
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") continue;
+      const live = layer.id === tab.activeLayerId || layer.pixels === pixelsRef.current;
+      const pixels = live ? pixelsRef.current : layer.pixels;
+      const painted = applyRgbSwaps(pixels, swaps);
+      const restPainted = layer.rest ? applyRgbSwaps(layer.rest.pixels, swaps) : 0;
+      if (live) {
+        layer.pixels = pixelsRef.current;
+        tab.pixels = pixelsRef.current;
+      }
+      if (painted > 0) layer.png = "";
+      if (restPainted > 0) layer.restPng = "";
+      if (painted > 0 || restPainted > 0) tab.pngDirty = true;
+    }
+    const pen = penRgb();
+    publishReduced({
+      count: palette.count,
+      slots: saved.map((slot) => (slot ? { r: slot.r, g: slot.g, b: slot.b } : null)),
+      generated: palette.generated.map((slot) => (slot ? { ...slot } : null)),
+      ...(palette.value ? { value: true } : {}),
+    }, true);
+    if (pen) {
+      const key = ((pen.r & 255) << 16) | ((pen.g & 255) << 8) | (pen.b & 255);
+      const next = swaps.get(key);
+      if (next) chooseColor(paletteIndex(next) ?? next);
+    }
+    if (extractedRef.current) refreshUsed();
+    paint();
+  };
+
+  const applySavedPalette = (slotIndex: number) => {
+    const palette = reducedRef.current;
+    if (!palette) return;
+    const saved = paletteBankRef.current[palette.count]?.[slotIndex];
+    if (!saved) return;
+    applyPaletteSlots(saved);
+  };
+
+  const applyInitialPalette = () => {
+    const palette = reducedRef.current;
+    const initial = currentTab()?.reducedInitial ?? null;
+    if (!initial || !initialPaletteReady(palette, initial)) return;
+    applyPaletteSlots(initial.slots);
+  };
+
   const deleteSelectionMask = () => {
+    if (reducePreviewRef.current) return;
     const current = selectionRef.current;
     if (!current) return;
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), current);
+    pushHistory(current, { mode: "none" });
     rememberSelection(null);
   };
 
   const runSelection = (action: "clear" | "fill") => {
+    if (reducePreviewRef.current) return;
     const rect = selectionRef.current;
     if (!rect) return;
     if (denyHidden()) return;
@@ -3985,15 +7651,20 @@ export function PixelBoard() {
       clearTargetsSelection(rect);
       return;
     }
+    const color = alphaEditRef.current ? null : paintColor();
+    if (!alphaEditRef.current && !color) return;
     if (activeImage()) {
       editImageView((data) => {
-        fillSelection(data, spanRef.current, rect, activeColor(), "rgba");
+        fillSelection(data, spanRef.current, rect, color ?? activeColor(), "rgba");
       });
       return;
     }
-    rememberEdit();
+    const paintedId = currentTab()?.activeLayerId;
+    const before = new Uint8ClampedArray(pixelsRef.current);
     if (alphaEditRef.current) fillSelection(pixelsRef.current, spanRef.current, rect, { r: 0, g: 0, b: 0, a: alphaByte(alphaStepRef.current) }, "alpha");
-    else fillSelection(pixelsRef.current, spanRef.current, rect, activeColor(), "rgba");
+    else if (color) fillSelection(pixelsRef.current, spanRef.current, rect, color, "rgba");
+    if (paintedId) pushPixelChange(paintedId, before, pixelsRef.current);
+    else if ((countChangedPixels(before, pixelsRef.current) ?? 1) > 0) pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
     const partial = hasPartialAlpha(pixelsRef.current);
     if (alphaEditRef.current && partial) noteAlpha();
     alphaUsedRef.current = partial;
@@ -4013,8 +7684,36 @@ export function PixelBoard() {
     scheduleSave();
   };
 
+  const mirrorWarp = (axis: "x" | "y") => {
+    const current = warpRef.current;
+    if (!current) return;
+    publishWarp({
+      ...current,
+      degrees: -current.degrees,
+      clip: flipPixelClip(current.clip, axis),
+      peers: current.peers.map((peer) => ({ ...peer, clip: flipPixelClip(peer.clip, axis) })),
+    });
+  };
+
   const flipHorizontal = () => {
-    if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || floatMoveRef.current?.mode === "menu") return;
+    if (reducePreviewRef.current) return;
+    if (warpRef.current) {
+      mirrorWarp("x");
+      return;
+    }
+    if (selectionRef.current && !floatMoveRef.current && !pasteRef.current && !canvasRef.current && !trimRef.current && !askRef.current && readyRef.current) {
+      if (denyHidden()) return;
+      abandonEllipse(true);
+      symmetryDrag.current = null;
+      setSymmetryDraft(null);
+      beginWarp();
+      if (warpRef.current) {
+        setTool("warp");
+        mirrorWarp("x");
+      }
+      return;
+    }
+    if (!readyRef.current || askRef.current || canvasRef.current || trimRef.current || floatMoveRef.current?.mode === "menu") return;
     if (floatMoveRef.current) confirmFloat();
     if (denyHidden()) return;
     const selectionNow = selectionRef.current;
@@ -4023,72 +7722,146 @@ export function PixelBoard() {
     abandonEllipse(true);
     const widthNow = sizeRef.current;
     const heightNow = heightRef.current;
-    const span = spanRef.current;
-    type FlipJob =
-      | { kind: "canvas"; layer: PixelLayer; before: Uint8ClampedArray; after: Uint8ClampedArray; image: boolean }
-      | { kind: "plane"; layer: PixelLayer; placed: { pixels: Uint8ClampedArray; rest: ImagePlane | null } }
-      | { kind: "imagePlane"; layer: PixelLayer; pixels: Uint8ClampedArray };
-    const jobs: FlipJob[] = [];
-    for (const layer of editTargets()) {
-      if (selectionNow) {
-        const image = layer.kind === "image";
-        const source = image ? projectImagePlane(toPlane(layer), widthNow, heightNow) : layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
-        const after = new Uint8ClampedArray(source);
-        if (!flipSelectionHorizontal(after, span, selectionNow) || !buffersDiffer(source, after)) continue;
-        jobs.push({ kind: "canvas", layer, before: image ? source : after, after, image });
-      } else if (layer.kind === "image") {
-        if (layer.imgW < 1 || layer.imgH < 1 || layer.pixels.length < layer.imgW * layer.imgH * 4) continue;
-        const trial = new Uint8ClampedArray(layer.pixels);
-        if (!flipSelectionHorizontal(trial, { width: layer.imgW, height: layer.imgH }, null)) continue;
-        jobs.push({ kind: "imagePlane", layer, pixels: trial });
-      } else {
-        const source = layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
-        const plane = pixelLayerPlane(source, widthNow, heightNow, layer.rest);
-        if (!flipSelectionHorizontal(plane.pixels, { width: plane.width, height: plane.height }, null)) continue;
-        jobs.push({ kind: "plane", layer, placed: shiftContentPlane(plane, 0, 0, widthNow, heightNow) });
+    const mirrorSelection = (selection: PixelSelection): PixelSelection => {
+      if (selection.kind === "rect") {
+        const rect = selection.rect;
+        return { kind: "rect", rect: { x: widthNow - rect.x - rect.w, y: rect.y, w: rect.w, h: rect.h } };
       }
-    }
-    if (jobs.length > 0) {
-      rememberEdit();
-      for (const job of jobs) {
-        if (job.kind === "canvas") {
-          if (job.image) applyPlane(job.layer, commitCanvasDiff(toPlane(job.layer), job.before, job.after, widthNow, heightNow));
-          else {
-            job.layer.pixels = job.after;
-            job.layer.png = "";
-            if (job.layer.id === tab.activeLayerId) {
-              pixelsRef.current = job.after;
-              tab.pixels = job.after;
-            }
-          }
-        } else if (job.kind === "imagePlane") {
-          job.layer.pixels = job.pixels;
-          job.layer.png = "";
-        } else {
-          job.layer.pixels = job.placed.pixels;
-          job.layer.rest = job.placed.rest;
-          job.layer.restPng = "";
-          job.layer.png = "";
-          if (job.layer.id === tab.activeLayerId) {
-            pixelsRef.current = job.placed.pixels;
-            tab.pixels = job.placed.pixels;
-          }
+      const mask = new Uint8Array(widthNow * heightNow);
+      let minX = widthNow;
+      let minY = heightNow;
+      let maxX = -1;
+      let maxY = -1;
+      for (let y = 0; y < heightNow; y += 1) {
+        for (let x = 0; x < widthNow; x += 1) {
+          if (selection.mask[y * widthNow + x] !== 1) continue;
+          const mx = widthNow - 1 - x;
+          mask[y * widthNow + mx] = 1;
+          if (mx < minX) minX = mx;
+          if (y < minY) minY = y;
+          if (mx > maxX) maxX = mx;
+          if (y > maxY) maxY = y;
         }
       }
-      tab.pngDirty = true;
+      if (maxX < minX) return selection;
+      return { kind: "lasso", mask, bounds: { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 } };
+    };
+    type FlipJob =
+      | { kind: "image"; layer: PixelLayer; pixels: Uint8ClampedArray; x: number }
+      | { kind: "pixel"; layer: PixelLayer; pixels: Uint8ClampedArray; rest: ImagePlane | null };
+    const jobs: FlipJob[] = [];
+    for (const layer of tab.layers) {
+      if (layer.kind === "image") {
+        if (layer.imgW < 1 || layer.imgH < 1 || layer.pixels.length < layer.imgW * layer.imgH * 4) continue;
+        const pixels = new Uint8ClampedArray(layer.pixels);
+        flipSelectionHorizontal(pixels, { width: layer.imgW, height: layer.imgH }, null);
+        const x = widthNow - layer.imgW - layer.x;
+        if (x === layer.x && !buffersDiffer(pixels, layer.pixels)) continue;
+        jobs.push({ kind: "image", layer, pixels, x });
+        continue;
+      }
+      const source = layer.id === tab.activeLayerId ? pixelsRef.current : layer.pixels;
+      const plane = pixelLayerPlane(source, widthNow, heightNow, layer.rest);
+      const flipped = new Uint8ClampedArray(plane.pixels);
+      flipSelectionHorizontal(flipped, { width: plane.width, height: plane.height }, null);
+      const placed = shiftContentPlane({ ...plane, x: widthNow - plane.x - plane.width, pixels: flipped }, 0, 0, widthNow, heightNow);
+      const samePixels = !buffersDiffer(placed.pixels, source);
+      const sameRest = (placed.rest == null && layer.rest == null) || (placed.rest != null && layer.rest != null && placed.rest.x === layer.rest.x && placed.rest.y === layer.rest.y && placed.rest.width === layer.rest.width && placed.rest.height === layer.rest.height && !buffersDiffer(placed.rest.pixels, layer.rest.pixels));
+      if (samePixels && sameRest) continue;
+      jobs.push({ kind: "pixel", layer, pixels: placed.pixels, rest: placed.rest });
     }
-    if (selectionNow) rememberSelection(mirrorSelectionHorizontal(selectionNow, span));
-    if (jobs.length === 0 && !selectionNow) return;
+    const nextSelect = selectionNow ? mirrorSelection(selectionNow) : null;
+    const selectMoved = selectionNow != null && nextSelect != null && !samePixelSelection(selectionNow, nextSelect);
+    if (jobs.length === 0 && !selectMoved) return;
+    rememberEdit(saveIds(jobs.map((job) => job.layer.id)));
+    for (const job of jobs) {
+      if (job.kind === "image") {
+        job.layer.pixels = job.pixels;
+        job.layer.x = job.x;
+        job.layer.png = "";
+        continue;
+      }
+      job.layer.pixels = job.pixels;
+      job.layer.rest = job.rest;
+      job.layer.restPng = "";
+      job.layer.png = "";
+      if (job.layer.id === tab.activeLayerId) {
+        pixelsRef.current = job.pixels;
+        tab.pixels = job.pixels;
+      }
+    }
+    if (selectMoved && nextSelect) rememberSelection(nextSelect);
+    tab.pngDirty = true;
     const partial = pixelPartial(tab);
     alphaUsedRef.current = partial;
     tab.alphaUsed = partial;
     setAlphaUsed(partial);
     if (!alphaEditRef.current) refreshUsed();
     paint();
-    if (jobs.length > 0) scheduleSave();
+    scheduleSave();
+  };
+
+  const flipVertical = () => {
+    if (reducePreviewRef.current) return;
+    if (warpRef.current) {
+      mirrorWarp("y");
+      return;
+    }
+    if (selectionRef.current && !floatMoveRef.current && !pasteRef.current && !canvasRef.current && !trimRef.current && !askRef.current && readyRef.current) {
+      if (denyHidden()) return;
+      abandonEllipse(true);
+      symmetryDrag.current = null;
+      setSymmetryDraft(null);
+      beginWarp();
+      if (warpRef.current) {
+        setTool("warp");
+        mirrorWarp("y");
+      }
+      return;
+    }
+    if (!readyRef.current || askRef.current || canvasRef.current || trimRef.current || floatMoveRef.current?.mode === "menu") return;
+    if (floatMoveRef.current) confirmFloat();
+    if (denyHidden()) return;
+    const tab = currentTab();
+    if (!tab) return;
+    const layer = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!layer) return;
+    abandonEllipse(true);
+    const widthNow = sizeRef.current;
+    const heightNow = heightRef.current;
+    if (layer.kind === "image") {
+      if (layer.imgW < 1 || layer.imgH < 2 || layer.pixels.length < layer.imgW * layer.imgH * 4) return;
+      const pixels = new Uint8ClampedArray(layer.pixels);
+      if (!flipBufferVertical(pixels, layer.imgW, layer.imgH) || !buffersDiffer(pixels, layer.pixels)) return;
+      rememberEdit({ mode: "layers", ids: [layer.id] });
+      layer.pixels = pixels;
+      layer.png = "";
+    } else {
+      const source = pixelsRef.current;
+      if (source.length < widthNow * heightNow * 4) return;
+      const pixels = new Uint8ClampedArray(source);
+      if (!flipBufferVertical(pixels, widthNow, heightNow) || !buffersDiffer(pixels, source)) return;
+      rememberEdit({ mode: "layers", ids: [layer.id] });
+      layer.pixels = pixels;
+      layer.png = "";
+      pixelsRef.current = pixels;
+      tab.pixels = pixels;
+    }
+    tab.pngDirty = true;
+    const partial = pixelPartial(tab);
+    alphaUsedRef.current = partial;
+    tab.alphaUsed = partial;
+    setAlphaUsed(partial);
+    if (!alphaEditRef.current) refreshUsed();
+    paint();
+    scheduleSave();
   };
 
   const stageBlob = async (blob: Blob, name?: string, sourceId?: string | null) => {
+    if (reducePreviewRef.current) {
+      notify("減色プレビュー中は画像を取り込みません。生成かキャンセルのあとで試してください。");
+      return;
+    }
     if (askRef.current?.kind === "blank") {
       notify("キャンバスの確認が終わるまで、画像は取り込みません。ピクセルキャンバスは変えていません。");
       return;
@@ -4099,6 +7872,7 @@ export function PixelBoard() {
       return;
     }
     const originName = name?.trim() ?? "";
+    setImportEdge(64);
     setAsk({
       kind: "import",
       width: decoded.width,
@@ -4110,12 +7884,23 @@ export function PixelBoard() {
   };
 
   const stageLibrary = async (imageId: string, name?: string) => {
-    const blob = await readPixels(imageId, "original");
-    if (!blob || blob.size < 1) {
-      notify("この画像は読み取れません。ピクセルキャンバスは変えていません。");
-      return;
+    if (libraryStageRef.current === imageId) return;
+    if (askRef.current?.kind === "import" && askRef.current.origin?.id === imageId) return;
+    libraryStageRef.current = imageId;
+    try {
+      const blob = await readPixels(imageId, "original");
+      if (libraryStageRef.current !== imageId) return;
+      if (!blob || blob.size < 1) {
+        notify("この画像は読み取れません。ピクセルキャンバスは変えていません。");
+        return;
+      }
+      await stageBlob(blob, name, imageId);
+    } finally {
+      const token = imageId;
+      window.setTimeout(() => {
+        if (libraryStageRef.current === token) libraryStageRef.current = null;
+      }, 0);
     }
-    await stageBlob(blob, name, imageId);
   };
 
   const exportPixels = () => {
@@ -4126,7 +7911,7 @@ export function PixelBoard() {
     const warpNow = warpRef.current;
     const image = activeImage();
     if (!image && warpNow && warpNow.tabId === activeIdRef.current && warpNow.base.length === widthNow * heightNow * 4) {
-      override = warpPixels(warpNow.base, spanRef.current, warpNow.clip, warpNow.ox, warpNow.oy, warpNow, warpNow.scope === "selection" ? warpNow.beforeSelect : null).data;
+      override = warpPixels(warpNow.base, spanRef.current, warpNow.clip, warpNow.ox, warpNow.oy, warpNow, null, warpSample("final")).data;
     }
     const flat = tab
       ? compositePixelLayers(tab.layers, widthNow, heightNow, image ? null : { id: tab.activeLayerId, pixels: override }, { guides: false })
@@ -4275,6 +8060,7 @@ export function PixelBoard() {
       const need = planeW * planeH * 4;
       const pixels = source.length >= need ? new Uint8ClampedArray(source.subarray(0, need)) : createPixels(planeW, planeH);
       return {
+        id: layer.id,
         name: layer.name,
         visible: layer.visible,
         opacity: layer.opacity,
@@ -4285,6 +8071,7 @@ export function PixelBoard() {
         height: planeH,
         pixels,
         rest: layer.kind === "image" ? null : cloneRest(layer.rest),
+        picks: layer.kind === "image" ? undefined : layer.picks?.map(clonePickMarker),
       };
     });
     const active = Math.max(0, tab.layers.findIndex((layer) => layer.id === tab.activeLayerId));
@@ -4307,6 +8094,9 @@ export function PixelBoard() {
       selection: clonePixelSelection(live ? selectionRef.current : tab.select),
       originName: tab.origin?.name ?? "",
       originId: tab.origin?.id ?? null,
+      picksBasis: tab.picksBasis,
+      reduced: cloneReducedPalette(live ? reducedRef.current : tab.reduced),
+      reducedOn: live ? reducedOnRef.current : tab.reducedOn,
       layers,
     };
   };
@@ -4430,7 +8220,7 @@ export function PixelBoard() {
     const layers: PixelLayer[] = doc.layers.map((layer) => {
       if (layer.kind === "image") {
         return {
-          id: layerId(),
+          id: layer.id && layer.id.trim() ? layer.id.trim().slice(0, 80) : layerId(),
           name: layer.name.slice(0, 24) || "画像",
           visible: layer.visible,
           opacity: clampLayerOpacity(layer.opacity),
@@ -4446,7 +8236,7 @@ export function PixelBoard() {
         };
       }
       return {
-        id: layerId(),
+        id: layer.id && layer.id.trim() ? layer.id.trim().slice(0, 80) : layerId(),
         name: layer.name.slice(0, 24) || nextPixelLayerName([]),
         visible: layer.visible,
         opacity: clampLayerOpacity(layer.opacity),
@@ -4459,6 +8249,7 @@ export function PixelBoard() {
         png: "",
         rest: cloneRest(layer.rest),
         restPng: "",
+        picks: layer.picks?.map(clonePickMarker),
       };
     });
     if (!layers.some((layer) => layer.kind !== "image")) layers.push(makeLayer(width, height));
@@ -4490,6 +8281,10 @@ export function PixelBoard() {
       symmetry: doc.symmetry ? { ...doc.symmetry } : null,
       origin: originName || doc.originId ? { id: doc.originId, name: originName } : null,
       projectName: fileName,
+      picksBasis: doc.picksBasis ? { ...doc.picksBasis } : null,
+      reduced: cloneReducedPalette(doc.reduced ?? null),
+      reducedOn: doc.reducedOn === true,
+      reducedInitial: null,
     };
   };
 
@@ -4603,11 +8398,14 @@ export function PixelBoard() {
     };
   }, []);
 
-  const fitDotView = (canvasSize: number, imageWidth: number, imageHeight: number) => {
-    const placed = containFit(imageWidth, imageHeight, canvasSize);
+  const fitStageView = (canvasW: number, canvasH: number) => {
     const stage = stageRef.current;
-    const stageHeight = stage ? Math.max(0, stage.clientHeight - 32) : 0;
-    const next = fitPixelHeight(stageHeight, placed.dh);
+    if (!stage || canvasW < 1 || canvasH < 1) return;
+    const availW = stage.clientWidth;
+    const availH = stage.clientHeight;
+    if (availW < 1 || availH < 1) return;
+    let next = fitPixelHeight(availH, canvasH);
+    if (next * canvasW > availW) next = fitPixelZoom(availW, canvasW);
     zoomRef.current = next;
     zoomPickRef.current = next;
     setZoomPick(next);
@@ -4629,9 +8427,70 @@ export function PixelBoard() {
     setPan({ x: 0, y: 0 });
   };
 
+  const installFitImport = (data: Uint8ClampedArray, origin: PixelOrigin) => {
+    rememberEdit();
+    const colors = collectUsedColors(data, spanRef.current);
+    const tab = currentTab();
+    if (tab) {
+      const solo = soloLayers(data);
+      tab.layers = solo.layers;
+      tab.activeLayerId = solo.activeLayerId;
+      tab.pixels = data;
+      tab.pngDirty = true;
+      tab.origin = cloneOrigin(origin);
+    }
+    pixelsRef.current = data;
+    extractedRef.current = true;
+    usedRef.current = colors;
+    const partial = hasPartialAlpha(data);
+    alphaUsedRef.current = partial || alphaUsedRef.current;
+    if (partial) alphaOnRef.current = true;
+    setExtracted(true);
+    setUsed(colors);
+    setAlphaUsed(alphaUsedRef.current);
+    setAlphaOn(alphaOnRef.current);
+    alphaEditRef.current = false;
+    setAlphaEdit(false);
+    rememberSelection(null);
+    const first = colors[0];
+    if (first) chooseColor({ r: first.r, g: first.g, b: first.b });
+    fitStageView(sizeRef.current, heightRef.current);
+    storeActive();
+    clearMultiRef();
+    syncLayers();
+    setImportDetail(null);
+    setAsk(null);
+    setRev((value) => value + 1);
+    scheduleSave();
+  };
+
+  const installNewImport = (data: Uint8ClampedArray, square: number, origin: PixelOrigin) => {
+    storeActive();
+    const tab = makeTab(square, tabsRef.current.map((entry) => entry.name));
+    const colors = collectUsedColors(data, square);
+    const solo = soloLayers(data);
+    tab.layers = solo.layers;
+    tab.activeLayerId = solo.activeLayerId;
+    tab.pixels = data;
+    tab.extracted = true;
+    tab.used = colors;
+    tab.alphaUsed = hasPartialAlpha(data);
+    tab.alphaOn = true;
+    tab.pngDirty = true;
+    tab.origin = cloneOrigin(origin);
+    tabsRef.current = [...tabsRef.current, tab];
+    showTab(tab);
+    fitStageView(square, square);
+    syncSheet();
+    setImportDetail(null);
+    setAsk(null);
+    scheduleSave();
+  };
+
   const confirmAsk = () => {
     const current = askRef.current;
     if (!current || !readyRef.current) return;
+    if (reducePreviewRef.current && current.kind !== "project") return;
     if (current.kind === "project") return;
     if (current.kind === "close") {
       const list = tabsRef.current;
@@ -4717,34 +8576,9 @@ export function PixelBoard() {
       chooseColor(PIXEL_DEFAULT_INDEX);
       rememberSelection(null);
     } else {
-      const data = blitContain(current.rgba, current.width, current.height, sizeRef.current);
-      rememberEdit();
-      const colors = collectUsedColors(data, spanRef.current);
-      const tab = currentTab();
-      if (tab) {
-        const solo = soloLayers(data);
-        tab.layers = solo.layers;
-        tab.activeLayerId = solo.activeLayerId;
-        tab.pixels = data;
-        tab.pngDirty = true;
-        tab.origin = cloneOrigin(current.origin);
-      }
-      pixelsRef.current = data;
-      extractedRef.current = true;
-      usedRef.current = colors;
-      const partial = hasPartialAlpha(data);
-      alphaUsedRef.current = partial || alphaUsedRef.current;
-      if (partial) alphaOnRef.current = true;
-      setExtracted(true);
-      setUsed(colors);
-      setAlphaUsed(alphaUsedRef.current);
-      setAlphaOn(alphaOnRef.current);
-      alphaEditRef.current = false;
-      setAlphaEdit(false);
-      rememberSelection(null);
-      const first = colors[0];
-      if (first) chooseColor({ r: first.r, g: first.g, b: first.b });
-      if (current.dotFit) fitDotView(sizeRef.current, current.width, current.height);
+      const data = blitContain(current.rgba, current.width, current.height, sizeRef.current, heightRef.current);
+      installFitImport(data, current.origin);
+      return;
     }
     storeActive();
     clearMultiRef();
@@ -4759,41 +8593,68 @@ export function PixelBoard() {
       projectSaveRef.current = null;
       projectLock.current = false;
     }
+    setImportDetail(null);
     setAsk(null);
   };
 
   const confirmImportAsNew = () => {
     const current = askRef.current;
     if (!current || current.kind !== "import" || !readyRef.current) return;
-    const square = importCanvasSize(current.width, current.height);
-    if (!square) {
-      notify("この画像のサイズでは新しいキャンバスを作れません。今のキャンバスは変えていません。");
+    const square = clampCanvasEdge(importEdge);
+    if (!square || square > PIXEL_CANVAS_LIMIT) {
+      notify("このサイズでは新しいキャンバスを作れません。今のキャンバスは変えていません。");
       return;
     }
-    const data = blitContain(current.rgba, current.width, current.height, square);
-    storeActive();
-    const tab = makeTab(square, tabsRef.current.map((entry) => entry.name));
-    const colors = collectUsedColors(data, square);
-    const solo = soloLayers(data);
-    tab.layers = solo.layers;
-    tab.activeLayerId = solo.activeLayerId;
-    tab.pixels = data;
-    tab.extracted = true;
-    tab.used = colors;
-    tab.alphaUsed = hasPartialAlpha(data);
-    tab.alphaOn = true;
-    tab.pngDirty = true;
-    tab.origin = cloneOrigin(current.origin);
-    tabsRef.current = [...tabsRef.current, tab];
-    showTab(tab);
-    if (current.dotFit) fitDotView(square, current.width, current.height);
-    syncSheet();
-    setAsk(null);
-    scheduleSave();
+    installNewImport(blitContain(current.rgba, current.width, current.height, square, square), square, current.origin);
   };
+
+  const openImportDetail = () => {
+    if (askRef.current?.kind !== "import") return;
+    setImportDetail({
+      mode: "fit",
+      edge: importEdge,
+      brightness: 0,
+      contrast: 0,
+      value: false,
+      edgeOn: false,
+      edgeStrength: 100,
+    });
+  };
+
+  const runImportDetail = () => {
+    const current = askRef.current;
+    const detail = importDetail;
+    if (!current || current.kind !== "import" || !detail || !readyRef.current) return;
+    const fitted = detail.mode === "fit";
+    const square = fitted ? null : clampCanvasEdge(detail.edge);
+    if (!fitted && (square == null || square > PIXEL_CANVAS_LIMIT)) {
+      notify("このサイズでは新しいキャンバスを作れません。今のキャンバスは変えていません。");
+      return;
+    }
+    const dstW = fitted ? sizeRef.current : square;
+    const dstH = fitted ? heightRef.current : square;
+    if (dstW == null || dstH == null) return;
+    const data = composeImportedDots(current.rgba, current.width, current.height, dstW, dstH, importDotTune(detail));
+    if (fitted) installFitImport(data, current.origin);
+    else installNewImport(data, dstW, current.origin);
+  };
+
+  useLayoutEffect(() => {
+    const canvas = importPreviewCanvas.current;
+    const current = askRef.current;
+    if (!importDetail || !canvas || !current || current.kind !== "import") return;
+    const fitted = importDetail.mode === "fit";
+    const square = fitted ? null : clampCanvasEdge(importDetail.edge);
+    const dstW = fitted ? size : square;
+    const dstH = fitted ? height : square;
+    if (dstW == null || dstH == null || dstW < 1 || dstH < 1) return;
+    const data = composeImportedDots(current.rgba, current.width, current.height, dstW, dstH, importDotTune(importDetail));
+    paintPixelPreview(canvas, data, dstW, dstH);
+  }, [importDetail, size, height]);
 
   const openTab = (id: string) => {
     if (!readyRef.current || askRef.current || id === activeIdRef.current) return;
+    if (recolorDraftRef.current) return;
     if (floatMoveRef.current?.mode === "menu") return;
     if (floatMoveRef.current) confirmFloat();
     storeActive();
@@ -4818,16 +8679,18 @@ export function PixelBoard() {
         const tag = target.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable) return;
       }
-      if (tabRenameIdRef.current || renameIdRef.current) return;
+      if (tabRenameIdRef.current || folderRenameIdRef.current || renameIdRef.current) return;
+      if (recolorDraftRef.current) return;
       if (!readyRef.current || askRef.current) return;
+      if (pickModeRef.current) return;
       if (pasteRef.current || warpRef.current || trimRef.current || floatMoveRef.current) return;
       if (document.querySelector("[role='dialog'][data-state='open'], [role='alertdialog']")) return;
-      const tabs = tabsRef.current;
-      const index = tabs.findIndex((tab) => tab.id === activeIdRef.current);
+      const tabs = sheetRef.current.filter((row) => row.kind === "tab").map((row) => row.id);
+      const index = tabs.indexOf(activeIdRef.current);
       if (index < 0) return;
       const next = event.key === "ArrowUp" ? index - 1 : index + 1;
       event.preventDefault();
-      const id = tabs[next]?.id;
+      const id = tabs[next];
       if (!id) return;
       openTabRef.current(id);
     };
@@ -4837,19 +8700,37 @@ export function PixelBoard() {
 
   useEffect(() => {
     if (!tabMenu) return;
+    let hold = false;
     const close = (event: Event) => {
+      if (event.type === "scroll") {
+        const target = event.target;
+        if (!(target instanceof Element) || !target.closest(".pixel-tabs, .pixel-tab-board")) return;
+        if (hold) return;
+        setTabMenu(null);
+        return;
+      }
       const target = event.target;
-      if (target instanceof Element && target.closest(".pixel-tab-menu")) return;
+      if (target instanceof Element && target.closest(".pixel-tab-menu")) {
+        hold = true;
+        return;
+      }
       setTabMenu(null);
+    };
+    const release = () => {
+      hold = false;
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setTabMenu(null);
     };
     window.addEventListener("pointerdown", close, true);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
     window.addEventListener("keydown", onKey);
     window.addEventListener("scroll", close, true);
     return () => {
       window.removeEventListener("pointerdown", close, true);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("scroll", close, true);
     };
@@ -4875,24 +8756,98 @@ export function PixelBoard() {
     };
   }, [layerMenu]);
 
-  const reorderTab = (id: string, beforeId: string | null) => {
-    if (!beforeId || askRef.current) return;
-    const next = moveTabOrder(tabsRef.current, id, beforeId);
+  useEffect(() => {
+    if (!reduceMenu) return;
+    const close = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".pixel-layer-menu")) return;
+      setReduceMenu(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setReduceMenu(null);
+    };
+    window.addEventListener("pointerdown", close, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", close, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [reduceMenu]);
+
+  useEffect(() => {
+    if (!markerMenu) return;
+    const close = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".pixel-marker-menu")) return;
+      setMarkerMenu(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMarkerMenu(null);
+    };
+    window.addEventListener("pointerdown", close, true);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", close, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [markerMenu]);
+
+  useEffect(() => {
+    if (!gifAsk || gifAsk.busy) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setGifAsk((current) => (current && !current.busy ? null : current));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [gifAsk]);
+
+  const reorderTab = (id: string, drop: PixelTabDrop | null) => {
+    if (!drop || askRef.current) return;
+    const next = movePixelTab(foldersRef.current, orderRef.current, id, drop);
     if (!next) return;
-    tabsRef.current = next;
+    foldersRef.current = next.folders;
+    orderRef.current = next.order;
     syncSheet();
+    flushLayout();
     scheduleSave();
   };
 
-  const tabUnder = (x: number, y: number) => {
+  const tabUnder = (x: number, y: number): PixelTabDrop | null => {
     const hit = document.elementFromPoint(x, y);
-    const node = hit instanceof Element ? hit.closest("[data-pixel-tab]") : null;
-    return node instanceof HTMLElement ? (node.dataset.pixelTab ?? null) : null;
+    if (!(hit instanceof Element)) return null;
+    const folder = hit.closest("[data-pixel-folder]");
+    if (folder instanceof HTMLElement && folder.dataset.pixelFolder) {
+      const rect = folder.getBoundingClientRect();
+      if (y <= rect.top + 8) return { kind: "before", id: folder.dataset.pixelFolder };
+      return { kind: "into", folderId: folder.dataset.pixelFolder };
+    }
+    const tab = hit.closest("[data-pixel-tab]");
+    if (tab instanceof HTMLElement && tab.dataset.pixelTab) return { kind: "before", id: tab.dataset.pixelTab };
+    if (hit.closest("[data-pixel-tab-end]")) return { kind: "end" };
+    const scroller = hit.closest(".pixel-tabs");
+    if (scroller instanceof HTMLElement) {
+      const rows = scroller.querySelectorAll("[data-pixel-tab], [data-pixel-folder]");
+      const last = rows[rows.length - 1];
+      if (last instanceof HTMLElement && y > last.getBoundingClientRect().bottom) return { kind: "end" };
+    }
+    return null;
+  };
+
+  const showTabDrop = (drop: PixelTabDrop | null, movingId: string) => {
+    if (drop?.kind === "into" && foldersRef.current.some((folder) => folder.id === movingId)) {
+      return { kind: "before" as const, id: drop.folderId };
+    }
+    return drop;
   };
 
   const onTabNameDown = (event: ReactPointerEvent<HTMLButtonElement>, id: string) => {
-    if (event.button !== 0 || askRef.current || tabRenameIdRef.current) return;
+    if (event.button !== 0 || askRef.current || tabRenameIdRef.current || folderRenameIdRef.current) return;
     suppressTabClick.current = false;
+    tabEdge.current.stop();
     tabDrag.current = { id, x: event.clientX, y: event.clientY, moved: false };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -4906,16 +8861,23 @@ export function PixelBoard() {
     if (!drag || drag.id !== event.currentTarget.dataset.pixelName) return;
     if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
     drag.moved = true;
-    const over = tabUnder(event.clientX, event.clientY);
+    const over = showTabDrop(tabUnder(event.clientX, event.clientY), drag.id);
     tabOverRef.current = over;
-    setTabOver((current) => (current === over ? current : over));
+    setTabOver((current) => (JSON.stringify(current) === JSON.stringify(over) ? current : over));
+    const scroller = event.currentTarget.closest(".pixel-tabs");
+    tabEdge.current.track(scroller instanceof HTMLElement ? scroller : null, event.clientX, event.clientY, () => {
+      const next = showTabDrop(tabUnder(event.clientX, event.clientY), drag.id);
+      tabOverRef.current = next;
+      setTabOver((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+    });
   };
 
   const onTabNameUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
     const drag = tabDrag.current;
-    const before = tabOverRef.current ?? tabUnder(event.clientX, event.clientY);
+    const before = tabOverRef.current ?? showTabDrop(tabUnder(event.clientX, event.clientY), drag?.id ?? "");
     tabDrag.current = null;
     tabOverRef.current = null;
+    tabEdge.current.stop();
     setTabOver(null);
     if (!drag || drag.id !== event.currentTarget.dataset.pixelName) return;
     if (!drag.moved) return;
@@ -4939,19 +8901,51 @@ export function PixelBoard() {
   };
   commitTabNameRef.current = commitTabName;
 
+  const commitFolderName = (id: string, value: string) => {
+    if (tabRenameCancel.current) {
+      tabRenameCancel.current = false;
+      setFolderRenameId(null);
+      return;
+    }
+    const folder = foldersRef.current.find((entry) => entry.id === id);
+    const name = value.trim().slice(0, PIXEL_TAB_NAME_MAX);
+    setFolderRenameId(null);
+    if (!folder || !name || name === folder.name) return;
+    folder.name = name;
+    syncSheet();
+    flushLayout();
+    scheduleSave();
+  };
+
   const beginTabRename = (id: string) => {
     if (!readyRef.current || askRef.current) return;
+    tabRenameCancel.current = false;
     tabDrag.current = null;
     tabOverRef.current = null;
+    tabEdge.current.stop();
     setTabOver(null);
     setTabMenu(null);
+    setFolderRenameId(null);
     setTabRenameId(id);
+  };
+
+  const beginFolderRename = (id: string) => {
+    if (!readyRef.current || askRef.current) return;
+    tabRenameCancel.current = false;
+    tabDrag.current = null;
+    tabOverRef.current = null;
+    tabEdge.current.stop();
+    setTabOver(null);
+    setTabMenu(null);
+    setTabRenameId(null);
+    setFolderRenameId(id);
   };
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
-      const id = tabRenameIdRef.current;
-      if (!id) {
+      const tabId = tabRenameIdRef.current;
+      const folderId = folderRenameIdRef.current;
+      if (!tabId && !folderId) {
         swallowTabClickRef.current = false;
         return;
       }
@@ -4962,17 +8956,19 @@ export function PixelBoard() {
       swallowTabClickRef.current = true;
       event.preventDefault();
       event.stopPropagation();
-      commitTabNameRef.current(id, input.value);
+      if (folderId) commitFolderName(folderId, input.value);
+      else if (tabId) commitTabNameRef.current(tabId, input.value);
     };
     const onClick = (event: MouseEvent) => {
       const target = event.target;
       const input = document.querySelector<HTMLInputElement>("input.pixel-tab-name");
       const inside = target instanceof Element && !!target.closest("input.pixel-tab-name");
-      if (input && !inside && tabRenameIdRef.current) {
+      if (input && !inside && (tabRenameIdRef.current || folderRenameIdRef.current)) {
         swallowTabClickRef.current = false;
         event.preventDefault();
         event.stopPropagation();
-        commitTabNameRef.current(tabRenameIdRef.current, input.value);
+        if (folderRenameIdRef.current) commitFolderName(folderRenameIdRef.current, input.value);
+        else if (tabRenameIdRef.current) commitTabNameRef.current(tabRenameIdRef.current, input.value);
         return;
       }
       if (!swallowTabClickRef.current) return;
@@ -4992,11 +8988,83 @@ export function PixelBoard() {
     if (!readyRef.current || askRef.current) return;
     storeActive();
     const edge = isPixelSize(sizeRef.current) && sizeRef.current === heightRef.current ? sizeRef.current : 64;
-    const tab = makeTab(edge, tabsRef.current.map((entry) => entry.name));
+    const tab = makeTab(Math.min(edge, PIXEL_CANVAS_LIMIT), tabsRef.current.map((entry) => entry.name));
     tabsRef.current = [...tabsRef.current, tab];
     showTab(tab);
     syncSheet();
     scheduleSave();
+  };
+
+  const addFolder = () => {
+    if (!readyRef.current || askRef.current) return;
+    const folder: PixelTabFolder = {
+      id: `fld-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9)}`,
+      name: nextPixelFolderName(foldersRef.current.map((entry) => entry.name)),
+      collapsed: false,
+      tabIds: [],
+    };
+    foldersRef.current = [...foldersRef.current, folder];
+    orderRef.current = [...orderRef.current, { kind: "folder", id: folder.id }];
+    syncSheet();
+    flushLayout();
+    scheduleSave();
+    beginFolderRename(folder.id);
+  };
+
+  const toggleFolder = (id: string) => {
+    const folder = foldersRef.current.find((entry) => entry.id === id);
+    if (!folder) return;
+    folder.collapsed = !folder.collapsed;
+    syncSheet();
+    flushLayout();
+    scheduleSave();
+  };
+
+  const tabDotBlob = async (tab: TabLive): Promise<Blob | null> => {
+    const activeLayer = tab.layers.find((layer) => layer.id === tab.activeLayerId);
+    const live = tab.id === activeIdRef.current && activeLayer && activeLayer.kind !== "image" ? { id: tab.activeLayerId, pixels: pixelsRef.current } : null;
+    const flat = compositePixelLayers(tab.layers, tab.width, tab.height, live, { guides: false });
+    const bytes = await encodeRgbaPng(flat, tab.width, tab.height);
+    if (!bytes) return null;
+    return new Blob([new Uint8Array(bytes)], { type: "image/png" });
+  };
+
+  const addTabToLibrary = async (id: string) => {
+    if (!readyRef.current) return;
+    storeActive();
+    const tab = tabsRef.current.find((entry) => entry.id === id);
+    if (!tab) return;
+    const png = await tabDotBlob(tab);
+    if (!png) {
+      notify("ドット絵を作れなかったので、画像一覧には追加していません。タブはそのままです。");
+      return;
+    }
+    await addPixelDots([{ png, baseName: tab.name }]);
+  };
+
+  const addFolderToLibrary = async (id: string) => {
+    if (!readyRef.current) return;
+    const folder = foldersRef.current.find((entry) => entry.id === id);
+    if (!folder || folder.tabIds.length === 0) {
+      notify("このフォルダにはタブがないので、画像一覧には追加していません。");
+      return;
+    }
+    storeActive();
+    const files: { png: Blob; baseName: string }[] = [];
+    const seen = new Set<string>();
+    for (const tabId of folder.tabIds) {
+      if (seen.has(tabId)) continue;
+      seen.add(tabId);
+      const tab = tabsRef.current.find((entry) => entry.id === tabId);
+      if (!tab) continue;
+      const png = await tabDotBlob(tab);
+      if (png) files.push({ png, baseName: tab.name });
+    }
+    if (files.length === 0) {
+      notify("ドット絵を作れなかったので、画像一覧には追加していません。タブはそのままです。");
+      return;
+    }
+    await addPixelDots(files);
   };
 
   const duplicateTab = (id: string) => {
@@ -5018,6 +9086,7 @@ export function PixelBoard() {
       png: "",
       rest: cloneRest(layer.rest),
       restPng: "",
+      picks: layer.picks?.map(clonePickMarker),
     }));
     const active = layers[Math.max(0, source.layers.findIndex((layer) => layer.id === source.activeLayerId))] ?? layers[0];
     const pixelCopy = active && active.kind !== "image" ? active : layers.find((layer) => layer.kind !== "image");
@@ -5044,14 +9113,22 @@ export function PixelBoard() {
       symmetry: source.symmetry ? { ...source.symmetry } : null,
       origin: cloneOrigin(source.origin),
       projectName: "",
+      picksBasis: source.picksBasis ? { ...source.picksBasis } : null,
+      reduced: cloneReducedPalette(source.reduced),
+      reducedOn: source.reducedOn,
+      reducedInitial: cloneReducedPalette(source.reducedInitial),
     };
     const index = tabsRef.current.findIndex((entry) => entry.id === id);
     const next = tabsRef.current.slice();
     next.splice(index + 1, 0, copy);
+    const placed = placeNewPixelTab(foldersRef.current, orderRef.current, copy.id, id);
+    foldersRef.current = placed.folders;
+    orderRef.current = placed.order;
     tabsRef.current = next;
     showTab(copy);
     fitCanvas();
     syncSheet();
+    flushLayout();
     scheduleSave();
   };
 
@@ -5109,7 +9186,10 @@ export function PixelBoard() {
   const openPack = () => {
     if (!readyRef.current || askRef.current) return;
     storeActive();
-    const frames = tabsRef.current.map((tab) => ({
+    const frames = orderedPixelTabIds(foldersRef.current, orderRef.current).flatMap((tabId) => {
+      const tab = tabsRef.current.find((entry) => entry.id === tabId);
+      if (!tab) return [];
+      return [{
       id: tab.id,
       width: tab.width,
       height: tab.height,
@@ -5125,7 +9205,8 @@ export function PixelBoard() {
       durationMs: null as null,
       flipX: false as const,
       flipY: false as const,
-    }));
+    }];
+    });
     if (frames.length === 0) return;
     setPack({ cols: Math.max(1, Math.min(frames.length, packHint.current || frames.length)), frames });
   };
@@ -5160,6 +9241,7 @@ export function PixelBoard() {
   };
 
   const askClose = (id: string) => {
+    if (reducePreviewRef.current && id === activeIdRef.current) return;
     if (!readyRef.current || askRef.current) return;
     const tab = tabsRef.current.find((entry) => entry.id === id);
     if (!tab) return;
@@ -5172,6 +9254,11 @@ export function PixelBoard() {
   };
 
   const onDrop = (event: ReactDragEvent<HTMLElement>) => {
+    if (pickModeRef.current) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const types = Array.from(event.dataTransfer.types);
     if (types.includes(GIF_FRAME_DRAG)) {
       event.preventDefault();
@@ -5180,15 +9267,72 @@ export function PixelBoard() {
       notify("キャンバスにドロップしてください。今のキャンバスとフレーム一覧は変えていません。");
       return;
     }
-    if (isInternalDrag(types)) return;
+    if (isGalleryShotDrag(types)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = event.dataTransfer.getData(SHOT_DRAG) || event.dataTransfer.getData(OWN_FILE_DRAG);
+      if (id) {
+        const name = getPortfolioState().items.find((item) => item.id === id)?.name;
+        void stageLibrary(id, name);
+        return;
+      }
+    } else if (isInternalDrag(types)) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
-    const files = imageFilesFrom(event.dataTransfer);
-    if (files.length === 0) {
+    void stageExternalDrop(event.dataTransfer);
+  };
+
+  const stageExternalDrop = async (transfer: DataTransfer) => {
+    const files = imageFilesFrom(transfer);
+    const first = files[0];
+    const pending = first ? first.arrayBuffer() : null;
+    if (files.length > 1) {
+      notify("取り込みメニューは1枚分です。先頭の画像だけ開きます。ほかの画像は入れていません。");
+    }
+    if (first && pending) {
+      try {
+        const copy = new File([new Uint8Array(await pending)], first.name || "画像", { type: first.type || "application/octet-stream" });
+        await stageBlob(copy, copy.name);
+      } catch {
+        notify("この画像は読み取れません。ピクセルキャンバスは変えていません。");
+      }
+      return;
+    }
+    const plan = chooseDroppedPayload(
+      dragText(transfer, "text/uri-list"),
+      dragText(transfer, "text/html"),
+      dragText(transfer, "text/plain"),
+      dragText(transfer, "DownloadURL"),
+    );
+    const dataUrl = plan.primary.dataUrls[0];
+    if (dataUrl) {
+      const file = fileFromDataUrl(dataUrl, 0);
+      if (file) {
+        await stageBlob(file, file.name);
+        return;
+      }
+    }
+    const url = plan.primary.urls[0] ?? plan.fallback.urls[0];
+    if (!url) {
       notify("このドロップからは画像を読み取れません。ピクセルキャンバスは変えていません。");
       return;
     }
-    void addImageLayers(files);
+    try {
+      const fetched = await fetchBrowserMedia(url, new AbortController().signal);
+      if (!fetched.ok) {
+        notify(fetched.message);
+        return;
+      }
+      if (!fetched.file.type.startsWith("image/")) {
+        notify("このデータは画像として読み取れません。ピクセルキャンバスは変えていません。");
+        return;
+      }
+      await stageBlob(fetched.file, fetched.file.name);
+    } catch {
+      notify("この画像は読み取れません。ピクセルキャンバスは変えていません。");
+    }
   };
 
   const addImageLayers = async (files: File[]) => {
@@ -5217,7 +9361,7 @@ export function PixelBoard() {
     }
     const live = tabsRef.current.find((entry) => entry.id === tabId);
     if (!live || prepared.length === 0) return;
-    if (activeIdRef.current === tabId) pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    if (activeIdRef.current === tabId) pushHistory(selectionRef.current, { mode: "none" });
     for (const image of prepared) {
       const layer = makeImageLayer(image.width, image.height, image.rgba, image.name);
       const index = Math.max(0, live.layers.findIndex((entry) => entry.id === live.activeLayerId));
@@ -5231,6 +9375,8 @@ export function PixelBoard() {
     }
     scheduleSave();
   };
+  // Kept while image layers are frozen. Drops open the shared import menu instead of calling this.
+  void addImageLayers;
 
   const beginOpacity = (id: string) => {
     opacityDrag.current = { id, armed: false };
@@ -5245,7 +9391,7 @@ export function PixelBoard() {
     if (next === layer.opacity) return;
     const drag = opacityDrag.current;
     if (!drag || drag.id !== id || !drag.armed) {
-      pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+      pushHistory(selectionRef.current, { mode: "none" });
       opacityDrag.current = { id, armed: true };
     }
     layer.opacity = next;
@@ -5268,6 +9414,8 @@ export function PixelBoard() {
       if (!(target instanceof Element)) return false;
       if (target.closest(".pixel-select-menu")) return true;
       if (target.closest(".pixel-frame")) return true;
+      if (target.closest(".pixel-warp")) return true;
+      if (target.closest("[data-warp-flip]")) return true;
       return false;
     };
     const block = (event: Event) => {
@@ -5336,6 +9484,7 @@ export function PixelBoard() {
   }, [opacityOpenId, layerRows]);
 
   const takeGifFrame = (raw: string) => {
+    if (pickModeRef.current || reducePreviewRef.current) return;
     const job = gifTake.current.catch(() => undefined).then(async () => {
       if (!readyRef.current || askRef.current) {
         notify("キャンバスの確認が終わるまで、フレームは取り込みません。今のキャンバスは変えていません。");
@@ -5426,13 +9575,25 @@ export function PixelBoard() {
     syncLayers();
     paint();
     scheduleSave();
+    if (!pickModeRef.current) return;
+    if (layer.kind === "image") {
+      setPickSelected(null);
+      setPickDraft(null);
+      setPickTool(null);
+      return;
+    }
+    const first = layer.picks?.[0]?.id ?? null;
+    setPickSelected(first);
+    setPickDraft(first == null ? [] : null);
+    setPickTool("pen");
   };
 
   const addLayer = () => {
+    if (pickModeRef.current || reducePreviewRef.current) return;
     if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || pasteRef.current) return;
     const tab = touchLayer();
     if (!tab) return;
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "none" });
     const layer = makeLayer(sizeRef.current, heightRef.current, tab.layers.map((entry) => entry.name));
     const index = Math.max(0, tab.layers.findIndex((entry) => entry.id === tab.activeLayerId));
     tab.layers.splice(index, 0, layer);
@@ -5445,7 +9606,135 @@ export function PixelBoard() {
     scheduleSave();
   };
 
+  const duplicateLayer = (id: string) => {
+    if (pickModeRef.current || reducePreviewRef.current) return;
+    if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || pasteRef.current) return;
+    const tab = touchLayer();
+    if (!tab) return;
+    const placed = duplicateLayerBelow(tab.layers, id, layerId());
+    if (!placed) return;
+    pushHistory(selectionRef.current, { mode: "none" });
+    tab.layers = placed.layers;
+    tab.activeLayerId = placed.id;
+    const copy = tab.layers.find((entry) => entry.id === placed.id);
+    if (copy && copy.kind !== "image") {
+      tab.pixels = copy.pixels;
+      pixelsRef.current = copy.pixels;
+    }
+    clearMultiRef();
+    tab.pngDirty = true;
+    syncLayers();
+    paint();
+    scheduleSave();
+  };
+
+  const usePenForOutline = () => {
+    const pick = colorRef.current;
+    if (pick === "clear") {
+      notify("透明はアウトライン色にできません。いまの色のままです。");
+      return;
+    }
+    const color = isRgbPick(pick) ? { r: pick.r, g: pick.g, b: pick.b, a: 255 } : (PIXEL_PALETTE[pick] ?? null);
+    if (!color) return;
+    setOutlineColor({ r: color.r, g: color.g, b: color.b, a: 255 });
+  };
+
+  const generateOutline = (): boolean => {
+    if (pickModeRef.current || reducePreviewRef.current) return false;
+    if (!readyRef.current || askRef.current || warpRef.current || canvasRef.current || trimRef.current || pasteRef.current || floatMoveRef.current) return false;
+    const tab = currentTab();
+    if (!tab) return false;
+    const source = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    if (!source) return false;
+    if (source.kind === "image") {
+      notify("画像レイヤーではアウトラインを作りません。通常レイヤーを選んでください。キャンバスは変えていません。");
+      return false;
+    }
+    source.pixels = pixelsRef.current;
+    tab.pixels = pixelsRef.current;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    if (source.pixels.length !== width * height * 4) {
+      notify("レイヤーの大きさがキャンバスと違うので、アウトラインは作っていません。キャンバスは変えていません。");
+      return false;
+    }
+    const snapshot = new Uint8ClampedArray(source.pixels);
+    const fringe = pixelOutline(snapshot, width, height, outlineColorRef.current, outlineNeighborsRef.current);
+    let ink = false;
+    for (let index = 3; index < fringe.length; index += 4) {
+      if ((fringe[index] ?? 0) > 0) {
+        ink = true;
+        break;
+      }
+    }
+    if (!ink) {
+      notify("外側に置ける透明なドットがないので、アウトラインは作っていません。キャンバスは変えていません。");
+      return false;
+    }
+    const merged = new Uint8ClampedArray(snapshot);
+    blendPixelOver(merged, fringe);
+    pushHistory(selectionRef.current, outlineNewLayerRef.current ? { mode: "none" } : { mode: "layers", ids: [source.id] });
+    if (outlineNewLayerRef.current) {
+      const names = tab.layers.map((entry) => entry.name);
+      const layer = makeLayer(width, height, names, fringe);
+      layer.name = nextOutlineLayerName(names);
+      const index = tab.layers.findIndex((entry) => entry.id === source.id);
+      tab.layers.splice(index < 0 ? 0 : index, 0, layer);
+      tab.activeLayerId = layer.id;
+      tab.pixels = fringe;
+      pixelsRef.current = fringe;
+      clearMultiRef();
+    } else {
+      source.pixels = merged;
+      tab.pixels = merged;
+      pixelsRef.current = merged;
+    }
+    tab.pngDirty = true;
+    syncLayers();
+    paint();
+    scheduleSave();
+    return true;
+  };
+
+  useLayoutEffect(() => {
+    if (!outlineOpen) return;
+    const canvas = outlinePreviewRef.current;
+    const tab = currentTab();
+    if (!canvas || !tab) return;
+    const width = sizeRef.current;
+    const height = heightRef.current;
+    const source = tab.layers.find((entry) => entry.id === tab.activeLayerId);
+    const pixels = pixelsRef.current;
+    const fit = !!source && source.kind !== "image" && pixels.length === width * height * 4;
+    const copied = tab.layers.map((layer) => (fit && layer.id === source?.id ? { ...layer, pixels } : layer));
+    if (fit && source) {
+      const fringe = pixelOutline(pixels, width, height, outlineColor, outlineNeighbors);
+      const index = copied.findIndex((layer) => layer.id === source.id);
+      if (outlineNewLayer) {
+        const preview = makeLayer(width, height, [], fringe);
+        copied.splice(index < 0 ? copied.length : index, 0, preview);
+      } else if (index >= 0) {
+        const merged = new Uint8ClampedArray(pixels);
+        blendPixelOver(merged, fringe);
+        copied[index] = { ...copied[index], pixels: merged };
+      }
+    }
+    const stack = compositePixelLayers(copied, width, height, null);
+    const guidesOn = copied.some((layer) => layer.kind === "image" && layer.visible);
+    const partial = copied.some((layer) => layer.kind !== "image" && hasPartialAlpha(layer.pixels));
+    const shown = guidesOn ? stack : alphaEditRef.current ? previewAlpha(stack, { width, height }) : partial && !alphaOnRef.current ? bakeOpaque(stack) : stack;
+    if (width < 1 || height < 1 || shown.length !== width * height * 4) return;
+    canvas.width = width;
+    canvas.height = height;
+    const edge = Math.max(width, height);
+    const scale = Math.max(1, Math.min(6, Math.floor(220 / edge)));
+    canvas.style.width = `${width * scale}px`;
+    canvas.style.height = `${height * scale}px`;
+    canvas.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(shown), width, height), 0, 0);
+  }, [outlineOpen, outlineColor, outlineNeighbors, outlineNewLayer, size, height, rev]);
+
   const deleteLayer = (id: string) => {
+    if (pickModeRef.current || reducePreviewRef.current) return;
     const tab = touchLayer();
     if (!tab || tab.layers.length <= 1) return;
     const index = tab.layers.findIndex((entry) => entry.id === id);
@@ -5455,7 +9744,7 @@ export function PixelBoard() {
       notify("通常レイヤーは最後の1枚を消せません。");
       return;
     }
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "layers", ids: [layer.id] });
     const removedActive = layer.id === tab.activeLayerId;
     const heldPixels = layer.kind !== "image" && pixelsRef.current === layer.pixels;
     tab.layers.splice(index, 1);
@@ -5505,7 +9794,7 @@ export function PixelBoard() {
     setRenameId(null);
     if (!tab || !layer || !name || name === layer.name) return;
     touchLayer();
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "none" });
     layer.name = name;
     syncLayers();
     scheduleSave();
@@ -5513,6 +9802,7 @@ export function PixelBoard() {
   commitNameRef.current = commitLayerName;
 
   const beginLayerRename = (id: string) => {
+    if (pickModeRef.current) return;
     layerDrag.current = null;
     setLayerDragId(null);
     setLayerGap(null);
@@ -5560,7 +9850,13 @@ export function PixelBoard() {
     };
   }, []);
 
+  useLayoutEffect(() => {
+    if (!recolorDraft) return;
+    paintRecolorPreview();
+  }, [recolorDraft]);
+
   const mergeDown = () => {
+    if (reducePreviewRef.current) return;
     const tab = touchLayer();
     if (!tab) return;
     const index = tab.layers.findIndex((entry) => entry.id === tab.activeLayerId);
@@ -5571,7 +9867,7 @@ export function PixelBoard() {
       notify("画像レイヤーは通常レイヤーと結合できません。");
       return;
     }
-    pushHistory(new Uint8ClampedArray(upper.pixels), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "layers", ids: [upper.id, lower.id] });
     const merged = mergeVisiblePair(upper.pixels, upper.visible, lower.pixels, lower.visible);
     lower.pixels = merged.pixels;
     lower.visible = merged.visible;
@@ -5586,6 +9882,7 @@ export function PixelBoard() {
   };
 
   const stampDown = () => {
+    if (reducePreviewRef.current) return;
     const tab = touchLayer();
     if (!tab) return;
     const index = tab.layers.findIndex((entry) => entry.id === tab.activeLayerId);
@@ -5596,7 +9893,7 @@ export function PixelBoard() {
       notify("画像レイヤーは通常レイヤーに転写できません。");
       return;
     }
-    pushHistory(new Uint8ClampedArray(upper.pixels), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "layers", ids: [lower.id] });
     lower.pixels = stampLayerPixels(lower.pixels, upper.pixels);
     lower.png = "";
     syncLayers();
@@ -5616,6 +9913,13 @@ export function PixelBoard() {
   };
 
   const onLayerDown = (event: ReactPointerEvent<HTMLDivElement>, id: string) => {
+    if (pickModeRef.current) {
+      if (event.button !== 0) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest("button, input") && !target.closest(".pixel-layer-label")) return;
+      selectLayer(id);
+      return;
+    }
     if (event.button !== 0 || renameIdRef.current) return;
     const target = event.target;
     if (target instanceof Element) {
@@ -5624,6 +9928,7 @@ export function PixelBoard() {
     }
     suppressLayerClick.current = false;
     const pointer = event.pointerId;
+    layerEdge.current.stop();
     layerDrag.current = { id, y: event.clientY, moved: false, pointer };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -5652,11 +9957,16 @@ export function PixelBoard() {
     event.preventDefault();
     const gap = layerGapAt(event.clientY);
     setLayerGap((current) => (current === gap ? current : gap));
+    layerEdge.current.track(layerListRef.current, event.clientX, event.clientY, () => {
+      const next = layerGapAt(event.clientY);
+      setLayerGap((current) => (current === next ? current : next));
+    });
   };
 
   const finishLayerDrag = (event: { clientY: number }, commit: boolean) => {
     const drag = layerDrag.current;
     layerDrag.current = null;
+    layerEdge.current.stop();
     setLayerGap(null);
     setLayerDragId(null);
     if (!drag) return;
@@ -5675,7 +9985,7 @@ export function PixelBoard() {
     const from = tab.layers.findIndex((entry) => entry.id === drag.id);
     const next = moveLayerIndex(tab.layers, from, layerGapAt(event.clientY));
     if (!next) return;
-    pushHistory(new Uint8ClampedArray(pixelsRef.current), selectionRef.current);
+    pushHistory(selectionRef.current, { mode: "none" });
     tab.layers = next;
     syncLayers();
     paint();
@@ -5688,6 +9998,7 @@ export function PixelBoard() {
 
   const onLayerCancel = () => {
     layerDrag.current = null;
+    layerEdge.current.stop();
     setLayerGap(null);
     setLayerDragId(null);
   };
@@ -5718,13 +10029,21 @@ export function PixelBoard() {
   const previewFrame = liveCanvas ? canvasPreviewFrame(liveCanvas.width, liveCanvas.height, liveCanvas.nextW, liveCanvas.nextH, liveCanvas.ax, liveCanvas.ay) : null;
   const viewW = previewFrame ? previewFrame.viewW : size;
   const viewH = previewFrame ? previewFrame.viewH : height;
-  const frameW = viewW * zoom;
-  const frameH = viewH * zoom;
+  const stageFitW = Math.max(0, followBox.stageW - 16);
+  const stageFitH = Math.max(0, followBox.stageH - 16);
+  const markerFit = pickMode && viewW > 0 && viewH > 0 && stageFitW > 0 && stageFitH > 0 ? Math.min(stageFitW / viewW, stageFitH / viewH) : 0;
+  markerFitRef.current = markerFit;
+  const displayZoom = pickMode && markerFit > 0 ? Math.min(markerZoom ?? markerFit, markerFit) : zoom;
+  const frameW = viewW * displayZoom;
+  const frameH = viewH * displayZoom;
   const frame = Math.max(frameW, frameH);
-  const paletteView = useMemo(() => (extracted ? splitUsedColors(used) : null), [extracted, used]);
   const rampSource = chosen ? { r: chosen.r, g: chosen.g, b: chosen.b } : { r: 0, g: 0, b: 0 };
   const approxBands = useMemo(() => approxColorBands(rampSource), [rampSource.r, rampSource.g, rampSource.b]);
-  const usedColors = paletteView ? usedSwatchOrder([...paletteView.primary, ...paletteView.more]) : [];
+  const recolorSource = recolorDraft?.slots[recolorDraft.index] ?? null;
+  const recolorBands = useMemo(
+    () => approxColorBands(recolorSource ?? { r: 0, g: 0, b: 0 }),
+    [recolorSource?.r, recolorSource?.g, recolorSource?.b],
+  );
   const historyNow = histories.current.get(activeId);
   const canUndo = histRev >= 0 && (historyNow?.undo.length ?? 0) > 0;
   const canRedo = histRev >= 0 && (historyNow?.redo.length ?? 0) > 0;
@@ -5736,6 +10055,15 @@ export function PixelBoard() {
     }
     return false;
   };
+  const takeColor = (rgb: { r: number; g: number; b: number }, pick: ColorPick) => {
+    if (reducedOn && recolorIndex != null && !alphaEdit) {
+      commitReducedColor(recolorIndex, rgb);
+      return;
+    }
+    chooseColor(pick);
+  };
+  const pickingReduced = reducedOn && recolorIndex != null && !alphaEdit;
+  const paintHistory = drops.filter((entry) => entry !== "clear").slice(-25);
   const alphaChip = alphaSwatch(alphaStep);
   const sheetPlan = sheetDraft ? splitPlan(sheetDraft.width, sheetDraft.height, sheetDraft.cols, sheetDraft.rows) : null;
   const sheetSquare = sheetPlan?.ok ? fitPixelSquare(sheetPlan.frameW, sheetPlan.frameH) : null;
@@ -5747,44 +10075,106 @@ export function PixelBoard() {
   const packedRows = pack ? Math.ceil(pack.frames.length / Math.max(1, pack.cols)) : 0;
   const packedMixed = pack ? pack.frames.some((frame) => frame.width !== pack.frames[0]?.width || frame.height !== pack.frames[0]?.height) : false;
   const box = selection ? selectionBox(selection) : null;
-  const selLeft = box ? pan.x - frameW / 2 + box.x * zoom : 0;
+  const selLeft = box ? pan.x - frameW / 2 + viewSpanLeft(box.x, box.w, viewW, mirrorView) * zoom : 0;
   const selTop = box ? pan.y - frameH / 2 + box.y * zoom : 0;
   const selectPlace = box
     ? clampFollowMenu(selLeft, selTop + box.h * zoom, followBox.stageW, followBox.stageH, followBox.selectW, followBox.selectH)
     : null;
-  const pasteRawLeft = paste ? pan.x - frameW / 2 + paste.x * zoom : 0;
+  const pasteRawLeft = paste ? pan.x - frameW / 2 + viewSpanLeft(paste.x, clip?.w ?? 0, viewW, mirrorView) * zoom : 0;
   const pasteRawTop = paste ? pan.y - frameH / 2 + paste.y * zoom : 0;
   const pasteLeft = Math.max(-frameW / 2, Math.min(frameW / 2 - 96, pasteRawLeft));
   const pasteTop = Math.max(-frameH / 2, Math.min(frameH / 2 - 32, pasteRawTop));
   const pasteBelow = paste ? pasteRawTop < 36 : false;
   const liveFloat = floatMove && floatMove.mode === "menu" ? floatMove : null;
-  const floatRawLeft = liveFloat ? pan.x - frameW / 2 + liveFloat.x * zoom : 0;
+  const floatRawLeft = liveFloat ? pan.x - frameW / 2 + viewSpanLeft(liveFloat.x, liveFloat.clip.w, viewW, mirrorView) * zoom : 0;
   const floatRawTop = liveFloat ? pan.y - frameH / 2 + liveFloat.y * zoom : 0;
   const floatPlace = liveFloat
     ? clampFollowMenu(floatRawLeft, floatRawTop + liveFloat.clip.h * zoom, followBox.stageW, followBox.stageH, followBox.floatW, followBox.floatH)
     : null;
   const liveWarp = warp && warp.tabId === activeId ? warp : null;
   const warpQuad = liveWarp ? warpCorners(liveWarp.clip, liveWarp) : null;
-  const warpRawLeft = warpQuad ? pan.x - frameW / 2 + Math.min(...warpQuad.map((corner) => corner.x)) * zoom : 0;
+  const warpMinX = warpQuad ? Math.min(...warpQuad.map((corner) => corner.x)) : 0;
+  const warpMaxX = warpQuad ? Math.max(...warpQuad.map((corner) => corner.x)) : 0;
+  const warpRawLeft = warpQuad ? pan.x - frameW / 2 + viewSpanLeft(warpMinX, warpMaxX - warpMinX, viewW, mirrorView) * zoom : 0;
   const warpRawTop = warpQuad ? pan.y - frameH / 2 + Math.min(...warpQuad.map((corner) => corner.y)) * zoom : 0;
   const warpLeft = Math.max(-frameW / 2, Math.min(frameW / 2 - 120, warpRawLeft));
   const warpTop = Math.max(-frameH / 2, Math.min(frameH / 2 - 32, warpRawTop));
   const warpBelow = liveWarp ? warpRawTop < 36 : false;
   const liveTrim = trim && trim.tabId === activeId ? trim : null;
-  const trimRawLeft = liveTrim ? pan.x - frameW / 2 + liveTrim.bounds.x * zoom : 0;
+  const trimRawLeft = liveTrim ? pan.x - frameW / 2 + viewSpanLeft(liveTrim.bounds.x, liveTrim.bounds.w, viewW, mirrorView) * zoom : 0;
   const trimRawTop = liveTrim ? pan.y - frameH / 2 + liveTrim.bounds.y * zoom : 0;
   const trimLeft = Math.max(-frameW / 2, Math.min(frameW / 2 - 168, trimRawLeft));
   const trimTop = Math.max(-frameH / 2, Math.min(frameH / 2 - 32, trimRawTop));
   const trimBelow = liveTrim ? trimRawTop < 36 : false;
+  const edgePath = (edges: { x0: number; y0: number; x1: number; y1: number }[]) => {
+    let path = "";
+    for (const edge of edges) path += `M${edge.x0} ${edge.y0}L${edge.x1} ${edge.y1}`;
+    return path;
+  };
+  const selectOutlinePath = useMemo(() => {
+    if ((warp && warp.tabId === activeId) || liveCanvas || liveTrim) return "";
+    const outline = floatMove
+      ? shiftPixelSelection(
+          floatMove.beforeSelect,
+          floatMove.x - (floatMove.clip.x ?? 0),
+          floatMove.y - (floatMove.clip.y ?? 0),
+          { width: size, height },
+          { width: size, height },
+        )
+      : selection;
+    if (!outline) return "";
+    return edgePath(selectionGridEdges(outline, { width: size, height }));
+  }, [selection, floatMove, warp, activeId, liveCanvas, liveTrim, size, height]);
+  const pasteOutlinePath = useMemo(() => {
+    if (!paste || !clip) return "";
+    const landed = pastedSelection(clip, paste.x, paste.y, { width: size, height });
+    if (!landed) return "";
+    return edgePath(selectionGridEdges(landed, { width: size, height }));
+  }, [paste, clip, size, height]);
+  const lassoPath = useMemo(() => {
+    if (!lassoDraft || lassoDraft.length === 0) return "";
+    const first = lassoDraft[0];
+    if (!first) return "";
+    let path = `M${first.x + 0.5} ${first.y + 0.5}`;
+    for (let index = 1; index < lassoDraft.length; index += 1) {
+      const point = lassoDraft[index];
+      if (point) path += `L${point.x + 0.5} ${point.y + 0.5}`;
+    }
+    if (lassoDraft.length > 1) path += `L${first.x + 0.5} ${first.y + 0.5}`;
+    return path;
+  }, [lassoDraft]);
+  const symmetryPath = useMemo(() => {
+    const guide = symmetryDraft ?? symmetry;
+    if (!guide) return "";
+    return symmetryGuidePath(guide, { width: size, height });
+  }, [symmetry, symmetryDraft, size, height]);
+  const selectStrokeWidth = Math.max(1, zoom) <= 3 ? 1 : 2;
   const draftWidth = canvasDraft ? readCanvasEdge(canvasDraft.widthText) : null;
   const draftHeight = canvasDraft ? readCanvasEdge(canvasDraft.heightText) : null;
+  const widthChoices = canvasSizeChoices(size);
+  const heightChoices = canvasSizeChoices(height);
+  const markerTab = tabsRef.current.find((entry) => entry.id === activeId) ?? null;
+  const markerLayer = markerTab?.layers.find((entry) => entry.id === activeLayerId) ?? null;
+  const markerEditable = markerLayer != null && markerLayer.kind !== "image";
+  const markerList = markerLayer && markerLayer.kind !== "image" ? (markerLayer.picks ?? []) : [];
+  const markerAngle = (marker: DotPickMarker) => marker.arrows?.[marker.arrows.length - 1]?.angle ?? marker.angle;
+  const markerSpan = (marker: DotPickMarker) => clampPickSpan(marker.arrows?.[marker.arrows.length - 1]?.span ?? marker.span ?? PICK_SPAN_DEFAULT);
+  const activePick = pickSelected == null ? undefined : markerList.find((marker) => marker.id === pickSelected);
+  const activeSpan = activePick ? markerSpan(activePick) : PICK_SPAN_DEFAULT;
+  const markerCanPlay = markerTab?.layers.some((layer) => layer.kind !== "image" && pickMarkersMove(layer.picks ?? [])) ?? false;
+  const markerLogical = pickMode && markerEditable && size > 0 && height > 0 ? { ok: true as const, width: size, height, scaleX: 1, scaleY: 1, source: "pixel" as const } : null;
+  const markerPlane = markerEditable && pixelsRef.current.length === size * height * 4 ? { pixels: pixelsRef.current, width: size, height } : null;
+  const overlayMarkers = (pickDraft ? [...markerList, { ...createPickMarker(-1), cells: pickDraft }] : markerList).map((marker) => {
+    const angle = markerAngle(marker);
+    return angle === marker.angle ? marker : { ...marker, angle };
+  });
 
   return (
     <section
       ref={paneRef}
-      className={["canvas-pane", "pixel-pane", panning ? "is-panning" : "", layerMoving ? "is-layer-moving" : ""].filter(Boolean).join(" ")}
+      className={["canvas-pane", "pixel-pane", pickMode ? "is-marker-studio" : "", panning ? "is-panning" : "", layerMoving ? "is-layer-moving" : "", reducePreview ? "is-reduce-preview" : ""].filter(Boolean).join(" ")}
       data-tool={tool}
-      aria-label="ピクセル"
+      aria-label={pickMode ? "マーカー設置モード" : "ピクセル"}
       onPointerDown={(event) => event.stopPropagation()}
       onDragOver={(event) => {
         const types = Array.from(event.dataTransfer.types);
@@ -5794,8 +10184,14 @@ export function PixelBoard() {
           event.dataTransfer.dropEffect = "none";
           return;
         }
+        if (!pickModeRef.current && isGalleryShotDrag(types)) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          return;
+        }
         if (isInternalDrag(types)) return;
         event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
       }}
       onDrop={onDrop}
     >
@@ -5814,8 +10210,216 @@ export function PixelBoard() {
           });
         }}
       />
+      <div className="pixel-topbar" role="toolbar" aria-label="表示メニュー" onPointerDown={(event) => event.stopPropagation()}>
+        <div className="pixel-top-cluster">
+          <button type="button" className={grid ? "is-on" : undefined} aria-pressed={grid} onClick={() => setGrid((current) => !current)}>
+            グリッド
+          </button>
+          <button type="button" className={alphaEdit ? "is-on" : undefined} aria-pressed={alphaEdit} disabled={reducePreview != null} onClick={() => setAlphaEdit((current) => !current)}>
+            透明度編集
+          </button>
+          {alphaUsed ? (
+            <button
+              type="button"
+              className={alphaOn ? "is-on" : undefined}
+              aria-pressed={alphaOn}
+              onClick={() => {
+                const next = !alphaOnRef.current;
+                alphaOnRef.current = next;
+                const tab = currentTab();
+                if (tab) tab.alphaOn = next;
+                setAlphaOn(next);
+                setRev((value) => value + 1);
+                scheduleSave();
+              }}
+            >
+              透明度反映 {alphaOn ? "ON" : "OFF"}
+            </button>
+          ) : null}
+          <div className="pixel-zoom pixel-ground">
+            <span className="pixel-ground-label">下地色</span>
+            <select
+              className="pixel-ground-menu"
+              aria-label="下地色"
+              value={backdrop}
+              onChange={(event) => {
+                const value = event.target.value;
+                if (value === "checker" || value === "white" || value === "green" || value === "black") chooseBackdrop(value);
+              }}
+            >
+              <option value="checker">透明</option>
+              <option value="white">白</option>
+              <option value="green">緑</option>
+              <option value="black">黒</option>
+            </select>
+          </div>
+        </div>
+        <div className="pixel-top-cluster">
+          <div className="pixel-zoom" role="group" aria-label="表示倍率">
+            <div className="pixel-zoom-split">
+              <button
+                type="button"
+                className={zoomFlash === "out" ? "is-flash" : undefined}
+                disabled={zoom <= PIXEL_ZOOM_MIN}
+                onClick={() => {
+                  flashZoomSide("out");
+                  const next = Math.max(PIXEL_ZOOM_MIN, zoom - 1);
+                  zoomPickRef.current = next;
+                  setZoomPick(next);
+                  scheduleSave();
+                }}
+              >
+                縮小
+              </button>
+              <button
+                type="button"
+                className={zoomFlash === "in" ? "is-flash" : undefined}
+                disabled={zoom >= PIXEL_ZOOM_MAX}
+                onClick={() => {
+                  flashZoomSide("in");
+                  const next = Math.min(PIXEL_ZOOM_MAX, zoom + 1);
+                  zoomPickRef.current = next;
+                  setZoomPick(next);
+                  scheduleSave();
+                }}
+              >
+                拡大
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              fitCanvas();
+              scheduleSave();
+            }}
+          >
+            画面フィット
+          </button>
+          <button
+            type="button"
+            className={mirrorView ? "is-on" : undefined}
+            aria-pressed={mirrorView}
+            title="表示だけを左右反転します。画像データ、ドット見本、書き出し、コピー、保存は変わりません"
+            onClick={() => setMirrorView((current) => !current)}
+          >
+            反転表示
+          </button>
+        </div>
+        <div className="pixel-top-cluster">
+          <button
+            type="button"
+            className={canvasDraft ? "is-on" : undefined}
+            aria-pressed={!!canvasDraft}
+            disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveTrim !== null || reducePreview != null}
+            onClick={() => {
+              if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
+              abandonEllipse(true);
+              symmetryDrag.current = null;
+              setSymmetryDraft(null);
+              beginCanvas();
+            }}
+          >
+            キャンバスサイズ
+          </button>
+          <button
+            type="button"
+            className="is-danger"
+            disabled={!ready || ask !== null || canvasDraft !== null || liveWarp !== null || liveTrim !== null || reducePreview != null}
+            onClick={() => {
+              const edge = isPixelSize(size) && size === height ? size : 64;
+              setAsk({ kind: "blank", size: edge });
+            }}
+          >
+            初期化
+          </button>
+          <button type="button" disabled={!ready || ask !== null} onClick={() => sheetInput.current?.click()}>
+            スプライトを読み込む
+          </button>
+        </div>
+      </div>
       <div className="pixel-work">
+      {pickMode ? (
+        <aside className="pixel-marker-col" aria-label="マーカー一覧" onPointerDown={(event) => event.stopPropagation()}>
+          <div className="pixel-fold-bar">
+            <span>マーカー一覧</span>
+          </div>
+          <div className="marker-list" key={pickTick}>
+            <p className="marker-list-title">{markerLayer ? markerLayer.name : "レイヤー"}</p>
+            {markerLayer?.kind === "image" ? <p className="marker-list-empty">画像レイヤーにはマーカーを置けません。右の通常レイヤーを選んでください。</p> : null}
+            {markerEditable && markerList.length === 0 && !pickDraft ? <p className="marker-list-empty">まだありません</p> : null}
+            {pickDraft ? (
+              <p className="marker-list-empty">
+                {pickDraft.length > 0
+                  ? `新しい範囲 ${pickDraft.length}ドット。矢印をキャンバスへドロップすると、この範囲だけのマーカーになります。`
+                  : "矢印をキャンバスへドロップするとマーカーを追加します。範囲はペンや塗りつぶしで描けます。"}
+              </p>
+            ) : activePick ? (
+              <p className="marker-list-empty">選択中のマーカーだけを編集しています。別の矢印をドロップすると、範囲を共有しない空のマーカーが追加されます。</p>
+            ) : null}
+            {markerList.length > 0 ? (
+              <ol>
+                {markerList.map((marker, index) => {
+                  const selected = marker.id === pickSelected && !pickDraft;
+                  return (
+                    <li
+                      key={marker.id}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 128));
+                        const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 52));
+                        setMarkerMenu({ id: marker.id, x, y });
+                      }}
+                    >
+                      <div className="marker-list-row">
+                        <button
+                          type="button"
+                          className={selected ? "marker-list-pick is-on" : "marker-list-pick"}
+                          aria-pressed={selected}
+                          aria-label={`${index + 1} ${pickMotion(marker) === "slide" ? "スライド" : "プッシュ"} ${marker.cells.length}ドット`}
+                          onClick={() => {
+                            selectMarker(marker.id);
+                          }}
+                        >
+                          <span className="marker-list-index">{index + 1}</span>
+                          <span className="marker-list-name">{pickMotion(marker) === "slide" ? "スライド" : "プッシュ"}</span>
+                          <span className={pickMotion(marker) === "slide" ? "pixel-motion-mark is-slide" : "pixel-motion-mark is-push"} style={{ transform: `rotate(${markerAngle(marker)}rad)` }} aria-hidden="true">
+                            →
+                          </span>
+                          <span className="marker-list-pace">{marker.cells.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="marker-list-remove"
+                          aria-label={`${index + 1} マーカーを削除`}
+                          disabled={markerPlay}
+                          onClick={() => {
+                            setPickDraft(null);
+                            setPickSelected(marker.id);
+                            const next = markerList.filter((entry) => entry.id !== marker.id);
+                            commitActivePicks(next);
+                            const first = next[0]?.id ?? null;
+                            setPickSelected(first);
+                            if (first == null) {
+                              setPickDraft([]);
+                              setPickTool("pen");
+                            }
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+            ) : null}
+          </div>
+        </aside>
+      ) : null}
       <div className="pixel-toolrail" role="toolbar" aria-label="編集ツール">
+        <div className="pixel-toolrail-tools">
         {TOOLS.map((entry) => (
           <button
             key={entry.id}
@@ -5850,39 +10454,126 @@ export function PixelBoard() {
             {entry.label}
           </button>
         ))}
-        <button
-          type="button"
-          className={tool === "warp" || liveWarp ? "is-on" : undefined}
-          aria-pressed={tool === "warp" || !!liveWarp}
-          disabled={!ready || ask !== null || paste !== null || liveCanvas !== null || liveTrim !== null}
-          onClick={() => {
-            if (pasteRef.current || canvasRef.current || trimRef.current) return;
-            abandonEllipse(true);
-            symmetryDrag.current = null;
-            setSymmetryDraft(null);
-            setTool("warp");
-            if (!warpRef.current) beginWarp();
-          }}
-        >
-          変形
-        </button>
+        </div>
+        <div className={stampOpen ? "pixel-stamp-pane is-open" : "pixel-stamp-pane"} aria-label="スタンプ" onPointerDown={(event) => event.stopPropagation()}>
+          <button
+            type="button"
+            className={tool === "stamp" ? "is-on" : undefined}
+            aria-pressed={tool === "stamp"}
+            aria-expanded={stampOpen}
+            onClick={() => {
+              moveRef.current = null;
+              setLayerMoving(false);
+              abandonEllipse(true);
+              symmetryDrag.current = null;
+              setSymmetryDraft(null);
+              setShapeOpen(false);
+              setTool("stamp");
+              setStampOpen((open) => !open);
+            }}
+          >
+            スタンプ
+          </button>
+          <button type="button" disabled={!ready || !stampsLoaded || ask !== null || reducePreview != null} onClick={registerStamp}>
+            登録
+          </button>
+          {stampOpen ? (
+            <>
+          <div className="pixel-stamp-preview">
+            <canvas ref={stampPreviewRef} width={1} height={1} aria-label="スタンプのプレビュー" />
+          </div>
+          <ul className="pixel-stamp-list">
+            {stamps.length === 0 ? <li className="pixel-stamp-empty">まだありません</li> : null}
+            {stamps.map((entry) => (
+              <li key={entry.id} className={entry.id === stampId ? "is-on" : undefined}>
+                {stampEdit?.id === entry.id ? (
+                  <input
+                    className="pixel-stamp-rename"
+                    value={stampEdit.text}
+                    aria-label="スタンプ名"
+                    autoFocus
+                    onChange={(event) => {
+                      const next = { id: entry.id, text: event.target.value };
+                      stampEditRef.current = next;
+                      setStampEdit(next);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        commitStampName();
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        stampEditRef.current = null;
+                        setStampEdit(null);
+                      }
+                    }}
+                    onBlur={() => {
+                      if (stampEditRef.current?.id === entry.id) commitStampName();
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="pixel-stamp-name"
+                    onClick={() => setStampId(entry.id)}
+                    onDoubleClick={() => {
+                      const next = { id: entry.id, text: entry.name };
+                      stampEditRef.current = next;
+                      setStampEdit(next);
+                    }}
+                  >
+                    {entry.name}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pixel-stamp-x"
+                  aria-label={`${entry.name}を削除`}
+                  onClick={() => setStampDelete({ id: entry.id, name: entry.name })}
+                >
+                  ×
+                </button>
+              </li>
+            ))}
+          </ul>
+            </>
+          ) : null}
+        </div>
       </div>
       <div className="pixel-center">
       <div
         className={gifOver ? "pixel-stage is-frame-drop" : "pixel-stage"}
         ref={stageRef}
-        onPointerDown={beginPan}
-        onPointerMove={movePan}
-        onPointerUp={endPan}
-        onPointerCancel={endPan}
+        onPointerDown={(event) => {
+          beginPan(event);
+          beginPenApproach(event);
+          beginOutsideGesture(event);
+        }}
+        onPointerMove={(event) => {
+          movePan(event);
+          movePenApproach(event);
+          moveOutsideGesture(event);
+        }}
+        onPointerUp={(event) => {
+          endPan(event);
+          endPenApproach(event);
+          endOutsideGesture(event);
+        }}
+        onPointerCancel={(event) => {
+          endPan(event);
+          endPenApproach(event);
+          endOutsideGesture(event);
+        }}
         onAuxClick={(event) => event.preventDefault()}
         onDragEnter={(event) => {
+          if (pickModeRef.current) return;
           if (!Array.from(event.dataTransfer.types).includes(GIF_FRAME_DRAG)) return;
           event.preventDefault();
           event.stopPropagation();
           setGifOver(true);
         }}
         onDragOver={(event) => {
+          if (pickModeRef.current) return;
           if (!Array.from(event.dataTransfer.types).includes(GIF_FRAME_DRAG)) return;
           event.preventDefault();
           event.stopPropagation();
@@ -5895,6 +10586,7 @@ export function PixelBoard() {
           setGifOver(false);
         }}
         onDrop={(event) => {
+          if (pickModeRef.current) return;
           if (!Array.from(event.dataTransfer.types).includes(GIF_FRAME_DRAG)) return;
           event.preventDefault();
           event.stopPropagation();
@@ -5903,14 +10595,19 @@ export function PixelBoard() {
         }}
       >
         {gifOver ? <p className="pixel-drop-hint">ドロップすると新しいキャンバスになります</p> : null}
+        {reducePreview ? <p className="pixel-reduce-banner">減色プレビュー中・編集できません</p> : null}
+        <span className="pixel-size-badge" aria-live="polite">
+          {size}×{height}
+        </span>
         <div
-          className="pixel-frame"
+          className={["pixel-frame", motionGhost?.over ? `is-motion-over is-${motionGhost.motion}` : ""].filter(Boolean).join(" ")}
           ref={frameRef}
           style={{
             width: frameW,
             height: frameH,
-            transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
-            ["--pixel-zoom" as string]: `${zoom}px`,
+            transform: `${pickMode ? "translate(-50%, -50%)" : `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`}${mirrorView ? " scaleX(-1)" : ""}`,
+            transformOrigin: "center center",
+            ["--pixel-zoom" as string]: `${displayZoom}px`,
           }}
         >
           <div className={backdrop === "checker" ? "pixel-checker" : `pixel-checker is-${backdrop}`} aria-hidden="true" />
@@ -5922,18 +10619,64 @@ export function PixelBoard() {
             style={{ width: frameW, height: frameH }}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
+            onPointerLeave={() => {
+              if (toolRef.current === "stamp") paintStampGhost(null);
+            }}
             onPointerUp={endStroke}
             onPointerCancel={cancelStroke}
             onContextMenu={(event) => {
               event.preventDefault();
             }}
           />
+          {pickMode && markerLogical && !markerPlay ? (
+            <DotPickOverlay
+              sourceRef={markerPlaneRef}
+              logical={markerLogical}
+              markers={overlayMarkers}
+              activeId={pickDraft ? -1 : pickSelected}
+              tool={pickTool === "arrow" ? null : pickTool}
+              brush={pickBrush}
+              blocking
+              mirrorX={mirrorView}
+              plane={markerPlane}
+              style={{ position: "absolute", inset: 0, width: frameW, height: frameH, zIndex: 4 }}
+              onPaint={paintMarkerSelection}
+            />
+          ) : null}
+          {pickMode && markerLogical && !markerPlay ? (
+            <PixelMotionArrows
+              markers={markerList}
+              activeId={pickDraft ? null : pickSelected}
+              enabled={markerEditable && !markerPlay}
+              mirrorX={mirrorView}
+              style={{ position: "absolute", inset: 0, width: frameW, height: frameH, zIndex: 6 }}
+              onSelect={selectMarker}
+              onAim={aimMarker}
+            />
+          ) : null}
           {grid ? <div className="pixel-grid" aria-hidden="true" /> : null}
-          {selection || lassoDraft || gradLine || symmetry || symmetryDraft || paste || warp || liveCanvas || liveTrim ? (
+          {tool === "stamp" ? <canvas ref={stampGhostRef} className="pixel-stamp-ghost" aria-hidden="true" /> : null}
+          {selection || lassoDraft || gradLine || paste || warp || liveCanvas || liveTrim ? (
             <canvas ref={selectMaskRef} className="pixel-select-mask" aria-hidden="true" />
           ) : null}
+          {selectOutlinePath || pasteOutlinePath || lassoPath || symmetryPath ? (
+            <svg className="pixel-select-mask" viewBox={`0 0 ${viewW} ${viewH}`} preserveAspectRatio="none" aria-hidden="true">
+              {selectOutlinePath ? (
+                <path d={selectOutlinePath} fill="none" stroke="#ffe14a" strokeWidth={selectStrokeWidth} strokeLinecap="square" vectorEffect="non-scaling-stroke" />
+              ) : null}
+              {lassoPath ? (
+                <path d={lassoPath} fill="none" stroke="#ffe14a" strokeWidth={selectStrokeWidth} strokeLinecap="square" vectorEffect="non-scaling-stroke" />
+              ) : null}
+              {pasteOutlinePath ? (
+                <path d={pasteOutlinePath} fill="none" stroke="#7dffb3" strokeWidth={selectStrokeWidth} strokeLinecap="square" strokeDasharray="2 2" vectorEffect="non-scaling-stroke" />
+              ) : null}
+              {symmetryPath ? (
+                <path d={symmetryPath} fill="none" stroke="#2ee6ff" strokeWidth={selectStrokeWidth} strokeLinecap="butt" vectorEffect="non-scaling-stroke" />
+              ) : null}
+            </svg>
+          ) : null}
         </div>
-        {selection && tool === "select" && !selecting && !paste && !warp && !liveCanvas && !liveTrim && !floatMove && selectPlace ? (
+        {selection && tool === "select" && !selecting && !paste && !warp && !liveCanvas && !liveTrim && !floatMove && selectPlace && !reducePreview ? (
           <div
             ref={selectMenuRef}
             className="pixel-select-menu is-follow"
@@ -6065,25 +10808,205 @@ export function PixelBoard() {
           </div>
         ) : null}
       </div>
+      {pickMode ? (
+        <div className="pixel-marker-bar" role="toolbar" aria-label="マーカー設置" onPointerDown={(event) => event.stopPropagation()}>
+          <span className="pixel-marker-title">マーカー設置モード</span>
+          <span className="dot-pick-span">
+            サイズ
+            <button type="button" aria-label="ペンサイズを下げる" disabled={pickBrush <= PICK_BRUSH_MIN || markerPlay} onClick={() => setPickBrush((sizeNow) => clampPickBrush(sizeNow - 1))}>
+              −
+            </button>
+            <span>{pickBrush}</span>
+            <button type="button" aria-label="ペンサイズを上げる" disabled={pickBrush >= PICK_BRUSH_MAX || markerPlay} onClick={() => setPickBrush((sizeNow) => clampPickBrush(sizeNow + 1))}>
+              ＋
+            </button>
+          </span>
+          {(["pen", "eraser", "fill", "rect"] as const).map((entry) => (
+            <button
+              key={entry}
+              type="button"
+              aria-pressed={pickTool === entry}
+              className={pickTool === entry ? "is-on" : undefined}
+              disabled={markerPlay || !markerEditable || (pickDraft == null && pickSelected == null)}
+              title={entry === "fill" ? "つながった描き込みを、このマーカーの選択範囲に足します" : undefined}
+              onClick={() => setPickTool(pickTool === entry ? null : entry)}
+            >
+              {entry === "pen" ? "ペン" : entry === "eraser" ? "消しゴム" : entry === "fill" ? "塗りつぶし" : "矩形"}
+            </button>
+          ))}
+          <button type="button" title="描かれているドットだけを、このマーカーの選択範囲にします" disabled={markerPlay || !markerEditable || (pickDraft == null && pickSelected == null)} onClick={selectAllOpaque}>
+            全選択
+          </button>
+          <button type="button" title="このマーカーの選択範囲だけを解除します" disabled={markerPlay || !markerEditable || (pickDraft == null && pickSelected == null)} onClick={() => setActiveCells([])}>
+            全消去
+          </button>
+          {PICK_MOTIONS.map((motion) => (
+            <button
+              key={motion.id}
+              type="button"
+              className={motion.id === "slide" ? "pixel-motion-tool is-slide" : "pixel-motion-tool is-push"}
+              aria-label={`${motion.label}矢印をキャンバスへドラッグ`}
+              title={`${motion.label}矢印。${motion.hint}。キャンバスへドラッグして追加します`}
+              disabled={markerPlay || !markerEditable}
+              onPointerDown={(event) => beginMotionDrag(event, motion.id)}
+              onPointerMove={moveMotionDrag}
+              onPointerUp={endMotionDrag}
+              onPointerCancel={cancelMotionDrag}
+            >
+              <svg viewBox="0 0 48 48" aria-hidden="true">
+                <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="currentColor" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              {motion.label}
+            </button>
+          ))}
+          <span className="dot-pick-span">
+            強度
+            <button type="button" aria-label="強さを下げる" disabled={!activePick || markerPlay || pickDraft != null || activeSpan <= PICK_SPAN_MIN} onClick={() => patchActivePick({ span: stepPickSpan(activeSpan, -1) })}>
+              −
+            </button>
+            <span>{activePick && pickDraft == null ? activeSpan.toFixed(2) : "—"}</span>
+            <button type="button" aria-label="強さを上げる" disabled={!activePick || markerPlay || pickDraft != null || activeSpan >= PICK_SPAN_MAX} onClick={() => patchActivePick({ span: stepPickSpan(activeSpan, 1) })}>
+              ＋
+            </button>
+          </span>
+          <button type="button" disabled={!activePick || markerPlay || pickDraft != null} onClick={duplicateActiveMarker}>
+            複製
+          </button>
+          <button type="button" disabled={markerPlay || !markerEditable || (!activePick && !(pickDraft && pickDraft.length > 0))} onClick={deleteActiveMarker}>
+            削除
+          </button>
+          <div className="pixel-zoom" role="group" aria-label="表示倍率">
+            <button
+              type="button"
+              aria-label="縮小"
+              disabled={displayZoom <= 1.05}
+              onClick={() => {
+                const fit = markerFitRef.current;
+                const current = markerZoomRef.current ?? (fit > 0 ? fit : displayZoom);
+                setMarkerZoom(Math.max(1, current - 1));
+              }}
+            >
+              −
+            </button>
+            <span>×{displayZoom >= 10 ? displayZoom.toFixed(0) : displayZoom.toFixed(1)}</span>
+            <button
+              type="button"
+              aria-label="拡大"
+              disabled={!(markerFit > 0) || displayZoom >= markerFit - 0.05}
+              onClick={() => {
+                const fit = markerFitRef.current;
+                if (!(fit > 0)) return;
+                const current = markerZoomRef.current ?? fit;
+                const next = Math.min(fit, current + 1);
+                setMarkerZoom(next >= fit - 0.05 ? null : next);
+              }}
+            >
+              ＋
+            </button>
+            <button type="button" onClick={() => setMarkerZoom(null)}>
+              画面フィット
+            </button>
+            <button type="button" className={grid ? "is-on" : undefined} aria-pressed={grid} title="ドットの境界を表示します。画像とマーカーは変わりません" onClick={() => setGrid((current) => !current)}>
+              グリッド
+            </button>
+          </div>
+          <button type="button" aria-pressed={markerPlay} className={markerPlay ? "is-on" : undefined} disabled={!markerCanPlay && !markerPlay} onClick={toggleMarkerPlay}>
+            {markerPlay ? "停止" : "再生"}
+          </button>
+          <button type="button" disabled={gifAsk != null} title="16枚のマーカーアニメーションを書き出します。保存先は次の画面で選べます" onClick={() => openMarkerGif("all", null)}>
+            GIF書き出し
+          </button>
+          <button type="button" onClick={leaveMarkerStudio}>
+            終了
+          </button>
+        </div>
+      ) : null}
+      {motionGhost ? (
+        <span className={motionGhost.motion === "slide" ? "pixel-motion-ghost is-slide" : "pixel-motion-ghost is-push"} style={{ left: motionGhost.x, top: motionGhost.y }} aria-hidden="true">
+          <svg viewBox="0 0 48 48">
+            <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="#1c1408" strokeWidth="8" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M8 24h22M22 12l12 12-12 12" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </span>
+      ) : null}
       <div className="pixel-split" role="separator" aria-orientation="horizontal" aria-label="キャンバスとメニューの境界" onPointerDown={beginSplit} />
-      <div className="pixel-dock" style={dockPx != null ? { minHeight: dockPx } : undefined}>
+      <div
+        ref={dockRef}
+        className="pixel-dock"
+        style={{
+          minHeight: dockMin,
+          maxHeight: dockPx != null ? Math.max(dockPx, dockMin) : "none",
+          ...(dockPx != null ? { height: Math.max(dockPx, dockMin) } : {}),
+        }}
+      >
         <div className="pixel-tool-rows">
-          <div className="pixel-tools pixel-menu-line" role="toolbar" aria-label="編集操作">
-            <button type="button" disabled={!ready || ask !== null || !canUndo || liveWarp !== null || canvasDraft !== null || liveTrim !== null} onClick={undoPixels}>
-              アンドゥ
-            </button>
-            <button type="button" disabled={!ready || ask !== null || !canRedo || liveWarp !== null || canvasDraft !== null || liveTrim !== null} onClick={redoPixels}>
-              リドゥ
-            </button>
-            <button type="button" disabled={!ready || ask !== null || liveWarp !== null || canvasDraft !== null || liveTrim !== null} onClick={askWipe}>
-              全消去
-            </button>
-            <button type="button" disabled={!ready || ask !== null || liveWarp !== null || canvasDraft !== null || liveTrim !== null} onClick={flipHorizontal}>
-              左右反転
+          <div className="pixel-tools pixel-menu-line pixel-menu-grouped" role="toolbar" aria-label="編集操作">
+            <div className="pixel-menu-pack">
+              <button type="button" className="is-history" disabled={!ready || ask !== null || !canUndo || liveWarp !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} onClick={undoPixels}>
+                戻す
+              </button>
+              <button type="button" className="is-history" disabled={!ready || ask !== null || !canRedo || liveWarp !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} onClick={redoPixels}>
+                やり直す
+              </button>
+            </div>
+            <div className="pixel-menu-pack">
+              <button type="button" className={perfect ? "is-on" : undefined} aria-pressed={perfect} onClick={() => setPerfect((current) => !current)}>
+                ピクセルパーフェクト {perfect ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || layerRows.find((layer) => layer.id === activeLayerId)?.kind === "image" || reducePreview != null}
+                title="選択中の通常レイヤーの外側に、1pxのフチを新しいレイヤーで作ります。元のレイヤーは変えません。"
+                onClick={() => setOutlineOpen(true)}
+              >
+                アウトライン追加
+              </button>
+            </div>
+            <div className="pixel-menu-pack">
+              <button type="button" className="is-danger" disabled={!ready || ask !== null || liveWarp !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} onClick={askWipe}>
+                全消去
+              </button>
+              {alphaUsed ? (
+                <button
+                  type="button"
+                  className="is-ink-blue"
+                  disabled={!ready || ask !== null || liveWarp !== null || canvasDraft !== null || liveTrim !== null || paste !== null || floatMove !== null || reducePreview != null}
+                  title="透明度編集で付けた半透明だけを消します。ドットの色・形・位置は残し、不透明に戻します。"
+                  onClick={clearPartialInk}
+                >
+                  半透明全消去
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <div className="pixel-tools pixel-menu-line" role="toolbar" aria-label="選択と変形">
+            <button
+              type="button"
+              disabled={!selection || !ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || reducePreview != null}
+              title="選択範囲の枠だけを解除します。ドットや画像は消しません"
+              onClick={deleteSelectionMask}
+            >
+              範囲削除
             </button>
             <button
               type="button"
-              disabled={!clip || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null}
+              disabled={!ready || ask !== null || liveWarp !== null || canvasDraft !== null || liveTrim !== null || paste !== null || floatMove !== null || reducePreview != null}
+              title="通常は描いたドットを選びます。透明度の編集中は、透明度を付けたドットだけを選び、不透明な元の絵は選びません。"
+              onClick={selectAllDrawn}
+            >
+              描画部分のみ選択
+            </button>
+            <button
+              type="button"
+              disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || reducePreview != null}
+              title="範囲選択中はその中だけ、なければ編集中のレイヤー全体をコピーします。キャンバスは変わりません"
+              onClick={copyPixels}
+            >
+              コピー
+            </button>
+            <button
+              type="button"
+              disabled={!clip || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || reducePreview != null}
               onClick={() => {
                 if (!pixelClipboard.clip || pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
                 abandonEllipse(true);
@@ -6096,132 +11019,26 @@ export function PixelBoard() {
             </button>
             <button
               type="button"
-              className={liveTrim ? "is-on" : undefined}
-              aria-pressed={!!liveTrim}
-              disabled={!ready || ask !== null || paste !== null || liveWarp !== null || canvasDraft !== null}
+              className={tool === "warp" || liveWarp ? "is-on" : undefined}
+              aria-pressed={tool === "warp" || !!liveWarp}
+              disabled={!ready || ask !== null || paste !== null || liveCanvas !== null || liveTrim !== null || reducePreview != null}
               onClick={() => {
-                if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
+                if (pasteRef.current || canvasRef.current || trimRef.current) return;
                 abandonEllipse(true);
                 symmetryDrag.current = null;
                 setSymmetryDraft(null);
-                beginTrim();
+                setTool("warp");
+                if (!warpRef.current) beginWarp();
               }}
             >
-              透明余白をトリミング
+              変形
             </button>
-            <div className="pixel-zoom" role="group" aria-label="表示倍率">
-              <button
-                type="button"
-                disabled={zoom <= PIXEL_ZOOM_MIN}
-                onClick={() => {
-                  const next = Math.max(PIXEL_ZOOM_MIN, zoom - 1);
-                  zoomPickRef.current = next;
-                  setZoomPick(next);
-                  scheduleSave();
-                }}
-              >
-                −
-              </button>
-              <span>×{zoom}</span>
-              <button
-                type="button"
-                disabled={zoom >= PIXEL_ZOOM_MAX}
-                onClick={() => {
-                  const next = Math.min(PIXEL_ZOOM_MAX, zoom + 1);
-                  zoomPickRef.current = next;
-                  setZoomPick(next);
-                  scheduleSave();
-                }}
-              >
-                ＋
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  fitCanvas();
-                  scheduleSave();
-                }}
-              >
-                画面フィット
-              </button>
-            </div>
-            <span className="pixel-menu-gap" aria-hidden="true" />
-            <div className="pixel-zoom pixel-ground" role="group" aria-label="下地">
-              <span className="pixel-ground-label">下地</span>
-              <button type="button" className={backdrop === "checker" ? "is-on" : undefined} aria-pressed={backdrop === "checker"} aria-label="背景を市松模様にする" onClick={() => chooseBackdrop("checker")}>
-                透明
-              </button>
-              {(
-                [
-                  ["white", "白"],
-                  ["green", "緑"],
-                  ["black", "黒"],
-                ] as const
-              ).map(([id, label]) => (
-                <button key={id} type="button" className={backdrop === id ? "is-on" : undefined} aria-pressed={backdrop === id} onClick={() => chooseBackdrop(id)}>
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="pixel-tools pixel-menu-line" role="toolbar" aria-label="描画設定">
-            <button type="button" className={perfect ? "is-on" : undefined} aria-pressed={perfect} onClick={() => setPerfect((current) => !current)}>
-              ピクセルパーフェクト {perfect ? "ON" : "OFF"}
+            <button type="button" data-warp-flip="" disabled={!ready || ask !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} title="選択がなければ今のレイヤーをすぐ反転します。選択中や変形中は、プレビューだけを反転します" onClick={flipHorizontal}>
+              左右反転
             </button>
-            <button type="button" className={alphaEdit ? "is-on" : undefined} aria-pressed={alphaEdit} onClick={() => setAlphaEdit((current) => !current)}>
-              透明度
+            <button type="button" data-warp-flip="" disabled={!ready || ask !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} title="選択がなければ今のレイヤーをすぐ反転します。選択中や変形中は、プレビューだけを反転します" onClick={flipVertical}>
+              上下反転
             </button>
-            {alphaUsed ? (
-              <button
-                type="button"
-                className={alphaOn ? "is-on" : undefined}
-                aria-pressed={alphaOn}
-                onClick={() => {
-                  const next = !alphaOnRef.current;
-                  alphaOnRef.current = next;
-                  const tab = currentTab();
-                  if (tab) tab.alphaOn = next;
-                  setAlphaOn(next);
-                  setRev((value) => value + 1);
-                  scheduleSave();
-                }}
-              >
-                透明度反映 {alphaOn ? "ON" : "OFF"}
-              </button>
-            ) : null}
-            <button type="button" className={grid ? "is-on" : undefined} aria-pressed={grid} onClick={() => setGrid((current) => !current)}>
-              グリッド
-            </button>
-          </div>
-          <div className="pixel-tools pixel-menu-line" role="toolbar" aria-label="キャンバス">
-            <button
-              type="button"
-              disabled={!ready || ask !== null || canvasDraft !== null || liveWarp !== null || liveTrim !== null}
-              onClick={() => {
-                const edge = isPixelSize(size) && size === height ? size : 64;
-                setAsk({ kind: "blank", size: edge });
-              }}
-            >
-              リセット
-            </button>
-            <button
-              type="button"
-              className={canvasDraft ? "is-on" : undefined}
-              aria-pressed={!!canvasDraft}
-              disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveTrim !== null}
-              onClick={() => {
-                if (pasteRef.current || warpRef.current || canvasRef.current || trimRef.current) return;
-                abandonEllipse(true);
-                symmetryDrag.current = null;
-                setSymmetryDraft(null);
-                beginCanvas();
-              }}
-            >
-              キャンバスサイズ
-            </button>
-            <span className="pixel-size-readout" aria-live="polite">
-              {size}×{height}
-            </span>
           </div>
           {liveWarp ? (
             <div className="pixel-tools pixel-warp">
@@ -6283,13 +11100,17 @@ export function PixelBoard() {
                 補間
                 <select
                   aria-label="変形の補間"
+                  title="ドットは高解像度で変形してから、元の色のまま戻します"
                   value={liveWarp.filter}
                   onChange={(event) => {
                     const current = warpRef.current;
                     if (!current) return;
-                    publishWarp({ ...current, filter: event.target.value === "bilinear" ? "bilinear" : "nearest" });
+                    const value = event.target.value;
+                    const filter: WarpLive["filter"] = value === "bilinear" ? "bilinear" : value === "dot" ? "dot" : "nearest";
+                    publishWarp({ ...current, filter });
                   }}
                 >
+                  <option value="dot">ドット</option>
                   <option value="nearest">最近傍</option>
                   <option value="bilinear">滑らか</option>
                 </select>
@@ -6308,6 +11129,7 @@ export function PixelBoard() {
             </div>
           ) : null}
         </div>
+        <div className="pixel-menu-rule" role="separator" aria-orientation="horizontal" />
         <div className="pixel-bottom">
           <div className="pixel-colors">
             {alphaEdit ? (
@@ -6317,16 +11139,81 @@ export function PixelBoard() {
               </div>
             ) : (
               <div className="pixel-color-head">
-                <button type="button" className={colorId === "clear" ? "pixel-clear is-on" : "pixel-clear"} aria-pressed={colorId === "clear"} aria-label="透明" onClick={() => chooseColor("clear")}>
-                  透明
-                </button>
+                <span className="pixel-palette-heading">カラーパレット</span>
                 <span className="pixel-current" style={chosen ? { background: colorCss(chosen) } : undefined} aria-hidden="true" />
                 <span className="pixel-current-name">{chosen ? `RGB ${chosen.r} ${chosen.g} ${chosen.b}` : "透明"}</span>
+                {reduceMode || reducedOn ? (
+                  <>
+                    <span className="pixel-reduce-toggle" role="group" aria-label="モード">
+                      <button
+                        type="button"
+                        title="減色モードを終了するか確認します"
+                        onClick={() => setReduceModeAsk(true)}
+                      >
+                        通常
+                      </button>
+                      <button
+                        type="button"
+                        className="is-on"
+                        aria-pressed={true}
+                        aria-haspopup="dialog"
+                        title="減色"
+                        onClick={openReduceDialog}
+                      >
+                        減色
+                      </button>
+                    </span>
+                    <span className="pixel-reduce-status">減色中</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="pixel-reduce-toggle" role="group" aria-label="色数パレット">
+                      <button
+                        type="button"
+                        className={palettePick === "normal" ? "is-on" : undefined}
+                        aria-pressed={palettePick === "normal"}
+                        title="通常モード"
+                        onClick={() => setPalettePick("normal")}
+                      >
+                        通常
+                      </button>
+                      {(
+                        [
+                          [16, "16色", PALETTE_PRESETS[16].name],
+                          [32, "32色", PALETTE_PRESETS[32].name],
+                          [64, "64色", PALETTE_PRESETS[64].name],
+                          [128, "128色", PALETTE_PRESETS[128].name],
+                          [256, "256色", PALETTE_PRESETS[256].name],
+                        ] as const
+                      ).map(([id, label, title]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className={palettePick === id ? "is-on" : undefined}
+                          aria-pressed={palettePick === id}
+                          title={title}
+                          onClick={() => setPalettePick(id)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </span>
+                    <button type="button" className="pixel-reduce-open" aria-haspopup="dialog" title="減色" onClick={openReduceDialog}>
+                      減色
+                    </button>
+                  </>
+                )}
               </div>
             )}
             <div className="pixel-palette-row">
             <div className="pixel-palette-main">
-            <div className="pixel-palette-scroll">
+            <div className={alphaEdit ? "pixel-palette-scroll is-alpha" : "pixel-palette-scroll"}>
+            {pickingReduced ? (
+              <div className="pixel-recolor-banner">
+                <span>選んだ色に、同じ色のドットも変わります。</span>
+                <button type="button" onClick={() => setRecolorIndex(null)}>キャンセル</button>
+              </div>
+            ) : null}
               {alphaEdit ? (
                 <div className="pixel-swatches is-alpha" role="listbox" aria-label="透明度">
                   {ALPHA_PERCENTS.map((percent) => {
@@ -6345,133 +11232,233 @@ export function PixelBoard() {
                     );
                   })}
                 </div>
-              ) : usedColors.length > 0 && paletteView ? (
-                <>
-                  <div className="pixel-swatches is-used" role="listbox" aria-label="使用色">
-                    {usedColors.map((color) => {
-                      const on = rgbOn(color);
+              ) : reducedOn && !pickingReduced ? (
+                <div className="pixel-reduced-pane">
+                  {reduced ? (
+                  <div className="pixel-reduced-board">
+                  <div className="pixel-palette-bank" role="group" aria-label={`${reduced.count}色の保存パレット`}>
+                    {(() => {
+                      const ready = initialPaletteReady(reduced, reducedInitial);
                       return (
                         <button
-                          key={`${color.r}-${color.g}-${color.b}`}
                           type="button"
-                          role="option"
-                          aria-selected={on}
-                          aria-label={`色 ${color.r} ${color.g} ${color.b}`}
-                          className={on ? "is-on" : undefined}
-                          style={{ background: colorCss(color) }}
-                          onClick={() => chooseColor({ r: color.r, g: color.g, b: color.b })}
-                        />
+                          className={ready ? "is-initial" : "is-empty is-initial"}
+                          aria-disabled={ready ? undefined : true}
+                          title={ready ? "減色直後のパレットに戻す" : "初期パレットはまだありません"}
+                          onClick={() => {
+                            if (!ready) return;
+                            applyInitialPalette();
+                          }}
+                        >
+                          初期
+                        </button>
+                      );
+                    })()}
+                    {Array.from({ length: 5 }, (_, index) => {
+                      const saved = paletteBank[reduced.count]?.[index] ?? null;
+                      return (
+                        <button
+                          key={`${reduced.count}-${index}`}
+                          type="button"
+                          className={saved ? "is-filled" : "is-empty"}
+                          aria-disabled={saved ? undefined : true}
+                          title={saved ? `${reduced.count}色の保存枠 ${index + 1} を適用` : `${reduced.count}色の保存枠 ${index + 1} は空です`}
+                          onClick={() => {
+                            if (!saved) return;
+                            applySavedPalette(index);
+                          }}
+                        >
+                          {index + 1}
+                        </button>
                       );
                     })}
                   </div>
-                  <div className="pixel-palette-gap" aria-hidden="true" />
-                  <div className="pixel-swatches" role="listbox" aria-label="追加色">
-                    {paletteView.extra.filter((color) => isPaletteMono(color) == null).map((color) => {
-                      const index = paletteIndex(color);
-                      const on = index != null && colorId === index;
-                      return (
+                  <div className="pixel-palette-fit">
+                  <Honeycomb
+                    label="減色パレット"
+                    clearHex
+                    clearOn={colorId === "clear"}
+                    onClear={() => chooseColor("clear")}
+                    cells={reduced.slots.map((slot, index) => {
+                      const on = slot != null && rgbOn({ ...slot, a: 255 });
+                      return {
+                        key: `reduced-${index}`,
+                        color: slot,
+                        selected: on,
+                        label: slot ? `減色 ${slot.r} ${slot.g} ${slot.b}` : "空欄",
+                        title: slot ? "クリックで描画色。右クリックで色を変更" : "色が未設定です。右クリックで色を設定",
+                        onClick: () => {
+                          if (!slot) return;
+                          chooseColor(paletteIndex(slot) ?? slot);
+                        },
+                        onContextMenu: (event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          if (floatMove || ask !== null) return;
+                          const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 160));
+                          const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 48));
+                          setReduceMenu({ index, x, y });
+                        },
+                      };
+                    })}
+                  />
+                  </div>
+                  <div className="pixel-clear-column">
+                    <button type="button" className="pixel-palette-action" onClick={editReducedPalette}>パレットを編集する</button>
+                    <button type="button" className="pixel-palette-action" onClick={() => { setBankOverwrite(null); setBankOpen(true); }}>パレットを保存する</button>
+                  </div>
+                  </div>
+                  ) : (
+                    <p className="pixel-reduce-empty">減色ボタンで色数を選び、プレビューを確認してから実行します。</p>
+                  )}
+                </div>
+              ) : (
+                <div className="pixel-normal-split">
+                  <section className="pixel-normal-wheel" aria-label={palettePick === "normal" ? "通常カラーパレット" : `${palettePick}色パレット`}>
+                    <div className="pixel-palette-fit">
+                      {palettePick === "normal" ? (
+                      <ColorWheel
+                        color={chosen}
+                        light={wheelLight}
+                        onPick={(rgb) => takeColor(rgb, paletteIndex(rgb) ?? rgb)}
+                      />
+                      ) : (
+                      <Honeycomb
+                        label={`${palettePick}色`}
+                        cells={(() => {
+                          const colors = presetPalette(palettePick);
+                          const center = nearestWhiteIndex(colors);
+                          return colors.map((color, index) => {
+                            const basis = { r: color.r, g: color.g, b: color.b };
+                            const shown = shiftPaletteLight(basis, index === center ? 0 : wheelLight);
+                            const indexOnCube = paletteIndex(shown);
+                            return {
+                              key: `preset-${palettePick}-${index}`,
+                              color: shown,
+                              basis,
+                              selected: rgbOn({ ...shown, a: 255 }),
+                              label: `色 ${shown.r} ${shown.g} ${shown.b}`,
+                              onClick: () => takeColor(shown, indexOnCube ?? shown),
+                            };
+                          });
+                        })()}
+                      />
+                      )}
+                    </div>
+                    <div className="pixel-wheel-side">
+                      <div className="pixel-wheel-fixed" role="group" aria-label="固定色">
+                        <button type="button" className={chosen && chosen.r === 255 && chosen.g === 255 && chosen.b === 255 ? "is-white is-on" : "is-white"} aria-pressed={chosen?.r === 255 && chosen?.g === 255 && chosen?.b === 255} onClick={() => takeColor({ r: 255, g: 255, b: 255 }, paletteIndex({ r: 255, g: 255, b: 255 }) ?? { r: 255, g: 255, b: 255 })}>
+                          白
+                        </button>
+                        <button type="button" className={chosen && chosen.r === 0 && chosen.g === 0 && chosen.b === 0 ? "is-black is-on" : "is-black"} aria-pressed={chosen?.r === 0 && chosen?.g === 0 && chosen?.b === 0} onClick={() => takeColor({ r: 0, g: 0, b: 0 }, paletteIndex({ r: 0, g: 0, b: 0 }) ?? { r: 0, g: 0, b: 0 })}>
+                          黒
+                        </button>
+                        <button type="button" className={colorId === "clear" ? "is-clear is-on" : "is-clear"} aria-pressed={colorId === "clear"} aria-label="透明" onClick={() => chooseColor("clear")}>
+                          透明
+                        </button>
+                      </div>
+                      <div className="pixel-wheel-tune" role="group" aria-label="明度">
+                        <span>明度</span>
+                        <button type="button" aria-label="明度を下げる" disabled={wheelLight <= -LIGHT_LIMIT} onClick={() => setWheelLight((step) => Math.max(-LIGHT_LIMIT, step - 1))}>
+                          －
+                        </button>
+                        <span className="pixel-wheel-step">{lightLabel(wheelLight)}</span>
+                        <button type="button" aria-label="明度を上げる" disabled={wheelLight >= LIGHT_LIMIT} onClick={() => setWheelLight((step) => Math.min(LIGHT_LIMIT, step + 1))}>
+                          ＋
+                        </button>
+                      </div>
+                    </div>
+                  </section>
+                  <section className="pixel-normal-side">
+                    <h3>近似色</h3>
+                    <div className="pixel-approx" role="listbox" aria-label="近似色">
+                      <div className="pixel-approx-grid">
+                        {approxBands.white.map((color, index) => (
+                          <button
+                            key={`w-${index}`}
+                            type="button"
+                            role="option"
+                            aria-label={`白方向 ${color.r} ${color.g} ${color.b}`}
+                            style={{ background: colorCss({ ...color, a: 255 }) }}
+                            onClick={() => {
+                              const indexOnCube = paletteIndex(color);
+                              takeColor(color, indexOnCube != null ? indexOnCube : color);
+                            }}
+                          />
+                        ))}
+                        <span className="pixel-approx-pad" aria-hidden="true" />
+                        <span className="pixel-approx-pad" aria-hidden="true" />
+                        <span className="pixel-approx-pad" aria-hidden="true" />
                         <button
-                          key={`x-${color.r}-${color.g}-${color.b}`}
                           type="button"
                           role="option"
-                          aria-selected={on}
-                          aria-label={`色 ${color.r} ${color.g} ${color.b}`}
-                          className={on ? "is-on" : undefined}
-                          style={{ background: colorCss(color) }}
+                          className={chosen ? "is-current" : "is-current is-clear"}
+                          aria-selected="true"
+                          aria-label={chosen ? `現在の色 ${chosen.r} ${chosen.g} ${chosen.b}` : "現在の色 透明"}
+                          style={chosen ? { background: colorCss(chosen) } : undefined}
                           onClick={() => {
-                            if (index != null) chooseColor(index);
+                            if (pickingReduced) {
+                              if (!chosen) return;
+                              takeColor(chosen, colorId);
+                              return;
+                            }
+                            chooseColor(colorId);
                           }}
                         />
-                      );
-                    })}
-                  </div>
-                </>
-              ) : (
-                <div className="pixel-swatches" role="listbox" aria-label="512色">
-                  {PIXEL_PALETTE_ORDER.map((index) => {
-                    const color = PIXEL_PALETTE[index];
-                    if (!color) return null;
-                    return (
-                      <button
-                        key={index}
-                        type="button"
-                        role="option"
-                        aria-selected={colorId === index}
-                        aria-label={`色 ${color.r} ${color.g} ${color.b}`}
-                        className={colorId === index ? "is-on" : undefined}
-                        style={{ background: colorCss(color) }}
-                        onClick={() => chooseColor(index)}
-                      />
-                    );
-                  })}
+                        <span className="pixel-approx-pad" aria-hidden="true" />
+                        <span className="pixel-approx-pad" aria-hidden="true" />
+                        <span className="pixel-approx-pad" aria-hidden="true" />
+                        {approxBands.black.map((color, index) => (
+                          <button
+                            key={`b-${index}`}
+                            type="button"
+                            role="option"
+                            aria-label={`黒方向 ${color.r} ${color.g} ${color.b}`}
+                            style={{ background: colorCss({ ...color, a: 255 }) }}
+                            onClick={() => {
+                              const indexOnCube = paletteIndex(color);
+                              takeColor(color, indexOnCube != null ? indexOnCube : color);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  </section>
+                  <section className="pixel-normal-side">
+                    <h3>色履歴</h3>
+                    <div className="pixel-drops-fit">
+                    <div className="pixel-drops" role="listbox" aria-label="色履歴">
+                      {Array.from({ length: 25 }, (_, index) => {
+                        const pick = paintHistory[index];
+                        if (pick == null) return <span key={`empty-${index}`} className="pixel-drop-empty" aria-hidden="true" />;
+                        const swatch = isRgbPick(pick) ? { r: pick.r, g: pick.g, b: pick.b, a: 255 } : (PIXEL_PALETTE[pick] ?? null);
+                        if (!swatch) return <span key={`empty-${index}`} className="pixel-drop-empty" aria-hidden="true" />;
+                        const on = inkKey(pick) === inkKey(colorId);
+                        return (
+                          <button
+                            key={inkKey(pick)}
+                            type="button"
+                            role="option"
+                            aria-selected={on}
+                            aria-label={`履歴 ${swatch.r} ${swatch.g} ${swatch.b}`}
+                            className={on ? "is-on" : undefined}
+                            style={{ background: colorCss(swatch) }}
+                            onClick={() => {
+                              if (pickingReduced) {
+                                takeColor(swatch, pick);
+                                return;
+                              }
+                              chooseColor(pick);
+                            }}
+                          />
+                        );
+                      })}
+                    </div>
+                    </div>
+                  </section>
                 </div>
               )}
             </div>
-            {drops.length > 0 ? (
-            <div className="pixel-drops" role="listbox" aria-label="スポイト履歴">
-              {drops.map((pick) => {
-                const swatch = pick === "clear" ? null : isRgbPick(pick) ? { r: pick.r, g: pick.g, b: pick.b, a: 255 } : (PIXEL_PALETTE[pick] ?? null);
-                const on = inkKey(pick) === inkKey(colorId);
-                return (
-                  <button
-                    key={inkKey(pick)}
-                    type="button"
-                    role="option"
-                    aria-selected={on}
-                    aria-label={pick === "clear" || !swatch ? "履歴 透明" : `履歴 ${swatch.r} ${swatch.g} ${swatch.b}`}
-                    className={[pick === "clear" ? "is-clear" : "", on ? "is-on" : ""].filter(Boolean).join(" ") || undefined}
-                    style={swatch ? { background: colorCss(swatch) } : undefined}
-                    onClick={() => chooseColor(pick)}
-                  />
-                );
-              })}
-            </div>
-            ) : null}
-            </div>
-            <div className="pixel-approx" role="listbox" aria-label="近似値カラーパレット">
-              <div className="pixel-approx-grid">
-                {approxBands.white.map((color, index) => (
-                  <button
-                    key={`w-${index}`}
-                    type="button"
-                    role="option"
-                    aria-label={`白方向 ${color.r} ${color.g} ${color.b}`}
-                    style={{ background: colorCss({ ...color, a: 255 }) }}
-                    onClick={() => {
-                      const indexOnCube = paletteIndex(color);
-                      chooseColor(indexOnCube != null ? indexOnCube : color);
-                    }}
-                  />
-                ))}
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                <button
-                  type="button"
-                  role="option"
-                  className={chosen ? "is-current" : "is-current is-clear"}
-                  aria-selected="true"
-                  aria-label={chosen ? `現在の色 ${chosen.r} ${chosen.g} ${chosen.b}` : "現在の色 透明"}
-                  style={chosen ? { background: colorCss(chosen) } : undefined}
-                  onClick={() => chooseColor(colorId)}
-                />
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                <span className="pixel-approx-pad" aria-hidden="true" />
-                {approxBands.black.map((color, index) => (
-                  <button
-                    key={`b-${index}`}
-                    type="button"
-                    role="option"
-                    aria-label={`黒方向 ${color.r} ${color.g} ${color.b}`}
-                    style={{ background: colorCss({ ...color, a: 255 }) }}
-                    onClick={() => {
-                      const indexOnCube = paletteIndex(color);
-                      chooseColor(indexOnCube != null ? indexOnCube : color);
-                    }}
-                  />
-                ))}
-              </div>
             </div>
             </div>
           </div>
@@ -6481,16 +11468,28 @@ export function PixelBoard() {
       </div>
       <div className="pixel-layer-split" role="separator" aria-orientation="vertical" aria-label="レイヤー一覧の幅" onPointerDown={beginLayerWidth} />
       <div className="pixel-side" style={{ width: Math.max(256, layerWidth) }}>
-      <div className="pixel-overview" aria-label="全体プレビュー">
-        <canvas ref={overviewRef} className="pixel-overview-canvas" width={size} height={height} aria-label="キャンバス全体のプレビュー" />
+      <div className={sampleFolded ? "pixel-overview is-folded" : "pixel-overview"}>
+        <div className="pixel-fold-bar">
+          <span>ドット見本</span>
+          <button type="button" aria-expanded={!sampleFolded} aria-label={sampleFolded ? "ドット見本を開く" : "ドット見本を畳む"} onClick={() => setSampleFolded((current) => !current)}>
+            {sampleFolded ? "開く" : "畳む"}
+          </button>
+        </div>
+        <div className="pixel-overview-frame">
+          <canvas ref={overviewRef} className="pixel-overview-canvas" width={size} height={height} aria-label="キャンバス全体のプレビュー" />
+        </div>
       </div>
       <aside className="pixel-layers" aria-label="レイヤー">
         <div className="pixel-layer-head">
           <span>レイヤー</span>
-          <button type="button" onClick={addLayer} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null}>
+          <button type="button" onClick={addLayer} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || reducePreview != null}>
             追加
           </button>
+          <button type="button" className={pickMode ? "is-on" : undefined} aria-pressed={pickMode} aria-label="マーカー設置モード" onClick={enterLayerPicks} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || reducePreview != null}>
+            マーカー
+          </button>
         </div>
+        {pickMode ? <p className="pixel-layer-note">キャンバスの大きさが変わったときだけ、各レイヤーのマーカー位置を合わせます。ドットの描き直しでは動かしません。</p> : null}
         {layerRows.find((layer) => layer.id === activeLayerId)?.kind === "image" ? (
           <>
             <p className="pixel-layer-note">画像レイヤーは完成画像に入りません</p>
@@ -6524,8 +11523,14 @@ export function PixelBoard() {
                 event.preventDefault();
                 event.stopPropagation();
                 if (floatMoveRef.current) return;
+                if (pickModeRef.current) {
+                  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 176));
+                  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 52));
+                  setLayerMenu({ id: layer.id, x, y, mode: "gif" });
+                  return;
+                }
                 selectLayer(layer.id);
-                setLayerMenu({ id: layer.id, x: event.clientX, y: event.clientY });
+                setLayerMenu({ id: layer.id, x: event.clientX, y: event.clientY, mode: "edit" });
               }}
             >
               {layerGap === index ? <span className="pixel-layer-gap" /> : null}
@@ -6547,13 +11552,26 @@ export function PixelBoard() {
                   )}
                 </svg>
               </button>
-              <label className="pixel-layer-ref" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+              <label
+                className="pixel-layer-ref"
+                onPointerDown={(event) => beginMultiDrag(event, layer.id)}
+                onPointerMove={moveMultiDrag}
+                onPointerUp={endMultiDrag}
+                onPointerCancel={endMultiDrag}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (multiPointer.current) event.preventDefault();
+                }}
+              >
                 <input
                   type="checkbox"
                   aria-label={`${layer.name}を複数参照`}
                   checked={layer.id !== activeLayerId && multiRef.includes(layer.id)}
                   disabled={layer.id === activeLayerId}
-                  onChange={() => toggleMultiRef(layer.id)}
+                  onChange={() => {
+                    if (multiPointer.current) return;
+                    toggleMultiRef(layer.id);
+                  }}
                 />
               </label>
               {renameId === layer.id ? (
@@ -6614,7 +11632,7 @@ export function PixelBoard() {
                 </button>
               )}
               {layer.kind === "image" ? <span className="pixel-layer-badge">画像</span> : null}
-              <button type="button" className="pixel-layer-x" aria-label={`${layer.name}を削除`} disabled={layerRows.length <= 1} onClick={() => deleteLayer(layer.id)}>
+              <button type="button" className="pixel-layer-x" aria-label={`${layer.name}を削除`} disabled={layerRows.length <= 1 || reducePreview != null} onClick={() => deleteLayer(layer.id)}>
                 ×
               </button>
               <button
@@ -6675,7 +11693,13 @@ export function PixelBoard() {
             )
           : null}
       </aside>
-        <div className="pixel-tab-col">
+        <div className={tabsFolded ? "pixel-tab-col is-folded" : "pixel-tab-col"}>
+          <div className="pixel-fold-bar">
+            <span>タブ</span>
+            <button type="button" aria-expanded={!tabsFolded} aria-label={tabsFolded ? "タブ一覧を開く" : "タブ一覧を畳む"} onClick={toggleTabFold}>
+              {tabsFolded ? "開く" : "畳む"}
+            </button>
+          </div>
           <input
             ref={sheetInput}
             type="file"
@@ -6688,69 +11712,131 @@ export function PixelBoard() {
               if (file) void openSheet(file, file.name);
             }}
           />
-          <div
-            className="pixel-sheet-well"
-            onDragOver={(event) => {
-              if (isInternalDrag(Array.from(event.dataTransfer.types))) return;
-              event.preventDefault();
-              event.stopPropagation();
-              event.dataTransfer.dropEffect = "copy";
-            }}
-            onDrop={(event) => {
-              if (isInternalDrag(Array.from(event.dataTransfer.types))) return;
-              event.preventDefault();
-              event.stopPropagation();
-              const file = imageFilesFrom(event.dataTransfer)[0];
-              if (!file) {
-                notify("シートとして読める画像がありません。キャンバスは変えていません。");
-                return;
-              }
-              void openSheet(file, file.name);
-            }}
-          >
-            シートをドロップ
-          </div>
           <div className="pixel-tab-board">
             <div className="pixel-tab-head">
               <p>キャンバス</p>
-              <button type="button" disabled={!ready || ask !== null} onClick={() => sheetInput.current?.click()}>
-                シート
-              </button>
-              <button type="button" disabled={!ready || ask !== null || sheet.length === 0} onClick={openPack}>
-                再構成
-              </button>
               <button type="button" disabled={!ready || ask !== null} onClick={addTab}>
-                追加
+                新規キャンバス
+              </button>
+              <button type="button" disabled={!ready || ask !== null} onClick={addFolder}>
+                新規フォルダ
               </button>
             </div>
             <aside className="pixel-tabs" aria-label="キャンバス">
-            {sheet.map((tab) => (
+            {sheet.map((row) => row.kind === "folder" ? (
               <div
-                key={tab.id}
-                className={["pixel-tab", tab.id === activeId ? "is-on" : "", tab.id === tabOver ? "is-drop" : ""].filter(Boolean).join(" ")}
-                data-pixel-tab={tab.id}
+                key={row.id}
+                className={["pixel-folder", tabOver?.kind === "into" && tabOver.folderId === row.id ? "is-into" : "", tabOver?.kind === "before" && tabOver.id === row.id ? "is-drop" : ""].filter(Boolean).join(" ")}
+                data-pixel-folder={row.id}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
                   if (!ready || ask) return;
-                  const width = 132;
-                  const height = 40;
-                  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8));
-                  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8));
-                  setTabMenu({ id: tab.id, x, y });
+                  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 168));
+                  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 48));
+                  setTabMenu({ id: row.id, x, y, kind: "folder" });
+                }}
+                onDoubleClick={(event) => {
+                  const hit = document.elementFromPoint(event.clientX, event.clientY);
+                  if (!(hit instanceof Element) || !hit.closest(".pixel-folder-label")) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  beginFolderRename(row.id);
+                }}
+              >
+                <button
+                  type="button"
+                  className="pixel-folder-toggle"
+                  aria-expanded={!row.collapsed}
+                  aria-label={row.collapsed ? `${row.name}を開く` : `${row.name}を畳む`}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={() => toggleFolder(row.id)}
+                >
+                  {row.collapsed ? "▸" : "▾"}
+                </button>
+                {folderRenameId === row.id ? (
+                  <input
+                    className="pixel-tab-name"
+                    defaultValue={row.name}
+                    aria-label="フォルダ名"
+                    maxLength={PIXEL_TAB_NAME_MAX}
+                    autoFocus
+                    spellCheck={false}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onFocus={(event) => {
+                      const input = event.currentTarget;
+                      if (input.dataset.picked === "1") return;
+                      input.dataset.picked = "1";
+                      input.select();
+                    }}
+                    onKeyDown={(event) => {
+                      event.stopPropagation();
+                      if (event.nativeEvent.isComposing || event.key === "Process") return;
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        commitFolderName(row.id, event.currentTarget.value);
+                      } else if (event.key === "Escape") {
+                        event.preventDefault();
+                        tabRenameCancel.current = true;
+                        setFolderRenameId(null);
+                      }
+                    }}
+                    onBlur={(event) => commitFolderName(row.id, event.currentTarget.value)}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="pixel-folder-label"
+                    data-pixel-name={row.id}
+                    onPointerDown={(event) => onTabNameDown(event, row.id)}
+                    onPointerMove={onTabNameMove}
+                    onPointerUp={onTabNameUp}
+                    onPointerCancel={(event) => {
+                      tabEdge.current.stop();
+                      tabDrag.current = null;
+                      tabOverRef.current = null;
+                      setTabOver(null);
+                      event.preventDefault();
+                    }}
+                    onMouseDown={(event) => {
+                      if (event.detail > 1) event.preventDefault();
+                    }}
+                    onDoubleClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      beginFolderRename(row.id);
+                    }}
+                  >
+                    {row.name}
+                  </button>
+                )}
+                <span className="pixel-tab-size">{row.count}</span>
+              </div>
+            ) : (
+              <div
+                key={row.id}
+                className={["pixel-tab", row.nested ? "is-nested" : "", row.id === activeId ? "is-on" : "", tabOver?.kind === "before" && tabOver.id === row.id ? "is-drop" : ""].filter(Boolean).join(" ")}
+                data-pixel-tab={row.id}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (!ready || ask) return;
+                  const x = Math.max(8, Math.min(event.clientX, window.innerWidth - 168));
+                  const y = Math.max(8, Math.min(event.clientY, window.innerHeight - 80));
+                  setTabMenu({ id: row.id, x, y, kind: "tab" });
                 }}
                 onDoubleClick={(event) => {
                   const hit = document.elementFromPoint(event.clientX, event.clientY);
                   if (!(hit instanceof Element) || !hit.closest(".pixel-tab-label")) return;
                   event.preventDefault();
                   event.stopPropagation();
-                  beginTabRename(tab.id);
+                  beginTabRename(row.id);
                 }}
               >
-                {tabRenameId === tab.id ? (
+                {tabRenameId === row.id ? (
                   <input
                     className="pixel-tab-name"
-                    defaultValue={tab.name}
+                    defaultValue={row.name}
                     aria-label="タブ名"
                     maxLength={PIXEL_TAB_NAME_MAX}
                     autoFocus
@@ -6767,24 +11853,31 @@ export function PixelBoard() {
                       if (event.nativeEvent.isComposing || event.key === "Process") return;
                       if (event.key === "Enter") {
                         event.preventDefault();
-                        commitTabName(tab.id, event.currentTarget.value);
+                        commitTabName(row.id, event.currentTarget.value);
                       } else if (event.key === "Escape") {
                         event.preventDefault();
                         tabRenameCancel.current = true;
                         setTabRenameId(null);
                       }
                     }}
-                    onBlur={(event) => commitTabName(tab.id, event.currentTarget.value)}
+                    onBlur={(event) => commitTabName(row.id, event.currentTarget.value)}
                   />
                 ) : (
                   <button
                     type="button"
                     className="pixel-tab-label"
-                    data-pixel-name={tab.id}
-                    aria-pressed={tab.id === activeId}
-                    onPointerDown={(event) => onTabNameDown(event, tab.id)}
+                    data-pixel-name={row.id}
+                    aria-pressed={row.id === activeId}
+                    onPointerDown={(event) => onTabNameDown(event, row.id)}
                     onPointerMove={onTabNameMove}
                     onPointerUp={onTabNameUp}
+                    onPointerCancel={(event) => {
+                      tabEdge.current.stop();
+                      tabDrag.current = null;
+                      tabOverRef.current = null;
+                      setTabOver(null);
+                      event.preventDefault();
+                    }}
                     onMouseDown={(event) => {
                       if (event.detail > 1) event.preventDefault();
                     }}
@@ -6794,34 +11887,539 @@ export function PixelBoard() {
                         return;
                       }
                       if (event.detail > 1) {
-                        beginTabRename(tab.id);
+                        beginTabRename(row.id);
                         return;
                       }
-                      openTab(tab.id);
+                      openTab(row.id);
                     }}
                     onDoubleClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      beginTabRename(tab.id);
+                      beginTabRename(row.id);
                     }}
                   >
-                    {tab.name}
+                    {row.name}
                   </button>
                 )}
                 <span className="pixel-tab-size">{(() => {
-                  const live = tabsRef.current.find((entry) => entry.id === tab.id);
+                  const live = tabsRef.current.find((entry) => entry.id === row.id);
                   return live ? `${live.width}×${live.height}` : "";
                 })()}</span>
-                <button type="button" className="pixel-tab-x" aria-label={`${tab.name}を閉じる`} disabled={ask !== null} onClick={() => askClose(tab.id)} onDoubleClick={(event) => event.stopPropagation()}>
+                <button type="button" className="pixel-tab-x" aria-label={`${row.name}を閉じる`} disabled={ask !== null} onClick={() => askClose(row.id)} onDoubleClick={(event) => event.stopPropagation()}>
                   ×
                 </button>
               </div>
             ))}
+            <div className={tabOver?.kind === "end" ? "pixel-tab-end is-drop" : "pixel-tab-end"} data-pixel-tab-end="" />
             </aside>
           </div>
         </div>
       </div>
       </div>
+      {reduceMenu
+        ? createPortal(
+            <div
+              className="pixel-layer-menu"
+              role="menu"
+              aria-label="減色パレット"
+              style={{ left: reduceMenu.x, top: reduceMenu.y }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const index = reduceMenu.index;
+                  setReduceMenu(null);
+                  beginRecolor(index);
+                }}
+              >
+                色を変更
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+      {recolorDraft
+        ? createPortal(
+            <div className="pixel-recolor-overlay" onPointerDown={(event) => event.stopPropagation()}>
+              <div className="pixel-recolor-pop" role="dialog" aria-modal="true" aria-labelledby="pixel-recolor-title" onPointerDown={(event) => event.stopPropagation()}>
+                <div className="pixel-recolor-top">
+                  <div className="pixel-recolor-stage">
+                    <canvas ref={recolorPreviewRef} className="pixel-recolor-preview" aria-label="色変更プレビュー" />
+                  </div>
+                  <div className="pixel-recolor-side">
+                <div className="pixel-reduced-board pixel-recolor-board">
+                    <div className="pixel-palette-fit">
+                      <Honeycomb
+                        label="減色パレット"
+                        cells={recolorDraft.slots.map((slot, index) => ({
+                          key: `recolor-slot-${index}`,
+                          color: slot,
+                          selected: index === recolorDraft.index,
+                          label: slot ? `減色 ${slot.r} ${slot.g} ${slot.b}` : "空欄",
+                          title: "クリックでこの色を編集",
+                          onClick: () => {
+                            const next = { ...recolorDraft, index };
+                            recolorDraftRef.current = next;
+                            setRecolorDraft(next);
+                          },
+                        }))}
+                      />
+                    </div>
+                  </div>
+                  <div className="pixel-recolor-history" role="group" aria-label="色変更の履歴">
+                    <button type="button" disabled={recolorTrail.past.length === 0} onClick={undoRecolorDraft}>戻す</button>
+                    <button type="button" disabled={recolorTrail.future.length === 0} onClick={redoRecolorDraft}>進める</button>
+                    <button
+                      type="button"
+                      disabled={recolorOriginRef.current.length === 0 || recolorDraft.slots.every((slot, index) => sameReducedSlot(slot, recolorOriginRef.current[index] ?? null))}
+                      onClick={resetRecolorDraft}
+                    >
+                      すべて戻す
+                    </button>
+                  </div>
+                </div>
+                </div>
+                <div className="pixel-recolor-tools">
+                  <div className="pixel-recolor-head">
+                    <h2 id="pixel-recolor-title">色を変更</h2>
+                    <span className="pixel-current" style={recolorSource ? { background: colorCss({ ...recolorSource, a: 255 }) } : undefined} aria-hidden="true" />
+                    <span>{recolorSource ? `RGB ${recolorSource.r} ${recolorSource.g} ${recolorSource.b}` : "未設定"}</span>
+                    <span className="pixel-reduce-toggle" role="group" aria-label="色選択パレット">
+                      {(
+                        [
+                          ["normal", "通常"],
+                          [16, "16色"],
+                          [32, "32色"],
+                          [64, "64色"],
+                          [128, "128色"],
+                          [256, "256色"],
+                        ] as const
+                      ).map(([id, label]) => (
+                        <button
+                          key={label}
+                          type="button"
+                          className={recolorDraft.pick === id ? "is-on" : undefined}
+                          aria-pressed={recolorDraft.pick === id}
+                          onClick={() => {
+                            const next = { ...recolorDraft, pick: id };
+                            recolorDraftRef.current = next;
+                            setRecolorDraft(next);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </span>
+                  </div>
+                  <div className="pixel-normal-split">
+                    <section className="pixel-normal-wheel" aria-label={recolorDraft.pick === "normal" ? "通常カラーパレット" : `${recolorDraft.pick}色パレット`}>
+                      <div className="pixel-palette-fit">
+                        {recolorDraft.pick === "normal" ? (
+                          <ColorWheel color={recolorSource} light={recolorDraft.light} onPick={previewRecolor} />
+                        ) : (
+                          <Honeycomb
+                            label={`${recolorDraft.pick}色`}
+                            cells={(() => {
+                              const colors = presetPalette(recolorDraft.pick);
+                              const center = nearestWhiteIndex(colors);
+                              return colors.map((color, index) => {
+                                const basis = { r: color.r, g: color.g, b: color.b };
+                                const shown = shiftPaletteLight(basis, index === center ? 0 : recolorDraft.light);
+                                return {
+                                  key: `recolor-${recolorDraft.pick}-${index}`,
+                                  color: shown,
+                                  basis,
+                                  selected: recolorSource != null && recolorSource.r === shown.r && recolorSource.g === shown.g && recolorSource.b === shown.b,
+                                  label: `色 ${shown.r} ${shown.g} ${shown.b}`,
+                                  onClick: () => previewRecolor(shown),
+                                };
+                              });
+                            })()}
+                          />
+                        )}
+                      </div>
+                      <div className="pixel-wheel-side">
+                        <div className="pixel-wheel-fixed" role="group" aria-label="固定色">
+                          <button type="button" className="is-white" onClick={() => previewRecolor({ r: 255, g: 255, b: 255 })}>白</button>
+                          <button type="button" className="is-black" onClick={() => previewRecolor({ r: 0, g: 0, b: 0 })}>黒</button>
+                        </div>
+                        <div className="pixel-wheel-tune" role="group" aria-label="明度">
+                          <span>明度</span>
+                          <button type="button" aria-label="明度を下げる" disabled={recolorDraft.light <= -LIGHT_LIMIT} onClick={() => {
+                            const next = { ...recolorDraft, light: Math.max(-LIGHT_LIMIT, recolorDraft.light - 1) };
+                            recolorDraftRef.current = next;
+                            setRecolorDraft(next);
+                          }}>－</button>
+                          <span className="pixel-wheel-step">{lightLabel(recolorDraft.light)}</span>
+                          <button type="button" aria-label="明度を上げる" disabled={recolorDraft.light >= LIGHT_LIMIT} onClick={() => {
+                            const next = { ...recolorDraft, light: Math.min(LIGHT_LIMIT, recolorDraft.light + 1) };
+                            recolorDraftRef.current = next;
+                            setRecolorDraft(next);
+                          }}>＋</button>
+                        </div>
+                      </div>
+                    </section>
+                    <section className="pixel-normal-side">
+                      <h3>近似色</h3>
+                      <div className="pixel-approx" role="listbox" aria-label="近似色">
+                        <div className="pixel-approx-grid">
+                          {recolorBands.white.map((color, index) => (
+                            <button key={`rw-${index}`} type="button" role="option" aria-label={`白方向 ${color.r} ${color.g} ${color.b}`} style={{ background: colorCss({ ...color, a: 255 }) }} onClick={() => previewRecolor(color)} />
+                          ))}
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          <button
+                            type="button"
+                            role="option"
+                            className={recolorSource ? "is-current" : "is-current is-clear"}
+                            aria-selected="true"
+                            aria-label={recolorSource ? `現在の色 ${recolorSource.r} ${recolorSource.g} ${recolorSource.b}` : "現在の色 未設定"}
+                            style={recolorSource ? { background: colorCss({ ...recolorSource, a: 255 }) } : undefined}
+                            onClick={() => { if (recolorSource) previewRecolor(recolorSource); }}
+                          />
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          <span className="pixel-approx-pad" aria-hidden="true" />
+                          {recolorBands.black.map((color, index) => (
+                            <button key={`rb-${index}`} type="button" role="option" aria-label={`黒方向 ${color.r} ${color.g} ${color.b}`} style={{ background: colorCss({ ...color, a: 255 }) }} onClick={() => previewRecolor(color)} />
+                          ))}
+                        </div>
+                      </div>
+                    </section>
+                  </div>
+                </div>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={cancelRecolor}>キャンセル</button>
+                  <button type="button" className="is-run" onClick={commitRecolor}>決定</button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {reduceDialog
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && closeReduceDialog()}>
+              <div className="canvas-flip-dialog pixel-reduce-pop" role="dialog" aria-modal="true" aria-labelledby="pixel-reduce-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-reduce-title">減色</p>
+                <div className="pixel-tools pixel-reduce-counts" role="group" aria-label="減色数">
+                  {REDUCED_COUNTS.map((count) => (
+                    <button key={count} type="button" className={reduceDialog.count === count ? "is-on" : undefined} aria-pressed={reduceDialog.count === count} onClick={() => chooseReduceCount(count)}>
+                      {count}色
+                    </button>
+                  ))}
+                </div>
+                <div className="pixel-reduce-look">
+                  <div className="pixel-reduce-stage">
+                    <canvas ref={reduceDialogCanvas} className="pixel-reduce-preview" aria-label="減色プレビュー" />
+                  </div>
+                  <div className="pixel-reduce-palette">
+                  <div className="pixel-reduce-chips" role="list" aria-label="減色後のパレット">
+                    {reduceDialog.palette.slots.map((slot, index) => (
+                      <span
+                        key={`${reduceDialog.count}-${index}-${reduceDialog.nonce}`}
+                        role="listitem"
+                        className={slot ? undefined : "is-empty"}
+                        style={slot ? { background: `rgb(${slot.r} ${slot.g} ${slot.b})` } : undefined}
+                        aria-label={slot ? `${slot.r} ${slot.g} ${slot.b}` : "空欄"}
+                      />
+                    ))}
+                  </div>
+                  <ClearPaletteSlot />
+                  </div>
+                  <div className="pixel-reduce-tune" aria-label="減色の調整">
+                    <div className="pixel-reduce-grade">
+                      <div className="pixel-reduce-grade-row">
+                        <span>明るさ {reduceBrightness > 0 ? `+${reduceBrightness}` : reduceBrightness}</span>
+                        <button type="button" disabled={reduceBrightness === 0} onClick={() => setReduceGrade("brightness", 0)}>
+                          戻す
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={reduceBrightness}
+                        aria-label="明るさ"
+                        onChange={(event) => setReduceGrade("brightness", Number(event.target.value))}
+                      />
+                      <div className="pixel-reduce-grade-row">
+                        <span>コントラスト {reduceContrast > 0 ? `+${reduceContrast}` : reduceContrast}</span>
+                        <button type="button" disabled={reduceContrast === 0} onClick={() => setReduceGrade("contrast", 0)}>
+                          戻す
+                        </button>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        value={reduceContrast}
+                        aria-label="コントラスト"
+                        onChange={(event) => setReduceGrade("contrast", Number(event.target.value))}
+                      />
+                      <button type="button" className="pixel-reduce-grade-both" disabled={reduceBrightness === 0 && reduceContrast === 0} onClick={resetReduceGrade}>
+                        両方を初期値に戻す
+                      </button>
+                    </div>
+                    <div className="pixel-reduce-tune-slot">
+                      <label className="pixel-reduce-check">
+                        <input
+                          type="checkbox"
+                          checked={reduceHueOn}
+                          onChange={(event) => setReduceHueTune(event.target.checked)}
+                        />
+                        色相の優先
+                      </label>
+                      <div className="pixel-reduce-hue-line">
+                        <button
+                          type="button"
+                          className="pixel-reduce-hue-pick"
+                          aria-label="優先する色"
+                          aria-haspopup="listbox"
+                          aria-expanded={reduceHueOn && reduceHueOpen}
+                          disabled={!reduceHueOn}
+                          onClick={() => setReduceHueOpen((open) => !open)}
+                        >
+                          <span
+                            className="pixel-reduce-swatch"
+                            style={{ background: (() => {
+                              const shown = reduceHueLive ?? reduceHuePick;
+                              const found = REDUCE_HUE_COLORS.find((color) => reduceHueKey(color) === shown);
+                              return found ? `rgb(${found.r} ${found.g} ${found.b})` : "transparent";
+                            })() }}
+                            aria-hidden="true"
+                          />
+                          <span>{(() => {
+                            const shown = reduceHueLive ?? reduceHuePick;
+                            const found = REDUCE_HUE_COLORS.find((color) => reduceHueKey(color) === shown);
+                            return found ? reduceHueHex(found) : "";
+                          })()}</span>
+                        </button>
+                        {reduceHueOn && reduceHueOpen
+                          ? (
+                              <div
+                                className="pixel-reduce-hue-menu"
+                                role="listbox"
+                                aria-label="優先する色"
+                                onPointerDown={(event) => {
+                                  if (event.button !== 0) return;
+                                  const key = hueChipAt(event.clientX, event.clientY);
+                                  if (!key) return;
+                                  event.preventDefault();
+                                  event.stopPropagation();
+                                  event.currentTarget.setPointerCapture(event.pointerId);
+                                  reduceHueDragRef.current = { pointer: event.pointerId };
+                                  previewHueDrag(key);
+                                }}
+                                onPointerMove={(event) => {
+                                  const drag = reduceHueDragRef.current;
+                                  if (!drag || drag.pointer !== event.pointerId) return;
+                                  previewHueDrag(hueChipAt(event.clientX, event.clientY));
+                                }}
+                                onPointerUp={(event) => endHueDrag(event, true)}
+                                onPointerCancel={(event) => endHueDrag(event, false)}
+                                onLostPointerCapture={(event) => {
+                                  if (reduceHueDragRef.current?.pointer === event.pointerId) endHueDrag(event, false);
+                                }}
+                              >
+                                {REDUCE_HUE_COLORS.map((color) => {
+                                  const key = reduceHueKey(color);
+                                  const shown = reduceHueLive ?? reduceHuePick;
+                                  return (
+                                    <button
+                                      key={key}
+                                      type="button"
+                                      role="option"
+                                      data-hue-key={key}
+                                      aria-label={`${color.name} ${reduceHueHex(color)}`}
+                                      aria-selected={key === reduceHuePick}
+                                      className={key === shown ? "is-on" : undefined}
+                                      style={{ background: `rgb(${color.r} ${color.g} ${color.b})` }}
+                                      onClick={() => {
+                                        setReduceHueTune(true, key);
+                                        setReduceHueOpen(false);
+                                      }}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            )
+                          : null}
+                      </div>
+                    </div>
+                    <div className="pixel-reduce-tune-slot">
+                      <label className={reduceDialog.count === 4 || reduceDialog.count === 8 ? "pixel-reduce-check is-locked" : "pixel-reduce-check"}>
+                        <input
+                          type="checkbox"
+                          checked={reduceDialog.count === 16 || reduceDialog.count === 32 ? reduceValueOn : false}
+                          disabled={reduceDialog.count === 4 || reduceDialog.count === 8}
+                          onChange={(event) => setReduceValueTune(event.target.checked)}
+                        />
+                        明暗の維持
+                      </label>
+                    </div>
+                    <div className="pixel-reduce-tune-slot">
+                      <label className="pixel-reduce-check">
+                        <input
+                          type="checkbox"
+                          checked={reduceDitherOn}
+                          onChange={(event) => setReduceDitherTune(event.target.checked)}
+                        />
+                        ディザリング
+                      </label>
+                      <label className={reduceDitherOn ? "pixel-reduce-strength" : "pixel-reduce-strength is-locked"}>
+                        <span>強度 {reduceDitherStrength}%</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={reduceDitherStrength}
+                          disabled={!reduceDitherOn}
+                          aria-label="ディザリングの強度"
+                          onChange={(event) => setReduceDitherStrengthTune(Number(event.target.value))}
+                        />
+                      </label>
+                    </div>
+                    <div className="pixel-reduce-tune-slot">
+                      <label className="pixel-reduce-check">
+                        <input
+                          type="checkbox"
+                          checked={reduceEdgeOn}
+                          onChange={(event) => setReduceEdgeTune(event.target.checked)}
+                        />
+                        輪郭・エッジの維持
+                      </label>
+                      <label className={reduceEdgeOn ? "pixel-reduce-strength" : "pixel-reduce-strength is-locked"}>
+                        <span>強度 {reduceEdgeStrength}%</span>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={reduceEdgeStrength}
+                          disabled={!reduceEdgeOn}
+                          aria-label="輪郭・エッジの維持の強度"
+                          onChange={(event) => setReduceEdgeStrengthTune(Number(event.target.value))}
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={closeReduceDialog}>
+                    キャンセル
+                  </button>
+                  <button type="button" className="is-run" onClick={requestReduceDialog}>
+                    実行
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {bankOpen && reduced
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setBankOpen(false)}>
+              <div className="canvas-flip-dialog pixel-ask-dialog" role="dialog" aria-modal="true" aria-labelledby="pixel-bank-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-bank-title">{reduced.count}色パレットの保存先</p>
+                <div className="pixel-bank-picks" role="group" aria-label="保存枠">
+                  {Array.from({ length: 5 }, (_, index) => {
+                    const saved = paletteBank[reduced.count]?.[index] ?? null;
+                    return (
+                      <button key={index} type="button" className={saved ? "is-on" : undefined} onClick={() => askSavePalette(index)}>
+                        {index + 1}{saved ? " 保存済み" : " 空"}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => { setBankOverwrite(null); setBankOpen(false); }}>キャンセル</button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {bankOverwrite != null && reduced
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setBankOverwrite(null)}>
+              <div className="canvas-flip-dialog pixel-ask-dialog" role="alertdialog" aria-modal="true" onPointerDown={(event) => event.stopPropagation()}>
+                <p>{reduced.count}色の保存枠 {bankOverwrite + 1} を上書きしますか？今の保存内容は置き換わります。</p>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setBankOverwrite(null)}>キャンセル</button>
+                  <button type="button" className="is-run" onClick={() => storeSavedPalette(bankOverwrite)}>保存</button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {stampDelete
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setStampDelete(null)}>
+              <div className="canvas-flip-dialog pixel-ask-dialog" role="alertdialog" aria-modal="true" onPointerDown={(event) => event.stopPropagation()}>
+                <p>「{stampDelete.name}」を削除しますか？</p>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setStampDelete(null)}>
+                    キャンセル
+                  </button>
+                  <button type="button" className="is-run" onClick={() => removeStamp(stampDelete.id)}>
+                    削除
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {reduceModeAsk
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setReduceModeAsk(false)}>
+              <div className="canvas-flip-dialog pixel-ask-dialog" role="alertdialog" aria-modal="true" aria-labelledby="pixel-reduce-mode-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-reduce-mode-title">減色モードを終了して、通常モードに戻しますか？</p>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setReduceModeAsk(false)}>
+                    キャンセル
+                  </button>
+                  <button type="button" className="is-run" onClick={leaveReduceMode}>
+                    決定
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {reduceConfirm != null
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setReduceConfirm(null)}>
+              <div className="canvas-flip-dialog pixel-ask-dialog" role="alertdialog" aria-modal="true" onPointerDown={(event) => event.stopPropagation()}>
+                <p>生成すると、調整した減色パレットは消え、いまのプレビューが画像に反映されます。生成しますか？</p>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setReduceConfirm(null)}>
+                    キャンセル
+                  </button>
+                  <button
+                    type="button"
+                    className="is-run"
+                    onClick={() => (reduceDialogRef.current ? commitReduceDialog() : commitReducePreview())}
+                  >
+                    生成する
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
       {layerMenu
         ? createPortal(
             <div
@@ -6832,10 +12430,37 @@ export function PixelBoard() {
               onPointerDown={(event) => event.stopPropagation()}
               onContextMenu={(event) => event.preventDefault()}
             >
+              {layerMenu.mode === "gif" ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={gifAsk != null}
+                  onClick={() => {
+                    const id = layerMenu.id;
+                    setLayerMenu(null);
+                    openMarkerGif("layer", id);
+                  }}
+                >
+                  レイヤーGIF書き出し
+                </button>
+              ) : (
+                <>
               <button
                 type="button"
                 role="menuitem"
-                disabled={(() => {
+                disabled={reducePreview != null}
+                onClick={() => {
+                  const id = layerMenu.id;
+                  setLayerMenu(null);
+                  duplicateLayer(id);
+                }}
+              >
+                複製
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={reducePreview != null || (() => {
                   const index = layerRows.findIndex((layer) => layer.id === layerMenu.id);
                   const upper = layerRows[index];
                   const lower = layerRows[index + 1];
@@ -6851,7 +12476,7 @@ export function PixelBoard() {
               <button
                 type="button"
                 role="menuitem"
-                disabled={(() => {
+                disabled={reducePreview != null || (() => {
                   const index = layerRows.findIndex((layer) => layer.id === layerMenu.id);
                   const upper = layerRows[index];
                   const lower = layerRows[index + 1];
@@ -6863,6 +12488,35 @@ export function PixelBoard() {
                 }}
               >
                 下のレイヤーに転写
+              </button>
+                </>
+              )}
+            </div>,
+            document.body,
+          )
+        : null}
+      {markerMenu
+        ? createPortal(
+            <div
+              className="pixel-marker-menu"
+              role="menu"
+              aria-label="マーカー"
+              style={{ left: markerMenu.x, top: markerMenu.y }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={markerPlay || pickDraft != null}
+                title={pickDraft != null ? "範囲を描いているあいだは複製できません" : markerPlay ? "再生中は複製できません" : "このマーカーの設定を、別のマーカーとしてコピーします"}
+                onClick={() => {
+                  const id = markerMenu.id;
+                  setMarkerMenu(null);
+                  duplicateMarker(id);
+                }}
+              >
+                複製
               </button>
             </div>,
             document.body,
@@ -6883,12 +12537,27 @@ export function PixelBoard() {
                 role="menuitem"
                 onClick={() => {
                   const id = tabMenu.id;
+                  const kind = tabMenu.kind;
                   setTabMenu(null);
-                  duplicateTab(id);
+                  if (kind === "folder") void addFolderToLibrary(id);
+                  else void addTabToLibrary(id);
                 }}
               >
-                タブを複製
+                画像一覧に追加
               </button>
+              {tabMenu.kind === "tab" ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = tabMenu.id;
+                    setTabMenu(null);
+                    duplicateTab(id);
+                  }}
+                >
+                  タブを複製
+                </button>
+              ) : null}
             </div>,
             document.body,
           )
@@ -6905,9 +12574,9 @@ export function PixelBoard() {
             >
               {(
                 [
-                  ["rect", "矩形"],
+                  ["rect", "四角形"],
                   ["lasso", "投げ縄"],
-                  ["wand", "マジックワンド"],
+                  ["wand", "自動選択"],
                   ["color", "色指定選択"],
                 ] as const
               ).map(([kind, label]) => (
@@ -6930,6 +12599,91 @@ export function PixelBoard() {
             document.body,
           )
         : null}
+      {gifAsk
+        ? createPortal(
+            <div
+              className="canvas-flip-overlay"
+              onPointerDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                setGifAsk((current) => (current && !current.busy ? null : current));
+              }}
+            >
+              <div className="canvas-flip-dialog pixel-canvas-dialog" role="dialog" aria-modal="true" aria-labelledby="pixel-gif-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-gif-title">{gifAsk.scope === "layer" ? "レイヤーGIF書き出し" : "GIF書き出し"}</p>
+                <p>
+                  {gifAsk.scope === "layer"
+                    ? `「${layerRows.find((layer) => layer.id === gifAsk.layerId)?.name ?? "レイヤー"}」だけを16枚のGIFにします。他のレイヤーは入れません。非表示でも書き出せます。プッシュとスライドの動きが入ります。`
+                    : "見えているレイヤーを、今の重なりのまま16枚のGIFにします。プッシュとスライドの動きが入ります。"}
+                </p>
+                <p>
+                  {gifAsk.dest === "pick"
+                    ? "書き出すを押すと、保存先のフォルダを選ぶ画面が出ます。選んでから16枚を作ります。すでにあるファイルは上書きしません。キャンセルすると何も保存しません。"
+                    : "今開いているフォルダに、新しいファイルとして追加します。すでにあるファイルは上書きしません。"}
+                  元の絵とマーカーは変えません。グリッド線は入りません。
+                </p>
+                <p className="pixel-canvas-lead">
+                  選択中: {gifAsk.scale}倍（{size}×{height} → {size * gifAsk.scale}×{height * gifAsk.scale}）
+                </p>
+                <div className="pixel-gif-scales" role="group" aria-label="拡大倍率">
+                  {PIXEL_EXPORT_SCALES.map((scale) => {
+                    const fits = markerGifScaleFits(size, height, scale);
+                    return (
+                      <button
+                        key={scale}
+                        type="button"
+                        className={gifAsk.scale === scale ? "is-on" : undefined}
+                        aria-pressed={gifAsk.scale === scale}
+                        disabled={!fits || gifAsk.busy}
+                        title={fits ? `${scale}倍` : "このキャンバスでは大きすぎます"}
+                        onClick={() => setGifAsk((current) => (current && !current.busy ? { ...current, scale } : current))}
+                      >
+                        {scale}倍
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="pixel-gif-dest" role="radiogroup" aria-label="保存先">
+                  <button
+                    type="button"
+                    role="radio"
+                    className={gifAsk.dest === "library" ? "is-on" : undefined}
+                    aria-checked={gifAsk.dest === "library"}
+                    disabled={gifAsk.busy}
+                    onClick={() => setGifAsk((current) => (current && !current.busy ? { ...current, dest: "library" } : current))}
+                  >
+                    現在のフォルダに保存
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    className={gifAsk.dest === "pick" ? "is-on" : undefined}
+                    aria-checked={gifAsk.dest === "pick"}
+                    disabled={gifAsk.busy}
+                    onClick={() => setGifAsk((current) => (current && !current.busy ? { ...current, dest: "pick" } : current))}
+                  >
+                    保存先を選択して保存
+                  </button>
+                </div>
+                {gifAsk.busy ? (
+                  <p className="pixel-canvas-lead">
+                    {gifAsk.dest === "pick" && gifAsk.step === 0
+                      ? "保存先を選んでいます。決まるまで書き出しは始まりません。"
+                      : `${gifAsk.step} / ${MARKER_GIF_FRAMES} 枚を書き出しています。元のキャンバスは変えていません。`}
+                  </p>
+                ) : null}
+                <div className="canvas-flip-actions">
+                  <button type="button" disabled={gifAsk.busy} onClick={() => setGifAsk((current) => (current && !current.busy ? null : current))}>
+                    キャンセル
+                  </button>
+                  <button type="button" className="is-run" disabled={gifAsk.busy || !markerGifScaleFits(size, height, gifAsk.scale)} onClick={runMarkerGif}>
+                    {gifAsk.busy ? "書き出し中" : "書き出す"}
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
       {canvasDraft
         ? createPortal(
             <div className="canvas-flip-overlay" onPointerDown={(event) => { if (event.target === event.currentTarget) setCanvasDraft(null); }}>
@@ -6941,34 +12695,41 @@ export function PixelBoard() {
                 <div className="pixel-canvas-fields">
                   <label>
                     横幅
-                    <input
-                      type="text"
-                      inputMode="numeric"
+                    <select
                       aria-label="キャンバスの横幅"
-                      value={canvasDraft.widthText}
+                      value={widthChoices.some((edge) => String(edge) === canvasDraft.widthText) ? canvasDraft.widthText : String(widthChoices[0])}
                       onChange={(event) => {
                         const text = event.target.value;
                         const edge = readCanvasEdge(text);
                         setCanvasDraft((current) => (current ? { ...current, widthText: text, nextW: edge ?? current.nextW } : current));
                       }}
-                    />
+                    >
+                      {widthChoices.map((edge) => (
+                        <option key={edge} value={String(edge)}>
+                          {edge}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                   <label>
                     縦幅
-                    <input
-                      type="text"
-                      inputMode="numeric"
+                    <select
                       aria-label="キャンバスの縦幅"
-                      value={canvasDraft.heightText}
+                      value={heightChoices.some((edge) => String(edge) === canvasDraft.heightText) ? canvasDraft.heightText : String(heightChoices[0])}
                       onChange={(event) => {
                         const text = event.target.value;
                         const edge = readCanvasEdge(text);
                         setCanvasDraft((current) => (current ? { ...current, heightText: text, nextH: edge ?? current.nextH } : current));
                       }}
-                    />
+                    >
+                      {heightChoices.map((edge) => (
+                        <option key={edge} value={String(edge)}>
+                          {edge}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                 </div>
-                {draftWidth == null || draftHeight == null ? <p className="pixel-canvas-note">1から256までの整数で指定してください。</p> : null}
                 <div className="pixel-canvas-anchors" role="group" aria-label="元画像の配置位置">
                   {CANVAS_ANCHORS.map((anchor) => {
                     const on = canvasDraft.ax === anchor.ax && canvasDraft.ay === anchor.ay;
@@ -7001,7 +12762,61 @@ export function PixelBoard() {
             document.body,
           )
         : null}
-      {ask
+      {outlineOpen
+        ? createPortal(
+            <div className="pixel-outline-layer">
+              <div className="canvas-flip-dialog pixel-outline-pop" role="dialog" aria-labelledby="pixel-outline-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-outline-title">アウトライン</p>
+                <p className="pixel-outline-note">パレットで色を選んでから「ペンの色」を押します。プレビューはキャンバスを変えません。</p>
+                <div className="pixel-outline-color">
+                  <span className="pixel-outline-chip" style={{ background: colorCss(outlineColor) }} aria-hidden="true" />
+                  <span className="pixel-current-name">{`RGB ${outlineColor.r} ${outlineColor.g} ${outlineColor.b}`}</span>
+                  <button type="button" title="下のカラーパレットで選んだペンの色を、アウトライン色にします" onClick={usePenForOutline}>
+                    ペンの色
+                  </button>
+                </div>
+                <div className="pixel-outline-options">
+                <label className="pixel-outline-diagonal">
+                  <input
+                    type="checkbox"
+                    checked={outlineNeighbors === 8}
+                    onChange={(event) => setOutlineNeighbors(event.target.checked ? 8 : 4)}
+                  />
+                  斜めも含む
+                </label>
+                <label className="pixel-outline-diagonal">
+                  <input
+                    type="checkbox"
+                    checked={outlineNewLayer}
+                    onChange={(event) => setOutlineNewLayer(event.target.checked)}
+                  />
+                  新規レイヤーとして追加する
+                </label>
+                </div>
+                <div className="pixel-outline-preview">
+                  <div className={backdrop === "checker" ? "pixel-checker" : `pixel-checker is-${backdrop}`} aria-hidden="true" />
+                  <canvas ref={outlinePreviewRef} aria-label="アウトラインのプレビュー" />
+                </div>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setOutlineOpen(false)}>
+                    キャンセル
+                  </button>
+                  <button
+                    type="button"
+                    className="is-run"
+                    onClick={() => {
+                      if (generateOutline()) setOutlineOpen(false);
+                    }}
+                  >
+                    実行
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {ask && !importDetail
         ? createPortal(
             <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && dismissAsk()}>
               <div
@@ -7020,18 +12835,50 @@ export function PixelBoard() {
                   <>
                     <p>画像をキャンバスに取り込みますか？</p>
                     <p>「キャンバスサイズに合わせてドット化する」は、現在の描画内容を消去して画像を取り込みます。</p>
-                    <p>「新しいキャンバスとしてドット化する」は、今のキャンバスを残したまま、別のタブに追加します。</p>
+                    <p>「新しいキャンバスとしてドット化する」は、今のキャンバスを残したまま、選んだサイズのタブを追加します。</p>
                   </>
                 )}
-                <div className={ask.kind === "import" || ask.kind === "project" ? "canvas-flip-actions is-import" : "canvas-flip-actions"}>
+                {ask.kind === "import" ? (
+                  <div className="pixel-import-menu">
+                    <div className="canvas-flip-actions">
+                      <button type="button" onClick={dismissAsk}>
+                        キャンセル
+                      </button>
+                      <button type="button" className="is-run" onClick={confirmAsk}>
+                        キャンバスサイズに合わせてドット化する
+                      </button>
+                    </div>
+                    <div className="canvas-flip-actions">
+                      <button type="button" className="is-alt" onClick={confirmImportAsNew}>
+                        新しいキャンバスとしてドット化する
+                      </button>
+                      <select
+                        className="pixel-import-size"
+                        aria-label="新しいキャンバスのサイズ"
+                        value={String(importEdge)}
+                        onChange={(event) => {
+                          const next = clampCanvasEdge(Number(event.target.value));
+                          if (next) setImportEdge(next);
+                        }}
+                      >
+                        {canvasSizeChoices(64).map((edge) => (
+                          <option key={edge} value={String(edge)}>
+                            {edge}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="canvas-flip-actions">
+                      <button type="button" onClick={openImportDetail}>
+                        詳細設定
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                <div className={ask.kind === "project" ? "canvas-flip-actions is-import" : "canvas-flip-actions"}>
                   <button type="button" onClick={dismissAsk}>
                     キャンセル
                   </button>
-                  {ask.kind === "import" ? (
-                    <button type="button" className="is-alt" onClick={confirmImportAsNew}>
-                      新しいキャンバスとしてドット化する
-                    </button>
-                  ) : null}
                   {ask.kind === "project" ? (
                     <button type="button" className="is-alt" onClick={() => void saveProjectElsewhere()}>
                       別名で保存
@@ -7046,6 +12893,138 @@ export function PixelBoard() {
                       {ask.kind === "blank" ? "作成" : ask.kind === "close" ? "閉じる" : "キャンバスサイズに合わせてドット化する"}
                     </button>
                   )}
+                </div>
+                )}
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {ask?.kind === "import" && importDetail
+        ? createPortal(
+            <div className="canvas-flip-overlay" onPointerDown={(event) => event.target === event.currentTarget && setImportDetail(null)}>
+              <div className="canvas-flip-dialog pixel-import-detail" role="dialog" aria-modal="true" aria-labelledby="pixel-import-detail-title" onPointerDown={(event) => event.stopPropagation()}>
+                <p id="pixel-import-detail-title">ドット化の詳細設定</p>
+                <div className="pixel-import-stage">
+                  <canvas ref={importPreviewCanvas} aria-label="ドット化プレビュー" />
+                </div>
+                <div className="pixel-import-controls">
+                  <div className="pixel-import-modes" role="radiogroup" aria-label="ドット化方法">
+                    <label>
+                      <input
+                        type="radio"
+                        name="pixel-import-mode"
+                        checked={importDetail.mode === "fit"}
+                        onChange={() => setImportDetail({ ...importDetail, mode: "fit" })}
+                      />
+                      キャンバスサイズに合わせてドット化する
+                    </label>
+                    <label>
+                      <input
+                        type="radio"
+                        name="pixel-import-mode"
+                        checked={importDetail.mode === "new"}
+                        onChange={() => setImportDetail({ ...importDetail, mode: "new" })}
+                      />
+                      新しいキャンバスとしてドット化する
+                    </label>
+                  </div>
+                  <label className="pixel-import-size-row">
+                    サイズ
+                    {importDetail.mode === "fit" ? (
+                      <select aria-label="ドット化後のサイズ" value="canvas" disabled>
+                        <option value="canvas">{size}×{height}</option>
+                      </select>
+                    ) : (
+                      <select
+                        aria-label="ドット化後のサイズ"
+                        value={String(importDetail.edge)}
+                        onChange={(event) => {
+                          const next = clampCanvasEdge(Number(event.target.value));
+                          if (!next) return;
+                          setImportEdge(next);
+                          setImportDetail({ ...importDetail, edge: next });
+                        }}
+                      >
+                        {canvasSizeChoices(64).map((edge) => (
+                          <option key={edge} value={String(edge)}>
+                            {edge}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </label>
+                  <div className="pixel-reduce-grade">
+                    <div className="pixel-reduce-grade-row">
+                      <span>明るさ {importDetail.brightness > 0 ? `+${importDetail.brightness}` : importDetail.brightness}</span>
+                      <button type="button" disabled={importDetail.brightness === 0} onClick={() => setImportDetail({ ...importDetail, brightness: 0 })}>
+                        戻す
+                      </button>
+                    </div>
+                    <input
+                      type="range"
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={importDetail.brightness}
+                      aria-label="明るさ"
+                      onChange={(event) => setImportDetail({ ...importDetail, brightness: Number(event.target.value) })}
+                    />
+                    <div className="pixel-reduce-grade-row">
+                      <span>コントラスト {importDetail.contrast > 0 ? `+${importDetail.contrast}` : importDetail.contrast}</span>
+                      <button type="button" disabled={importDetail.contrast === 0} onClick={() => setImportDetail({ ...importDetail, contrast: 0 })}>
+                        戻す
+                      </button>
+                    </div>
+                    <input
+                      type="range"
+                      min={-100}
+                      max={100}
+                      step={1}
+                      value={importDetail.contrast}
+                      aria-label="コントラスト"
+                      onChange={(event) => setImportDetail({ ...importDetail, contrast: Number(event.target.value) })}
+                    />
+                  </div>
+                  <label className="pixel-reduce-check">
+                    <input
+                      type="checkbox"
+                      checked={importDetail.value}
+                      onChange={(event) => setImportDetail({ ...importDetail, value: event.target.checked })}
+                    />
+                    明暗の維持
+                  </label>
+                  <div>
+                    <label className="pixel-reduce-check">
+                      <input
+                        type="checkbox"
+                        checked={importDetail.edgeOn}
+                        onChange={(event) => setImportDetail({ ...importDetail, edgeOn: event.target.checked })}
+                      />
+                      輪郭・エッジの維持
+                    </label>
+                    <label className={importDetail.edgeOn ? "pixel-reduce-strength" : "pixel-reduce-strength is-locked"}>
+                      <span>強度 {importDetail.edgeStrength}%</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={importDetail.edgeStrength}
+                        disabled={!importDetail.edgeOn}
+                        aria-label="輪郭・エッジの維持の強度"
+                        onChange={(event) => setImportDetail({ ...importDetail, edgeStrength: Number(event.target.value) })}
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div className="canvas-flip-actions">
+                  <button type="button" onClick={() => setImportDetail(null)}>
+                    キャンセル
+                  </button>
+                  <button type="button" className="is-run" onClick={runImportDetail}>
+                    実行
+                  </button>
                 </div>
               </div>
             </div>,
@@ -7171,6 +13150,7 @@ export function PixelBoard() {
             document.body,
           )
         : null}
+      {liveWarp ? createPortal(<canvas ref={warpGuideRef} className="pixel-warp-guide" aria-hidden="true" />, document.body) : null}
     </section>
   );
 }

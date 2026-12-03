@@ -5,7 +5,7 @@
  */
 
 import { GIFEncoder, quantize } from "gifenc/dist/gifenc.esm.js";
-import { cellSize, gifRepeatCount, playbackFrames, type SpriteDoc } from "./sprite-sheet.ts";
+import { gifRepeatCount, playbackFrames, type SpriteDoc } from "./sprite-sheet.ts";
 
 const ALPHA_CUT = 8;
 /** One edge of a confirmation GIF. Larger than this is unreliable in the browser. */
@@ -100,11 +100,10 @@ function scaleIndexNearest(index: Uint8Array, width: number, height: number, sca
 export function encodeSpriteGif(doc: SpriteDoc, scale = 1): Uint8Array | null {
   if (doc.frames.length === 0) return null;
   const factor = clampGifScale(scale);
-  const cell = cellSize(doc.frames);
-  const sized = spriteGifOutputSize(cell.width, cell.height, factor);
-  if (!sized) return null;
   const played = playbackFrames(doc);
-  if (played.steps.length === 0) return null;
+  if (played.steps.length === 0 || played.width < 1 || played.height < 1) return null;
+  const sized = spriteGifOutputSize(played.width, played.height, factor);
+  if (!sized) return null;
   const gif = GIFEncoder();
   const repeat = gifRepeatCount(doc.loop, doc.loopCount);
   played.steps.forEach((step, stepIndex) => {
@@ -121,4 +120,19 @@ export function encodeSpriteGif(doc: SpriteDoc, scale = 1): Uint8Array | null {
   });
   gif.finish();
   return gif.bytes();
+}
+
+/** `名前.gif`. A name already in the folder gets `_2`, `_3`, and so on. */
+export function spriteGifFileName(name: string, taken: readonly string[]): string {
+  const trimmed = name.trim() || "スプライト";
+  const dot = trimmed.lastIndexOf(".");
+  const stem = (dot > 0 ? trimmed.slice(0, dot) : trimmed).replace(/[\\/:*?"<>|]/g, "-").trim().slice(0, 40) || "スプライト";
+  const used = new Set(taken);
+  const first = `${stem}.gif`;
+  if (!used.has(first)) return first;
+  for (let index = 2; index < 10000; index += 1) {
+    const next = `${stem}_${index}.gif`;
+    if (!used.has(next)) return next;
+  }
+  return `${stem}_${used.size + 2}.gif`;
 }

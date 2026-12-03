@@ -28,13 +28,13 @@ describe("image play preset", () => {
       vector: false,
       effect: false,
       effects: [],
-      voiceId: "声1.wav",
-      rate: 2,
-      volume: 100,
       liquid: [],
       liquidHide: [],
     });
     assert.equal("src" in (play ?? {}), false);
+    assert.equal("voiceId" in (play ?? {}), false);
+    assert.equal("rate" in (play ?? {}), false);
+    assert.equal("volume" in (play ?? {}), false);
   });
 
   it("keeps effect backbeats and reads an older favorite as the downbeat", () => {
@@ -56,14 +56,13 @@ describe("image play preset", () => {
     assert.equal(normalizeImagePlay(null), null);
     assert.equal(normalizeImagePlay({}), null);
     assert.equal(normalizeImagePlay({ kind: "nope", speed: "nope", voiceId: "  " })?.kind, null);
-    assert.equal(normalizeImagePlay({ kind: "nope", speed: "nope", voiceId: "  " })?.voiceId, null);
+    assert.equal("voiceId" in (normalizeImagePlay({ kind: "nope", speed: "nope", voiceId: "  " }) ?? {}), false);
     const a = normalizeImagePlay({ kind: "swayX", voiceId: "a.wav", rate: 0.5, volume: 10 });
     const b = normalizeImagePlay({ kind: "buzz", voiceId: "b.wav", rate: 9, volume: -4 });
-    assert.equal(a?.voiceId, "a.wav");
-    assert.equal(a?.rate, 0.5);
+    assert.equal("voiceId" in (a ?? {}), false);
+    assert.equal("rate" in (a ?? {}), false);
+    assert.equal("volume" in (b ?? {}), false);
     assert.equal(b?.kind, "buzz");
-    assert.equal(b?.rate, 1);
-    assert.equal(b?.volume, 0);
     assert.equal(a?.zoomPace, "normal");
     assert.equal(b?.twistPace, "normal");
     const paced = normalizeImagePlay({ kind: "swayX", zoomPace: "fast", twistPace: "slow", zoom: true, twist: true });
@@ -81,7 +80,8 @@ describe("image play preset", () => {
     assert.equal(normalizeImagePlay({ kind: "swayX", liquid: { x: 0.1, y: 0.2, w: 0.3, h: 0.4 } })?.liquid[0]?.x, 0.1);
     assert.equal(normalizeImagePlay({ kind: "swayX", liquid: { x: 0, y: 0, w: 0.01, h: 0.5 } })?.liquid.length, 0);
     assert.equal(normalizeImagePlay({ kind: "swayX" })?.liquid.length, 0);
-    assert.notEqual(a?.voiceId, b?.voiceId);
+    assert.notEqual(a?.kind, b?.kind);
+    assert.equal(normalizeImagePlay({ voiceId: "a.wav", rate: 1.5, volume: 40 }), null);
   });
 
   it("starts a saved favorite only in the phone viewer or the PC hidden tools", () => {
@@ -91,26 +91,21 @@ describe("image play preset", () => {
     assert.equal(autoFavoriteMode(false, false), false);
   });
 
-  it("names the animation and the voice that a new favorite would save", () => {
+  it("names the animation a new favorite would save and ignores leftover voice fields", () => {
     const both = favoriteAskCopy(
       normalizeImagePlay({ kind: "swayX", speed: "fast", zoom: true, vector: true, voiceId: "a.wav" })!,
-      "朝の声",
     );
-    assert.deepEqual(both.lines, ["このアニメーションをお気に入りに登録しますか？", "この音声をお気に入りに登録しますか？"]);
+    assert.deepEqual(both.lines, ["このアニメーションをお気に入りに登録しますか？"]);
     assert.equal(both.names[0], "横揺れ・ゆるやか・速い、ズーム、ベクトルマーカー");
-    assert.equal(both.names[1], "朝の声");
-    const voiceOnly = favoriteAskCopy(normalizeImagePlay({ voiceId: "a.wav" })!, "朝の声");
-    assert.deepEqual(voiceOnly.lines, ["この音声をお気に入りに登録しますか？"]);
-    assert.deepEqual(voiceOnly.names, ["朝の声"]);
-    const animOnly = favoriteAskCopy(normalizeImagePlay({ kind: "buzz", speed: "slow", tilt: "left" })!, null);
+    assert.equal(normalizeImagePlay({ voiceId: "a.wav" }), null);
+    const animOnly = favoriteAskCopy(normalizeImagePlay({ kind: "buzz", speed: "slow", tilt: "left" })!);
     assert.deepEqual(animOnly.lines, ["このアニメーションをお気に入りに登録しますか？"]);
     assert.equal(animOnly.names[0], "通知バイブレーション・遅い、左45度");
-    const stopped = favoriteAskCopy(normalizeImagePlay({ kind: null, voiceId: null })!, "  ");
+    const stopped = favoriteAskCopy(normalizeImagePlay({ kind: null, voiceId: null })!);
     assert.deepEqual(stopped.lines, ["このアニメーションをお気に入りに登録しますか？"]);
     assert.deepEqual(stopped.names, ["停止"]);
     const ranged = favoriteAskCopy(
       normalizeImagePlay({ kind: "swayX", speed: "fast", liquid: { x: 0.1, y: 0.1, w: 0.5, h: 0.5 } })!,
-      null,
     );
     assert.equal(ranged.names[0], "横揺れ・ゆるやか・速い、発射範囲");
     const hidden = favoriteAskCopy(
@@ -121,7 +116,6 @@ describe("image play preset", () => {
           { shape: "rect", x: 0.6, y: 0.1, w: 0.2, h: 0.3, pitch: -0.1 },
         ],
       })!,
-      null,
     );
     assert.equal(hidden.names[0], "非表示");
     const holes = normalizeImagePlay({

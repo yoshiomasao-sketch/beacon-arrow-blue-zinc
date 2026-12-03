@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { openGifReader } from "./gif-decode.ts";
-import { clampGifScale, encodeSpriteGif, spriteGifOutputSize } from "./sprite-gif.ts";
+import { clampGifScale, encodeSpriteGif, spriteGifFileName, spriteGifOutputSize } from "./sprite-gif.ts";
 import { playbackTimeline, type SpriteDoc, type SpriteFrame } from "./sprite-sheet.ts";
 
 function solid(id: string, rgba: [number, number, number, number], durationMs: number | null): SpriteFrame {
@@ -89,6 +89,29 @@ describe("sprite gif", () => {
     assert.equal(huge.width, 2000);
   });
 
+  it("skips a hidden frame and stays empty when every frame is hidden", () => {
+    const frames = [solid("a", [255, 0, 0, 255], 100), solid("b", [0, 255, 0, 255], 200), solid("c", [0, 0, 255, 255], 150)];
+    frames[1]!.hidden = true;
+    const source = doc(frames);
+    const bytes = encodeSpriteGif(source);
+    assert.ok(bytes);
+    assert.deepEqual(gifDelays(bytes), [10, 15]);
+    const huge = solid("big", [1, 2, 3, 255], 100);
+    huge.width = 2000;
+    huge.height = 8;
+    huge.rgba = new Uint8ClampedArray(2000 * 8 * 4);
+    huge.hidden = true;
+    const mixed = encodeSpriteGif(doc([frames[0]!, huge, frames[2]!], { endFrame: 3 }), 2);
+    assert.ok(mixed);
+    const picture = openGifReader(mixed);
+    assert.equal(picture.width, 2);
+    assert.equal(picture.height, 2);
+    frames[0]!.hidden = true;
+    frames[2]!.hidden = true;
+    assert.equal(encodeSpriteGif(doc(frames)), null);
+    assert.deepEqual(frames.map((frame) => frame.id), ["a", "b", "c"]);
+  });
+
   it("copies each pixel into a sharp block and keeps a transparent pixel empty", () => {
     const frame = solid("a", [0, 0, 0, 0], 100);
     frame.width = 2;
@@ -106,5 +129,12 @@ describe("sprite gif", () => {
     assert.deepEqual(pixel(2, 0), [0, 0, 0, 0]);
     assert.deepEqual(pixel(3, 1), [0, 0, 0, 0]);
     assert.deepEqual([...frame.rgba], [255, 0, 0, 255, 0, 0, 0, 0]);
+  });
+
+  it("keeps an existing gif name and numbers the next copy", () => {
+    assert.equal(spriteGifFileName("歩く.gif", []), "歩く.gif");
+    assert.equal(spriteGifFileName("歩く", ["歩く.gif"]), "歩く_2.gif");
+    assert.equal(spriteGifFileName("  歩く.png  ", ["歩く.gif", "歩く_2.gif"]), "歩く_3.gif");
+    assert.equal(spriteGifFileName("", ["スプライト.gif"]), "スプライト_2.gif");
   });
 });

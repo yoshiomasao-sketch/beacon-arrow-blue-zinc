@@ -27,14 +27,15 @@ describe("hidden arrow keys", () => {
   });
 
   it("does not treat an unsaved channel, or a missing favorite, as playback", () => {
-    assert.equal(favoritePlaybackLive({ hasFavorite: false, savedAnim: false, animRunning: true, savedVoice: false, voiceRunning: false, savedVector: false, vectorRunning: false }), false);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: true, savedVoice: false, voiceRunning: false, savedVector: false, vectorRunning: false }), true);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: false, savedVoice: false, voiceRunning: false, savedVector: false, vectorRunning: false }), false);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: true, savedVoice: true, voiceRunning: false, savedVector: false, vectorRunning: false }), false);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVoice: true, voiceRunning: true, savedVector: false, vectorRunning: false }), true);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: false, savedVoice: true, voiceRunning: true, savedVector: false, vectorRunning: false }), true);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVoice: false, voiceRunning: false, savedVector: true, vectorRunning: true }), true);
-    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVoice: false, voiceRunning: false, savedVector: true, vectorRunning: false }), false);
+    assert.equal(favoritePlaybackLive({ hasFavorite: false, savedAnim: false, animRunning: true, savedVector: false, vectorRunning: false }), false);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: true, savedVector: false, vectorRunning: false }), true);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: false, savedVector: false, vectorRunning: false }), false);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: true, savedVector: false, vectorRunning: false }), false);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVector: false, vectorRunning: false, savedEffect: false, effectRunning: true }), false);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVector: false, vectorRunning: false, savedEffect: true, effectRunning: true }), true);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: true, animRunning: false, savedVector: false, vectorRunning: false, savedEffect: true, effectRunning: true }), true);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVector: true, vectorRunning: true }), true);
+    assert.equal(favoritePlaybackLive({ hasFavorite: true, savedAnim: false, animRunning: false, savedVector: true, vectorRunning: false }), false);
   });
 
   it("arms liquid before it fires, and does not fire while the kit is loading", () => {

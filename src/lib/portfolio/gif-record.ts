@@ -35,6 +35,12 @@ export const GIF_FRAME_MS = 40;
 export const GIF_DELAY_MS = 40;
 export const GIF_MAX_SIDE = 720;
 export const GIF_COLORS = 256;
+
+/** Pose filtering. Dot frames stay nearest-neighbor. Mesh frames keep the previous rule. */
+export function gifPoseSmoothing(paintKind: "mesh" | "dots" | "still", paintCols: number | null, paintColors: number | null): boolean {
+  if (paintKind === "dots") return false;
+  return paintCols == null && paintColors == null;
+}
 /** Integrator step. A GIF of the same favorite always steps this, from rest. */
 export const GIF_STEP_MS = 1000 / 60;
 /** One record of driving before the first frame, so the springs are already on their loop. */

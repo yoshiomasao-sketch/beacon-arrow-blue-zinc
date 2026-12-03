@@ -18,6 +18,7 @@ import {
   playbackTimeline,
   playbackPreviewSteps,
   playbackStopIndex,
+  sameSpriteFrames,
   scaleNearest,
   shiftFrames,
   sliceFrame,
@@ -115,6 +116,44 @@ describe("sprite sheet", () => {
     assert.deepEqual(
       played.steps.map((step) => step.ms),
       timeline.map((step) => step.ms),
+    );
+  });
+
+  it("leaves a hidden frame in the list but out of preview, playback, and gif frames", () => {
+    const frames = [
+      solid("a", 2, 1, [1, 0, 0, 255], 100),
+      solid("b", 8, 8, [0, 1, 0, 255], 200),
+      solid("c", 2, 1, [0, 0, 1, 255], 150),
+    ];
+    frames[1]!.hidden = true;
+    const timeline = playbackTimeline(doc(frames, { fps: 10, order: "forward", startFrame: 1, endFrame: 3 }));
+    assert.deepEqual(timeline, [
+      { index: 0, ms: 100 },
+      { index: 2, ms: 150 },
+    ]);
+    assert.deepEqual(
+      playbackPreviewSteps(doc(frames, { order: "pingpong", startFrame: 1, endFrame: 3 })).map((step) => step.index),
+      [0, 2],
+    );
+    const played = playbackFrames(doc(frames));
+    assert.deepEqual(
+      played.steps.map((step) => step.ms),
+      [100, 150],
+    );
+    assert.equal(played.width, 2);
+    assert.equal(played.height, 1);
+    frames[0]!.hidden = true;
+    frames[2]!.hidden = true;
+    assert.deepEqual(playbackTimeline(doc(frames)), []);
+    assert.equal(playbackFrames(doc(frames)).steps.length, 0);
+    const shown = frames.map((frame) => ({ ...frame, hidden: false }));
+    const hiddenCopy = frames.map((frame) => ({ ...frame }));
+    assert.equal(sameSpriteFrames(frames, hiddenCopy), true);
+    assert.equal(sameSpriteFrames(frames, shown), false);
+    assert.equal(spriteSettings(doc(frames)).frames[1]?.hidden, true);
+    assert.deepEqual(
+      doc(frames).frames.map((frame) => frame.id),
+      ["a", "b", "c"],
     );
   });
 
@@ -397,6 +436,10 @@ describe("sprite sheet", () => {
     ];
     frames[0]!.flipX = true;
     frames[1]!.durationMs = 40;
+    frames[1]!.hidden = true;
+    frames[1]!.flipY = true;
+    frames[1]!.origin = "GIF 2";
+    frames[1]!.pivot = { x: 3, y: 4 };
     let n = 0;
     const copied = duplicateSpriteFrames(frames, ["b", "d"], () => `copy-${n++}`);
     assert.deepEqual(copied.frames.map((frame) => frame.id), ["a", "b", "c", "d", "copy-0", "copy-1"]);
@@ -407,6 +450,18 @@ describe("sprite sheet", () => {
     assert.equal(frames[1]!.rgba[1], 2);
     const one = duplicateSpriteFrames(frames, ["b"], () => "b2");
     assert.deepEqual(one.frames.map((frame) => frame.id), ["a", "b", "b2", "c", "d"]);
+    assert.equal(one.frames[1], frames[1]);
+    assert.equal(one.frames[2]?.hidden, true);
+    assert.equal(one.frames[2]?.flipY, true);
+    assert.equal(one.frames[2]?.origin, "GIF 2");
+    assert.equal(one.frames[2]?.durationMs, 40);
+    assert.deepEqual(one.frames[2]?.pivot, { x: 3, y: 4 });
+    assert.notEqual(one.frames[2]?.pivot, frames[1]?.pivot);
+    assert.notEqual(one.frames[2]?.rgba, frames[1]?.rgba);
+    one.frames[2]!.rgba[0] = 7;
+    one.frames[2]!.pivot!.x = 1;
+    assert.equal(frames[1]?.rgba[0], 0);
+    assert.equal(frames[1]?.pivot?.x, 3);
     assert.deepEqual(deleteSpriteFrames(frames, ["a"], "b").map((frame) => frame.id), ["b", "c", "d"]);
     assert.deepEqual(deleteSpriteFrames(frames, ["a", "b", "c", "d"], "c").map((frame) => frame.id), ["c"]);
     assert.deepEqual(deleteSpriteFrames(frames, ["a", "b", "c", "d"], null).map((frame) => frame.id), ["a"]);

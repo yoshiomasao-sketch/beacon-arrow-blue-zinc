@@ -72,9 +72,6 @@ describe("cloned display edits", () => {
       vector: true,
       effect: true,
       effects: [{ id: 9, kind: "splash", asset: "splash_01", pace: "slow", u: 0.4, v: 0.6, size: 0.3, angle: 0.5, flip: true, backbeat: true }],
-      voiceId: "声1.wav",
-      rate: 1.5,
-      volume: 40,
       liquid: [{ id: 3, x: 0.2, y: 0.3, w: 0.4, h: 0.5, angle: 0.2 }],
       liquidHide: [{ id: 4, x: 0.1, y: 0.1, w: 0.2, h: 0.2, shape: "circle" }],
     };
@@ -112,7 +109,7 @@ describe("cloned display edits", () => {
     assert.equal(cloned.effects?.markers[0]?.kind, "gold");
     assert.equal(cloned.effects?.markers[0]?.id, 1);
     assert.equal(cloned.play?.kind, "swayX");
-    assert.equal(cloned.play?.voiceId, "声1.wav");
+    assert.equal("voiceId" in (cloned.play ?? {}), false);
     assert.equal(cloned.play?.vector, true);
     assert.equal(cloned.play?.effects[0]?.flip, true);
     assert.equal(cloned.play?.effects[0]?.id, 1);
@@ -156,9 +153,6 @@ describe("cloned display edits", () => {
           vector: false,
           effect: false,
           effects: [],
-          voiceId: null,
-          rate: 1,
-          volume: 100,
           liquid: [{ id: 8, x: 0.1, y: 0.1, w: 0.2, h: 0.2 }],
           liquidHide: [],
         },

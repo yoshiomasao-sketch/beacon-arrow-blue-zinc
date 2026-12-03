@@ -7,9 +7,22 @@
 export const PIXEL_SIZES = [32, 64, 96, 128, 160, 192, 224, 256] as const;
 export type PixelSize = (typeof PIXEL_SIZES)[number];
 
-/** Each side of a canvas. Squares stay inside the existing 256 limit. */
+/** Each side of a canvas. Stored documents may still be up to 512. New choices stop at 128. */
 export const PIXEL_CANVAS_MIN = 1;
-export const PIXEL_CANVAS_MAX = 256;
+export const PIXEL_CANVAS_MAX = 512;
+export const PIXEL_CANVAS_LIMIT = 128;
+export const PIXEL_CANVAS_STEP = 16;
+
+/** 16, 32, … 128. A current size outside that list stays visible so an existing canvas is not forced smaller. */
+export function canvasSizeChoices(current: number): number[] {
+  const options: number[] = [];
+  for (let edge = PIXEL_CANVAS_STEP; edge <= PIXEL_CANVAS_LIMIT; edge += PIXEL_CANVAS_STEP) options.push(edge);
+  if (Number.isInteger(current) && current >= PIXEL_CANVAS_MIN && current <= PIXEL_CANVAS_MAX && !options.includes(current)) {
+    options.push(current);
+    options.sort((a, b) => a - b);
+  }
+  return options;
+}
 
 export type PixelGrid = { width: number; height: number };
 /** Square callers pass one edge. A rectangle passes both sides. */
@@ -39,7 +52,7 @@ export function canvasAnchorOffset(oldSize: number, newSize: number, anchor: Can
   return Math.floor((newSize - oldSize) / 2);
 }
 
-/** Integers from 1 through 256. Anything else is refused. */
+/** Integers from 1 through 512. Anything else is refused. */
 export function clampCanvasEdge(value: number): number | null {
   if (!Number.isInteger(value) || value < PIXEL_CANVAS_MIN || value > PIXEL_CANVAS_MAX) return null;
   return value;
@@ -196,10 +209,15 @@ export const PIXEL_ZOOM_MIN = 1;
 export const PIXEL_ZOOM_MAX = 32;
 
 export const PIXEL_TABS_KEY = "pixelBoardTabs";
+/** Folder names, order, members, and collapsed state. Kept separate so a fold is not stuck behind pixel encoding. */
+export const PIXEL_TAB_LAYOUT_KEY = "pixelBoardTabLayout";
 /** Pen color and eyedropper history, shared by every pixel tab. */
 export const PIXEL_INK_KEY = "pixelBoardInk";
+/** Stamp pictures shared by every pixel canvas. Separate from layer pixels. */
+export const PIXEL_STAMPS_KEY = "pixelBoardStamps";
 /** Newest eyedropper colors. Three columns by eight rows. */
 export const PIXEL_DROP_CAP = 24;
+export const PAINT_HISTORY_CAP = 25;
 
 export type InkPick = number | "clear" | { r: number; g: number; b: number };
 
@@ -306,6 +324,1430 @@ export function usedSwatchOrder(used: readonly PixelColor[]): PixelColor[] {
   return [{ ...PIXEL_WHITE }, { ...PIXEL_BLACK }, ...rest];
 }
 
+/** Reduced palette sizes. The slot list is always exactly this long. */
+export const REDUCED_COUNTS = [4, 8, 16, 32] as const;
+export type ReducedCount = (typeof REDUCED_COUNTS)[number];
+export type ReducedSlot = { r: number; g: number; b: number } | null;
+export type ReducedPalette = {
+  count: ReducedCount;
+  /** Shown colors. Null is an empty square. */
+  slots: ReducedSlot[];
+  /** Last generated slots. A difference means the user customized a color. */
+  generated: ReducedSlot[];
+  /** Dots were matched with lightness-weighted Lab distance. Absent means the original RGB match. */
+  value?: boolean;
+};
+
+export function isReducedCount(value: number): value is ReducedCount {
+  return (REDUCED_COUNTS as readonly number[]).includes(value);
+}
+
+function cloneReducedSlot(slot: ReducedSlot): ReducedSlot {
+  return slot ? { r: slot.r & 255, g: slot.g & 255, b: slot.b & 255 } : null;
+}
+
+export function cloneReducedPalette(palette: ReducedPalette | null): ReducedPalette | null {
+  if (!palette || !isReducedCount(palette.count) || palette.slots.length !== palette.count) return null;
+  const generated = palette.generated.length === palette.count ? palette.generated : palette.slots;
+  return {
+    count: palette.count,
+    slots: palette.slots.map(cloneReducedSlot),
+    generated: generated.map(cloneReducedSlot),
+    ...(palette.value ? { value: true } : {}),
+  };
+}
+
+/** True when this canvas has an initial palette of the same color count as the one on screen. */
+export function initialPaletteReady(current: { count: number; slots: readonly unknown[] } | null, initial: ReducedPalette | null): boolean {
+  return !!current && !!initial && initial.count === current.count && initial.slots.length === current.slots.length;
+}
+
+/** Draft color changes inside the recolor popup. Separate from the canvas undo stack. */
+export type RecolorTrail = {
+  past: ReducedSlot[][];
+  future: ReducedSlot[][];
+  slots: ReducedSlot[];
+};
+
+function copyTrailSlots(slots: readonly ReducedSlot[]): ReducedSlot[] {
+  return slots.map((slot) => (slot ? { r: slot.r & 255, g: slot.g & 255, b: slot.b & 255 } : null));
+}
+
+export function emptyRecolorTrail(slots: readonly ReducedSlot[]): RecolorTrail {
+  return { past: [], future: [], slots: copyTrailSlots(slots) };
+}
+
+/** Remember the slots before this color change and drop any redo. */
+export function noteRecolorTrail(trail: RecolorTrail, slots: readonly ReducedSlot[]): RecolorTrail {
+  return { past: [...trail.past, copyTrailSlots(trail.slots)], future: [], slots: copyTrailSlots(slots) };
+}
+
+export function undoRecolorTrail(trail: RecolorTrail): RecolorTrail {
+  if (trail.past.length === 0) return trail;
+  const slots = trail.past[trail.past.length - 1] ?? trail.slots;
+  return {
+    past: trail.past.slice(0, -1),
+    future: [...trail.future, copyTrailSlots(trail.slots)],
+    slots: copyTrailSlots(slots),
+  };
+}
+
+export function redoRecolorTrail(trail: RecolorTrail): RecolorTrail {
+  if (trail.future.length === 0) return trail;
+  const slots = trail.future[trail.future.length - 1] ?? trail.slots;
+  return {
+    past: [...trail.past, copyTrailSlots(trail.slots)],
+    future: trail.future.slice(0, -1),
+    slots: copyTrailSlots(slots),
+  };
+}
+
+/** Jump back to the palette from when the popup opened, and clear both directions. */
+export function resetRecolorTrail(origin: readonly ReducedSlot[]): RecolorTrail {
+  return emptyRecolorTrail(origin);
+}
+
+export function sameReducedSlot(left: ReducedSlot, right: ReducedSlot): boolean {
+  if (!left || !right) return left == null && right == null;
+  return left.r === right.r && left.g === right.g && left.b === right.b;
+}
+
+/** Saved reduced palettes. Five slots for each reduced count, shared by every canvas. */
+export const PALETTE_BANK_SLOTS = 5;
+export const PIXEL_PALETTE_BANK_KEY = "pixelPaletteBank";
+export type PaletteBank = Record<ReducedCount, (ReducedSlot[] | null)[]>;
+
+export function emptyPaletteBank(): PaletteBank {
+  const row = (): (ReducedSlot[] | null)[] => Array.from({ length: PALETTE_BANK_SLOTS }, () => null);
+  return { 4: row(), 8: row(), 16: row(), 32: row() };
+}
+
+function readBankSlots(value: unknown, count: ReducedCount): ReducedSlot[] | null {
+  if (!Array.isArray(value) || value.length !== count) return null;
+  const slots: ReducedSlot[] = [];
+  for (const entry of value) {
+    if (entry == null) {
+      slots.push(null);
+      continue;
+    }
+    if (typeof entry !== "object") return null;
+    const row = entry as { r?: unknown; g?: unknown; b?: unknown };
+    const r = typeof row.r === "number" ? row.r & 255 : null;
+    const g = typeof row.g === "number" ? row.g & 255 : null;
+    const b = typeof row.b === "number" ? row.b & 255 : null;
+    if (r == null || g == null || b == null || !Number.isFinite(row.r) || !Number.isFinite(row.g) || !Number.isFinite(row.b)) return null;
+    slots.push({ r, g, b });
+  }
+  return slots;
+}
+
+/** Drop anything that is not one of the 20 saved palettes. Counts never share a slot. */
+export function parsePaletteBank(raw: string): PaletteBank {
+  const bank = emptyPaletteBank();
+  if (!raw) return bank;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return bank;
+    const record = parsed as Record<string, unknown>;
+    for (const count of REDUCED_COUNTS) {
+      const row = record[String(count)];
+      if (!Array.isArray(row)) continue;
+      for (let index = 0; index < PALETTE_BANK_SLOTS; index += 1) {
+        bank[count][index] = readBankSlots(row[index], count);
+      }
+    }
+  } catch {
+    return emptyPaletteBank();
+  }
+  return bank;
+}
+
+export function encodePaletteBank(bank: PaletteBank): string {
+  const out: Record<string, (ReducedSlot[] | null)[]> = {};
+  for (const count of REDUCED_COUNTS) {
+    const row = bank[count] ?? [];
+    out[String(count)] = Array.from({ length: PALETTE_BANK_SLOTS }, (_, index) => {
+      const slots = row[index];
+      if (!slots || slots.length !== count) return null;
+      return slots.map((slot) => (slot ? { r: slot.r & 255, g: slot.g & 255, b: slot.b & 255 } : null));
+    });
+  }
+  return JSON.stringify(out);
+}
+
+export function putPaletteBank(bank: PaletteBank, count: ReducedCount, index: number, slots: readonly ReducedSlot[]): PaletteBank {
+  const next = emptyPaletteBank();
+  for (const size of REDUCED_COUNTS) {
+    next[size] = bank[size].map((entry) => (entry ? entry.map(cloneReducedSlot) : null));
+  }
+  if (index < 0 || index >= PALETTE_BANK_SLOTS || slots.length !== count) return next;
+  next[count][index] = slots.map(cloneReducedSlot);
+  return next;
+}
+
+/**
+ * Map each old slot color to the new color at the same index, in one pass.
+ * The first slot that owns a color wins, so a later slot cannot chain the swap.
+ * Empty slots do not move any dots.
+ */
+export function paletteSlotSwaps(
+  from: readonly ReducedSlot[],
+  to: readonly ReducedSlot[],
+): Map<number, { r: number; g: number; b: number }> {
+  const swaps = new Map<number, { r: number; g: number; b: number }>();
+  const claimed = new Set<number>();
+  const limit = Math.min(from.length, to.length);
+  for (let index = 0; index < limit; index += 1) {
+    const prev = from[index];
+    const next = to[index];
+    if (!prev || !next) continue;
+    if (prev.r === next.r && prev.g === next.g && prev.b === next.b) continue;
+    const key = rgbKey(prev.r, prev.g, prev.b);
+    if (claimed.has(key)) continue;
+    claimed.add(key);
+    swaps.set(key, { r: next.r & 255, g: next.g & 255, b: next.b & 255 });
+  }
+  return swaps;
+}
+
+/** Paint slot swaps onto one buffer. Clear cells stay clear and keep their alpha. */
+export function applyRgbSwaps(
+  data: Uint8ClampedArray,
+  swaps: ReadonlyMap<number, { r: number; g: number; b: number }>,
+): number {
+  if (swaps.size === 0) return 0;
+  let painted = 0;
+  for (let index = 0; index + 3 < data.length; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    const next = swaps.get(rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0));
+    if (!next) continue;
+    data[index] = next.r;
+    data[index + 1] = next.g;
+    data[index + 2] = next.b;
+    painted += 1;
+  }
+  return painted;
+}
+
+/** True when a slot was edited after the last generation. */
+export function reducedCustomized(palette: ReducedPalette): boolean {
+  if (palette.slots.length !== palette.generated.length) return true;
+  return palette.slots.some((slot, index) => !sameReducedSlot(slot, palette.generated[index] ?? null));
+}
+
+/**
+ * Colors the normal palette is offering right now.
+ * After color extraction, that is the registered used colors.
+ * Before extraction, it is the fixed 512-color cube. The cube itself is never edited.
+ */
+export function normalPaletteColors(extracted: boolean, used: readonly PixelColor[]): { r: number; g: number; b: number }[] {
+  const source = extracted && used.length > 0 ? used : PIXEL_PALETTE;
+  const seen = new Set<number>();
+  const colors: { r: number; g: number; b: number }[] = [];
+  for (const color of source) {
+    if (color.a <= 0) continue;
+    const key = rgbKey(color.r, color.g, color.b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    colors.push({ r: color.r & 255, g: color.g & 255, b: color.b & 255 });
+  }
+  return colors;
+}
+
+type PaletteSample = { r: number; g: number; b: number; w: number };
+
+function sampleChannel(color: PaletteSample, channel: 0 | 1 | 2): number {
+  if (channel === 0) return color.r;
+  if (channel === 1) return color.g;
+  return color.b;
+}
+
+function sortReducedColors(colors: { r: number; g: number; b: number }[]): { r: number; g: number; b: number }[] {
+  return colors.slice().sort((left, right) => {
+    const a = swatchHue(left);
+    const b = swatchHue(right);
+    return a.group - b.group || a.lum - b.lum || a.hue - b.hue || rgbKey(left.r, left.g, left.b) - rgbKey(right.r, right.g, right.b);
+  });
+}
+
+/**
+ * Median cut. Equal weights stay equal. The same colors always cut the same way.
+ * Representatives are rounded means, then sorted by hue so the row does not jump around.
+ * A set hue does not change this cut. It reserves slots for that hue family first.
+ * `value` adds perceptual lightness range to the box priority.
+ * When that range outweighs the widest RGB span, the box is median-cut along lightness.
+ * Otherwise the cut stays the weighted median of the widest RGB channel.
+ */
+const HUE_SAT_FLOOR = 0.15;
+/** Colors within this arc of the chosen hue, and saturated enough, share that family. */
+const HUE_FAMILY_DEG = 36;
+/** A family this rare does not get a reserved chip. The plain cut may still keep it. */
+const HUE_FAMILY_FLOOR = 0.02;
+/** Standard priority: the family can take at most this share of the palette. */
+const HUE_FAMILY_CAP = 0.45;
+
+function rgbHueSat(color: { r: number; g: number; b: number }): { h: number; s: number } {
+  const rf = color.r / 255;
+  const gf = color.g / 255;
+  const bf = color.b / 255;
+  const max = Math.max(rf, gf, bf);
+  const min = Math.min(rf, gf, bf);
+  const delta = max - min;
+  let h = 0;
+  if (delta > 1e-8) {
+    if (max === rf) h = ((gf - bf) / delta) % 6;
+    else if (max === gf) h = (bf - rf) / delta + 2;
+    else h = (rf - gf) / delta + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  const light = (max + min) / 2;
+  const s = delta === 0 ? 0 : delta / (1 - Math.abs(2 * light - 1));
+  return { h, s };
+}
+
+function hueTargetOf(hue: { r: number; g: number; b: number }): { h: number; s: number } | null {
+  const target = rgbHueSat(hue);
+  if (target.s < HUE_SAT_FLOOR) return null;
+  return target;
+}
+
+function hueArc(left: number, right: number): number {
+  const distance = Math.abs(left - right) % 360;
+  return distance > 180 ? 360 - distance : distance;
+}
+
+/** Saturated colors on the chosen arc. Neutrals and clear cells never qualify. */
+function inHueFamily(color: { r: number; g: number; b: number }, target: { h: number; s: number }): boolean {
+  const sample = rgbHueSat(color);
+  if (sample.s < HUE_SAT_FLOOR) return false;
+  return hueArc(sample.h, target.h) <= HUE_FAMILY_DEG;
+}
+
+function orderedBy(box: readonly PaletteSample[], channel: 0 | 1 | 2): PaletteSample[] {
+  return box.slice().sort((left, right) => sampleChannel(left, channel) - sampleChannel(right, channel) || rgbKey(left.r, left.g, left.b) - rgbKey(right.r, right.g, right.b));
+}
+
+function widestBox(boxes: readonly PaletteSample[][]): { index: number; span: number; channel: 0 | 1 | 2 } | null {
+  let best = -1;
+  let bestSpan = -1;
+  let bestChannel: 0 | 1 | 2 = 0;
+  for (let index = 0; index < boxes.length; index += 1) {
+    const box = boxes[index];
+    if (!box || box.length < 2) continue;
+    let r0 = 255;
+    let r1 = 0;
+    let g0 = 255;
+    let g1 = 0;
+    let b0 = 255;
+    let b1 = 0;
+    for (const color of box) {
+      if (color.r < r0) r0 = color.r;
+      if (color.r > r1) r1 = color.r;
+      if (color.g < g0) g0 = color.g;
+      if (color.g > g1) g1 = color.g;
+      if (color.b < b0) b0 = color.b;
+      if (color.b > b1) b1 = color.b;
+    }
+    const spans: [0 | 1 | 2, number][] = [
+      [0, r1 - r0],
+      [1, g1 - g0],
+      [2, b1 - b0],
+    ];
+    spans.sort((left, right) => right[1] - left[1] || left[0] - right[0]);
+    const chosen = spans[0];
+    if (!chosen || chosen[1] <= 0) continue;
+    if (chosen[1] < bestSpan || (chosen[1] === bestSpan && best >= 0)) continue;
+    best = index;
+    bestSpan = chosen[1];
+    bestChannel = chosen[0];
+  }
+  if (best < 0 || bestSpan <= 0) return null;
+  return { index: best, span: bestSpan, channel: bestChannel };
+}
+
+/** CIE76 ΔE. Below the chroma limit, two palette chips are the same color. Neutrals use a wider limit. */
+const HUE_CHROMA_DELTA_E = 8;
+const HUE_NEUTRAL_DELTA_E = 10;
+
+function deltaE76(left: { r: number; g: number; b: number }, right: { r: number; g: number; b: number }): number {
+  const linear = (channel: number) => {
+    const coded = channel / 255;
+    return coded <= 0.04045 ? coded / 12.92 : ((coded + 0.055) / 1.055) ** 2.4;
+  };
+  const lab = (color: { r: number; g: number; b: number }) => {
+    const r = linear(color.r);
+    const g = linear(color.g);
+    const b = linear(color.b);
+    let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+    let y = r * 0.2126729 + g * 0.7151522 + b * 0.072175;
+    let z = r * 0.0193339 + g * 0.119192 + b * 0.9503041;
+    x /= 0.95047;
+    z /= 1.08883;
+    const cube = (6 / 29) ** 3;
+    const f = (t: number) => (t > cube ? Math.cbrt(t) : (t * (24389 / 27) + 16) / 116);
+    const fx = f(x);
+    const fy = f(y);
+    const fz = f(z);
+    return { l: 116 * fy - 16, a: 500 * (fx - fy), b: 200 * (fy - fz) };
+  };
+  const a = lab(left);
+  const b = lab(right);
+  return Math.hypot(a.l - b.l, a.a - b.a, a.b - b.b);
+}
+
+function neutralColor(color: { r: number; g: number; b: number }): boolean {
+  return rgbHueSat(color).s < HUE_SAT_FLOOR;
+}
+
+function sameHueChip(left: { r: number; g: number; b: number }, right: { r: number; g: number; b: number }): boolean {
+  const limit = neutralColor(left) && neutralColor(right) ? HUE_NEUTRAL_DELTA_E : HUE_CHROMA_DELTA_E;
+  return deltaE76(left, right) < limit;
+}
+
+function farEnough(color: { r: number; g: number; b: number }, kept: readonly { r: number; g: number; b: number }[]): boolean {
+  return kept.every((have) => !sameHueChip(have, color));
+}
+
+function rgbAssignDistance(left: { r: number; g: number; b: number }, right: { r: number; g: number; b: number }): number {
+  return (left.r - right.r) ** 2 + (left.g - right.g) ** 2 + (left.b - right.b) ** 2;
+}
+
+function labAssignDistance(left: { l: number; a: number; b: number }, right: { l: number; a: number; b: number }): number {
+  const light = VALUE_ASSIGN_L_WEIGHT * (left.l - right.l);
+  return light * light + (left.a - right.a) ** 2 + (left.b - right.b) ** 2;
+}
+
+/**
+ * Keep hue-priority colors that are visibly different, in their original order.
+ * Empty slots are filled from the hue-off cut of the same image.
+ * Each added color is the one that most reduces the weighted match error of the opaque dots.
+ * A candidate that does not make any dot closer is left out. Kept hue colors are never replaced.
+ */
+function fillHuePalette(
+  hueColors: readonly { r: number; g: number; b: number }[],
+  plainColors: readonly { r: number; g: number; b: number }[],
+  limit: number,
+  samples: readonly PaletteSample[],
+  value: boolean,
+): { r: number; g: number; b: number }[] {
+  const kept: { r: number; g: number; b: number }[] = [];
+  for (const color of hueColors) {
+    if (kept.length >= limit) break;
+    if (!farEnough(color, kept)) continue;
+    kept.push({ r: color.r, g: color.g, b: color.b });
+  }
+  const pool = plainColors.map((color) => ({
+    r: color.r,
+    g: color.g,
+    b: color.b,
+    lab: value ? srgbToLab(color) : null,
+  }));
+  const dots = samples.map((sample) => ({
+    r: sample.r,
+    g: sample.g,
+    b: sample.b,
+    w: sample.w,
+    lab: value ? srgbToLab(sample) : null,
+  }));
+  const nearest = dots.map((dot) => {
+    let best = Number.POSITIVE_INFINITY;
+    for (const have of kept) {
+      const distance = value && dot.lab ? labAssignDistance(dot.lab, srgbToLab(have)) : rgbAssignDistance(dot, have);
+      if (distance < best) best = distance;
+    }
+    return best;
+  });
+  const distanceTo = (dot: (typeof dots)[number], color: (typeof pool)[number]) =>
+    value && dot.lab && color.lab ? labAssignDistance(dot.lab, color.lab) : rgbAssignDistance(dot, color);
+  while (kept.length < limit) {
+    let best = -1;
+    let bestGain = 0;
+    for (let index = 0; index < pool.length; index += 1) {
+      const color = pool[index];
+      if (!color || !farEnough(color, kept)) continue;
+      let gain = 0;
+      for (let dotIndex = 0; dotIndex < dots.length; dotIndex += 1) {
+        const dot = dots[dotIndex];
+        if (!dot) continue;
+        const closer = (nearest[dotIndex] ?? 0) - distanceTo(dot, color);
+        if (closer > 0) gain += closer * dot.w;
+      }
+      const better =
+        gain > bestGain ||
+        (gain === bestGain && gain > 0 && rgbKey(color.r, color.g, color.b) < rgbKey(pool[best]?.r ?? 0, pool[best]?.g ?? 0, pool[best]?.b ?? 0));
+      if (!better) continue;
+      best = index;
+      bestGain = gain;
+    }
+    const chosen = pool[best];
+    if (!chosen || bestGain <= 0) break;
+    kept.push({ r: chosen.r, g: chosen.g, b: chosen.b });
+    for (let dotIndex = 0; dotIndex < dots.length; dotIndex += 1) {
+      const dot = dots[dotIndex];
+      if (!dot) continue;
+      const distance = distanceTo(dot, chosen);
+      if (distance < (nearest[dotIndex] ?? 0)) nearest[dotIndex] = distance;
+    }
+    pool.splice(best, 1);
+  }
+  return kept;
+}
+function perceptualLightness(color: { r: number; g: number; b: number }): number {
+  const linear = (channel: number) => {
+    const coded = channel / 255;
+    return coded <= 0.04045 ? coded / 12.92 : ((coded + 0.055) / 1.055) ** 2.4;
+  };
+  const y = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+  const l = y <= (6 / 29) ** 3 ? y * (24389 / 27) : 116 * Math.cbrt(y) - 16;
+  return (l * 255) / 100;
+}
+
+function lightnessSpan(box: readonly PaletteSample[]): number {
+  let low = Number.POSITIVE_INFINITY;
+  let high = Number.NEGATIVE_INFINITY;
+  for (const color of box) {
+    const light = perceptualLightness(color);
+    if (light < low) low = light;
+    if (light > high) high = light;
+  }
+  if (!Number.isFinite(low) || high <= low) return 0;
+  return high - low;
+}
+
+function rgbSpanOf(box: readonly PaletteSample[]): { span: number; channel: 0 | 1 | 2 } | null {
+  let r0 = 255;
+  let r1 = 0;
+  let g0 = 255;
+  let g1 = 0;
+  let b0 = 255;
+  let b1 = 0;
+  for (const color of box) {
+    if (color.r < r0) r0 = color.r;
+    if (color.r > r1) r1 = color.r;
+    if (color.g < g0) g0 = color.g;
+    if (color.g > g1) g1 = color.g;
+    if (color.b < b0) b0 = color.b;
+    if (color.b > b1) b1 = color.b;
+  }
+  const spans: [0 | 1 | 2, number][] = [
+    [0, r1 - r0],
+    [1, g1 - g0],
+    [2, b1 - b0],
+  ];
+  spans.sort((left, right) => right[1] - left[1] || left[0] - right[0]);
+  const chosen = spans[0];
+  if (!chosen || chosen[1] <= 0) return null;
+  return { span: chosen[1], channel: chosen[0] };
+}
+
+/**
+ * Same population rule as `widestBox`, with perceptual lightness added.
+ * Priority is max(widest RGB span, VALUE_LIGHT_WEIGHT × L* range).
+ * A small lightness gap stays under the RGB span and does not take the cut.
+ * A wide lightness gap is split along L* with the same weighted median.
+ */
+const VALUE_LIGHT_WEIGHT = 2;
+/** How many times an L* step counts against one a* or b* step when value preservation assigns a dot. */
+const VALUE_ASSIGN_L_WEIGHT = 2;
+
+function valueWidestBox(boxes: readonly PaletteSample[][]): { index: number; span: number; channel: 0 | 1 | 2; lightness: boolean } | null {
+  let best = -1;
+  let bestSpan = -1;
+  let bestChannel: 0 | 1 | 2 = 0;
+  let bestScore = Number.NEGATIVE_INFINITY;
+  let bestLight = -1;
+  let bestLightness = false;
+  for (let index = 0; index < boxes.length; index += 1) {
+    const box = boxes[index];
+    if (!box || box.length < 2) continue;
+    const rgb = rgbSpanOf(box);
+    if (!rgb) continue;
+    const light = lightnessSpan(box);
+    const weightedLight = VALUE_LIGHT_WEIGHT * light;
+    const score = Math.max(rgb.span, weightedLight);
+    const lightness = weightedLight > rgb.span;
+    const better =
+      score > bestScore ||
+      (score === bestScore && (light > bestLight || (light === bestLight && (rgb.span > bestSpan || (rgb.span === bestSpan && index < best)))));
+    if (!better) continue;
+    best = index;
+    bestSpan = rgb.span;
+    bestChannel = rgb.channel;
+    bestScore = score;
+    bestLight = light;
+    bestLightness = lightness;
+  }
+  if (best < 0 || bestSpan <= 0) return null;
+  return { index: best, span: bestSpan, channel: bestChannel, lightness: bestLightness };
+}
+
+function splitAtLightness(box: readonly PaletteSample[]): [PaletteSample[], PaletteSample[]] {
+  const ordered = box.slice().sort((left, right) => perceptualLightness(left) - perceptualLightness(right) || rgbKey(left.r, left.g, left.b) - rgbKey(right.r, right.g, right.b));
+  let total = 0;
+  for (const color of ordered) total += color.w;
+  let acc = 0;
+  let cut = Math.floor(ordered.length / 2);
+  for (let index = 0; index < ordered.length - 1; index += 1) {
+    acc += ordered[index]?.w ?? 0;
+    if (acc >= total / 2) {
+      cut = index + 1;
+      break;
+    }
+  }
+  if (cut <= 0 || cut >= ordered.length) cut = Math.floor(ordered.length / 2);
+  return [ordered.slice(0, cut), ordered.slice(cut)];
+}
+
+function splitAtMedian(box: readonly PaletteSample[], channel: 0 | 1 | 2): [PaletteSample[], PaletteSample[]] {
+  const ordered = orderedBy(box, channel);
+  let total = 0;
+  for (const color of ordered) total += color.w;
+  let acc = 0;
+  let cut = Math.floor(ordered.length / 2);
+  for (let index = 0; index < ordered.length - 1; index += 1) {
+    acc += ordered[index]?.w ?? 0;
+    if (acc >= total / 2) {
+      cut = index + 1;
+      break;
+    }
+  }
+  if (cut <= 0 || cut >= ordered.length) cut = Math.floor(ordered.length / 2);
+  return [ordered.slice(0, cut), ordered.slice(cut)];
+}
+
+function familySlotBudget(samples: readonly PaletteSample[], family: readonly PaletteSample[], count: number): number {
+  let total = 0;
+  let familyWeight = 0;
+  let otherChroma = 0;
+  const familyKeys = new Set<number>();
+  for (const color of family) {
+    familyWeight += color.w;
+    familyKeys.add(rgbKey(color.r, color.g, color.b));
+  }
+  for (const color of samples) {
+    total += color.w;
+    if (familyKeys.has(rgbKey(color.r, color.g, color.b))) continue;
+    if (rgbHueSat(color).s >= HUE_SAT_FLOOR) otherChroma += color.w;
+  }
+  if (total <= 0 || familyKeys.size === 0) return 0;
+  const presence = familyWeight / total;
+  if (presence < HUE_FAMILY_FLOOR) return 0;
+  const reserved = otherChroma / total >= 0.08 ? Math.max(1, Math.round(count * 0.4)) : 0;
+  const cap = Math.min(count, Math.max(0, count - reserved));
+  const share = Math.min(HUE_FAMILY_CAP, presence * 1.7);
+  let slots = Math.round(count * share);
+  if (cap > 0) slots = Math.max(slots, 1);
+  const hues = family.map((color) => rgbHueSat(color).h).sort((left, right) => left - right);
+  if (hues.length >= 2) {
+    let gap = 0;
+    for (let index = 0; index < hues.length; index += 1) {
+      const current = hues[index] ?? 0;
+      const next = index + 1 < hues.length ? (hues[index + 1] ?? 0) : (hues[0] ?? 0) + 360;
+      gap = Math.max(gap, next - current);
+    }
+    if (360 - gap > 20 && familyKeys.size >= 2 && cap >= 2) slots = Math.max(slots, Math.min(2, cap, familyKeys.size));
+  }
+  return Math.max(0, Math.min(slots, familyKeys.size, cap));
+}
+
+/** Means taken only from the chosen hue family. The target RGB itself is never inserted. */
+function hueFamilyMeans(
+  samples: readonly PaletteSample[],
+  hue: { r: number; g: number; b: number },
+  count: number,
+  value: boolean,
+): { r: number; g: number; b: number }[] {
+  const target = hueTargetOf(hue);
+  if (!target || count < 1) return [];
+  const family = samples.filter((color) => inHueFamily(color, target));
+  const slots = familySlotBudget(samples, family, count);
+  if (slots < 1) return [];
+  return medianCutPalette(family, slots, value);
+}
+
+
+function srgbToLab(color: { r: number; g: number; b: number }): { l: number; a: number; b: number } {
+  const linear = (channel: number) => {
+    const coded = channel / 255;
+    return coded <= 0.04045 ? coded / 12.92 : ((coded + 0.055) / 1.055) ** 2.4;
+  };
+  const r = linear(color.r);
+  const g = linear(color.g);
+  const b = linear(color.b);
+  let x = r * 0.4124564 + g * 0.3575761 + b * 0.1804375;
+  let y = r * 0.2126729 + g * 0.7151522 + b * 0.072175;
+  let z = r * 0.0193339 + g * 0.119192 + b * 0.9503041;
+  x /= 0.95047;
+  z /= 1.08883;
+  const cube = (6 / 29) ** 3;
+  const f = (t: number) => (t > cube ? Math.cbrt(t) : (t * (24389 / 27) + 16) / 116);
+  const fx = f(x);
+  const fy = f(y);
+  const fz = f(z);
+  return { l: 116 * fy - 16, a: 500 * (fx - fy), b: 200 * (fy - fz) };
+}
+
+function labToSrgb(lab: { l: number; a: number; b: number }): { r: number; g: number; b: number } {
+  const fy = (lab.l + 16) / 116;
+  const fx = lab.a / 500 + fy;
+  const fz = fy - lab.b / 200;
+  const delta = 6 / 29;
+  const inv = (t: number) => (t > delta ? t ** 3 : 3 * delta * delta * (t - 4 / 29));
+  const x = inv(fx) * 0.95047;
+  const y = inv(fy);
+  const z = inv(fz) * 1.08883;
+  const rl = x * 3.240454836 - y * 1.5371388501 - z * 0.4985315469;
+  const gl = x * -0.9692663899 + y * 1.8760109288 + z * 0.0415560823;
+  const bl = x * 0.0556434196 - y * 0.2040258543 + z * 1.0572251625;
+  const encode = (channel: number) => {
+    const c = channel <= 0.0031308 ? 12.92 * channel : 1.055 * Math.max(channel, 0) ** (1 / 2.4) - 0.055;
+    return Math.round(Math.min(255, Math.max(0, c * 255)));
+  };
+  return { r: encode(rl), g: encode(gl), b: encode(bl) };
+}
+
+function weightedRgbMean(box: readonly PaletteSample[]): { r: number; g: number; b: number } {
+  let red = 0;
+  let green = 0;
+  let blue = 0;
+  let weight = 0;
+  for (const color of box) {
+    red += color.r * color.w;
+    green += color.g * color.w;
+    blue += color.b * color.w;
+    weight += color.w;
+  }
+  if (weight <= 0) return { r: box[0]?.r ?? 0, g: box[0]?.g ?? 0, b: box[0]?.b ?? 0 };
+  return { r: Math.round(red / weight), g: Math.round(green / weight), b: Math.round(blue / weight) };
+}
+
+/** Weighted mean in CIE Lab, then back to sRGB. One RGB in the box is returned unchanged. */
+function weightedLabMean(box: readonly PaletteSample[]): { r: number; g: number; b: number } {
+  let l = 0;
+  let a = 0;
+  let b = 0;
+  let weight = 0;
+  let onlyKey = -1;
+  let mixed = false;
+  for (const color of box) {
+    const key = rgbKey(color.r, color.g, color.b);
+    if (onlyKey < 0) onlyKey = key;
+    else if (key !== onlyKey) mixed = true;
+    const lab = srgbToLab(color);
+    l += lab.l * color.w;
+    a += lab.a * color.w;
+    b += lab.b * color.w;
+    weight += color.w;
+  }
+  const first = box[0];
+  if (!first || weight <= 0) return { r: first?.r ?? 0, g: first?.g ?? 0, b: first?.b ?? 0 };
+  if (!mixed) return { r: first.r, g: first.g, b: first.b };
+  return labToSrgb({ l: l / weight, a: a / weight, b: b / weight });
+}
+
+/** Two passes: match dots by weighted Lab, then rebuild each mean from the dots that chose it. */
+function refineValueMeans(
+  samples: readonly PaletteSample[],
+  means: readonly { r: number; g: number; b: number }[],
+): { r: number; g: number; b: number }[] {
+  let current = means.map((color) => ({ r: color.r, g: color.g, b: color.b }));
+  for (let round = 0; round < 2; round += 1) {
+    const slots: ReducedSlot[] = current.map((color) => ({ r: color.r, g: color.g, b: color.b }));
+    const buckets: PaletteSample[][] = current.map(() => []);
+    for (const sample of samples) {
+      const nearest = nearestValueRgb(sample, slots);
+      if (!nearest) continue;
+      const index = slots.findIndex((slot) => slot != null && slot.r === nearest.r && slot.g === nearest.g && slot.b === nearest.b);
+      const bucket = buckets[index];
+      if (bucket) bucket.push(sample);
+    }
+    current = current.map((color, index) => {
+      const bucket = buckets[index];
+      return bucket && bucket.length > 0 ? weightedLabMean(bucket) : color;
+    });
+  }
+  return current;
+}
+
+function medianCutPalette(
+  samples: readonly PaletteSample[],
+  limit: number,
+  value = false,
+): { r: number; g: number; b: number }[] {
+  if (samples.length === 0 || limit < 1) return [];
+  const sorted = samples.slice().sort((left, right) => rgbKey(left.r, left.g, left.b) - rgbKey(right.r, right.g, right.b));
+  if (sorted.length <= limit) return sortReducedColors(sorted.map(({ r, g, b }) => ({ r, g, b })));
+  const boxes: PaletteSample[][] = [sorted];
+  while (boxes.length < limit) {
+    const valued = value ? valueWidestBox(boxes) : null;
+    const plain = valued ?? widestBox(boxes);
+    const index = plain?.index ?? -1;
+    const channel = plain?.channel ?? 0;
+    const span = plain?.span ?? -1;
+    if (index < 0 || span <= 0) break;
+    const box = boxes[index];
+    if (!box) break;
+    const [left, right] = valued?.lightness ? splitAtLightness(box) : splitAtMedian(box, channel);
+    boxes.splice(index, 1, left, right);
+  }
+  const means = value ? refineValueMeans(sorted, boxes.map((box) => weightedLabMean(box))) : boxes.map((box) => weightedRgbMean(box));
+  const seen = new Set<number>();
+  const unique: { r: number; g: number; b: number }[] = [];
+  for (const color of means) {
+    const key = rgbKey(color.r, color.g, color.b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(color);
+  }
+  return sortReducedColors(unique);
+}
+
+/** Build `count` slots from palette colors. Fewer unique colors leave empty squares. Input order does not matter. */
+export function buildReducedPalette(colors: readonly { r: number; g: number; b: number }[], count: ReducedCount): ReducedPalette {
+  const seen = new Set<number>();
+  const unique: PaletteSample[] = [];
+  for (const color of colors) {
+    const r = color.r & 255;
+    const g = color.g & 255;
+    const b = color.b & 255;
+    const key = rgbKey(r, g, b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ r, g, b, w: 1 });
+  }
+  const picked = medianCutPalette(unique, count);
+  const slots: ReducedSlot[] = picked.map((color) => ({ r: color.r, g: color.g, b: color.b }));
+  while (slots.length < count) slots.push(null);
+  return {
+    count,
+    slots: slots.slice(0, count),
+    generated: slots.slice(0, count).map(cloneReducedSlot),
+  };
+}
+
+function collectOpaqueSamples(buffers: readonly Uint8ClampedArray[]): PaletteSample[] {
+  const map = new Map<number, PaletteSample>();
+  for (const data of buffers) {
+    for (let index = 0; index + 3 < data.length; index += 4) {
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      const r = data[index] ?? 0;
+      const g = data[index + 1] ?? 0;
+      const b = data[index + 2] ?? 0;
+      const key = rgbKey(r, g, b);
+      const found = map.get(key);
+      if (found) found.w += 1;
+      else map.set(key, { r, g, b, w: 1 });
+    }
+  }
+  return [...map.values()];
+}
+
+function paletteFromColors(colors: readonly { r: number; g: number; b: number }[], count: ReducedCount, value = false): ReducedPalette {
+  const slots: ReducedSlot[] = sortReducedColors(colors.map((color) => ({ r: color.r & 255, g: color.g & 255, b: color.b & 255 })))
+    .slice(0, count)
+    .map((color) => ({ r: color.r, g: color.g, b: color.b }));
+  while (slots.length < count) slots.push(null);
+  return { count, slots, generated: slots.map(cloneReducedSlot), ...(value ? { value: true } : {}) };
+}
+
+function slotKeySet(slots: readonly ReducedSlot[]): Set<number> {
+  const allowed = new Set<number>();
+  for (const slot of slots) {
+    if (slot) allowed.add(rgbKey(slot.r, slot.g, slot.b));
+  }
+  return allowed;
+}
+
+function usedReducedColors(
+  samples: readonly PaletteSample[],
+  means: readonly { r: number; g: number; b: number }[],
+  value = false,
+): { r: number; g: number; b: number }[] {
+  const slots: ReducedSlot[] = means.map((color) => ({ r: color.r, g: color.g, b: color.b }));
+  const used: { r: number; g: number; b: number }[] = [];
+  const seen = new Set<number>();
+  for (const sample of samples) {
+    const nearest = value ? nearestValueRgb(sample, slots) : nearestReducedRgb(sample, slots);
+    if (!nearest) continue;
+    const key = rgbKey(nearest.r, nearest.g, nearest.b);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    used.push(nearest);
+  }
+  return used;
+}
+
+/**
+ * Palette for these dot buffers. Pixel counts weight the cut, so a large area beats a single speck.
+ * At or under `count`, colors stay exact unless hue priority drops chips that look the same.
+ * Over `count`, every returned color is one the dots will actually use.
+ * `tune.hue` reserves palette slots for that hue family, then fills the rest from the hue-off cut.
+ * The target RGB is never inserted. A family that is barely present gets no reserved chip.
+ * Near-duplicate hue means are dropped, then empty slots are filled from the hue-off cut
+ * by the color that most reduces the opaque-dot match error.
+ * Hue-off results are not passed through that filter.
+ * `tune.value` keeps the lightness-first split, then averages each box in CIE Lab
+ * and matches dots by Lab distance with L* counted VALUE_ASSIGN_L_WEIGHT times.
+ * It is ignored when false, and also ignored at 4 or 8 colors.
+ * Hue-only cuts stay on the original RGB mean and RGB match.
+ * Omit every field, or pass false/null, for the original cut.
+ * Later adjustments (saturation, distance, dither) can be added as their own optional fields.
+ */
+export type ReducePlanTune = {
+  hue?: { r: number; g: number; b: number } | null;
+  value?: boolean;
+};
+
+export function planReducedImage(
+  buffers: readonly Uint8ClampedArray[],
+  count: ReducedCount,
+  tune?: ReducePlanTune,
+): ReducedPalette {
+  const samples = collectOpaqueSamples(buffers);
+  const hue = tune?.hue ?? null;
+  const value = tune?.value === true && (count === 16 || count === 32);
+  if (samples.length <= count) {
+    const exact = samples.map(({ r, g, b }) => ({ r, g, b }));
+    if (!hue) return paletteFromColors(exact, count);
+    return paletteFromColors(fillHuePalette(exact, exact, count, samples, false), count);
+  }
+  const family = hue ? hueFamilyMeans(samples, hue, count, value) : [];
+  const plainMeans = medianCutPalette(samples, count, value);
+  const plainUsed = usedReducedColors(samples, plainMeans, value);
+  if (!hue || family.length === 0) return paletteFromColors(plainUsed, count, value);
+  const usedHue = usedReducedColors(samples, family, value);
+  return paletteFromColors(fillHuePalette(usedHue, plainUsed, count, samples, value), count, value);
+}
+
+/** True when every opaque dot already uses one of these slots. Clear cells are ignored. */
+export function opaqueFitsSlots(buffers: readonly Uint8ClampedArray[], slots: readonly ReducedSlot[]): boolean {
+  const allowed = slotKeySet(slots);
+  for (const data of buffers) {
+    for (let index = 0; index + 3 < data.length; index += 4) {
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      if (!allowed.has(rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0))) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Shift opaque RGB before a reduction. 0 and 0 leave every byte alone.
+ * Contrast is measured from mid gray, then brightness is added. Alpha stays.
+ * Clear cells, including any RGB they store, stay put.
+ */
+export function gradeReducePixels(data: Uint8ClampedArray, brightness: number, contrast: number): boolean {
+  const bright = Math.min(100, Math.max(-100, Math.round(brightness)));
+  const tone = Math.min(100, Math.max(-100, Math.round(contrast)));
+  if (bright === 0 && tone === 0) return false;
+  const factor = (100 + tone) / 100;
+  const shift = (bright / 100) * 255;
+  let changed = false;
+  for (let index = 0; index + 3 < data.length; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    for (let channel = 0; channel < 3; channel += 1) {
+      const value = data[index + channel] ?? 0;
+      const next = Math.max(0, Math.min(255, Math.round((value - 128) * factor + 128 + shift)));
+      if (next === value) continue;
+      data[index + channel] = next;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Move opaque RGB onto `palette`. Alpha stays. Clear cells stay clear, even when they store an RGB.
+ * A color already on the palette is not rewritten.
+ */
+export function applyReducedImage(buffers: readonly Uint8ClampedArray[], palette: ReducedPalette): boolean {
+  const allowed = slotKeySet(palette.slots);
+  let changed = false;
+  for (const data of buffers) {
+    for (let index = 0; index + 3 < data.length; index += 4) {
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      const key = rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0);
+      if (allowed.has(key)) continue;
+      const nearest = palette.value
+        ? nearestValueRgb({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 }, palette.slots)
+        : nearestReducedRgb({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 }, palette.slots);
+      if (!nearest) continue;
+      data[index] = nearest.r;
+      data[index + 1] = nearest.g;
+      data[index + 2] = nearest.b;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** 2×2 ordered thresholds. The middle level is a checkerboard. Brighter mixes pass more cells. */
+const DITHER_BAYER = [
+  [0, 2],
+  [3, 1],
+] as const;
+/** Source lightness within this many L* of the base color stays a flat color. */
+const DITHER_L_DEAD = 6;
+const DITHER_HUE_LIMIT = 45;
+
+function ditherMod2(value: number): number {
+  return ((value % 2) + 2) % 2;
+}
+
+function ditherKeep(mix: number, strength: number): number {
+  const active = [0, 0.25, 0.5, 0.75].filter((threshold) => mix > threshold).length;
+  if (strength >= 100) return active;
+  if (strength <= 0) return 0;
+  return Math.floor((active * strength) / 100);
+}
+
+function ditherPartner(
+  source: { r: number; g: number; b: number },
+  base: { r: number; g: number; b: number },
+  slots: readonly ReducedSlot[],
+): { r: number; g: number; b: number } | null {
+  const from = srgbToLab(source);
+  const baseLab = srgbToLab(base);
+  if (Math.abs(from.l - baseLab.l) <= DITHER_L_DEAD) return null;
+  const lighter = from.l > baseLab.l;
+  const sourceHue = rgbHueSat(source);
+  let best: { r: number; g: number; b: number } | null = null;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (const slot of slots) {
+    if (!slot || (slot.r === base.r && slot.g === base.g && slot.b === base.b)) continue;
+    const lab = srgbToLab(slot);
+    if (lighter ? lab.l <= baseLab.l : lab.l >= baseLab.l) continue;
+    const slotHue = rgbHueSat(slot);
+    if (sourceHue.s >= HUE_SAT_FLOOR && slotHue.s >= HUE_SAT_FLOOR && hueArc(sourceHue.h, slotHue.h) > DITHER_HUE_LIMIT) continue;
+    const score = (lab.l - from.l) ** 2 + (lab.a - from.a) ** 2 + (lab.b - from.b) ** 2;
+    if (score < bestScore) {
+      best = slot;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/**
+ * Paint opaque dots with an existing reduced palette.
+ * Mid lightness mixes the nearest palette color with one lighter or darker palette color.
+ * The mix is a fixed 2×2 checker, so a brighter source uses more of the lighter color.
+ * `strength` is 0–100. 100 keeps every partner cell the checker would use.
+ * Lower values keep that same pair and the same cell order, but fewer partner cells.
+ * 0 uses only the base color.
+ * Clear cells, including any RGB they store, stay put. No color outside the palette is created.
+ */
+export function applyCheckerDither(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  originX = 0,
+  originY = 0,
+  strength = 100,
+): boolean {
+  if (width < 1 || height < 1 || data.length < width * height * 4) return false;
+  const amount = Math.min(100, Math.max(0, strength));
+  const allowed = slotKeySet(palette.slots);
+  let changed = false;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      if ((data[index + 3] ?? 0) <= 0) continue;
+      const source = { r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 };
+      if (allowed.has(rgbKey(source.r, source.g, source.b))) continue;
+      const base = palette.value ? nearestValueRgb(source, palette.slots) : nearestReducedRgb(source, palette.slots);
+      if (!base) continue;
+      const partner = amount > 0 ? ditherPartner(source, base, palette.slots) : null;
+      let chosen = base;
+      if (partner) {
+        const from = srgbToLab(source).l;
+        const baseL = srgbToLab(base).l;
+        const partnerL = srgbToLab(partner).l;
+        const span = partnerL - baseL;
+        const mix = span === 0 ? 0 : Math.min(1, Math.max(0, (from - baseL) / span));
+        const bayer = DITHER_BAYER[ditherMod2(originY + y)]?.[ditherMod2(originX + x)] ?? 0;
+        if (bayer + 1 <= ditherKeep(mix, amount)) chosen = partner;
+      }
+      if (data[index] === chosen.r && data[index + 1] === chosen.g && data[index + 2] === chosen.b) continue;
+      data[index] = chosen.r;
+      data[index + 1] = chosen.g;
+      data[index + 2] = chosen.b;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Visible color change. Softer shading stays below this and is not treated as an edge. */
+const EDGE_DELTA_MIN = 15;
+/** At full strength, a boundary color may be this much farther in ΔE than the collapsed color. */
+const EDGE_SLACK = 48;
+
+/**
+ * After a reduction, pull a collapsed boundary back apart using colors already in the palette.
+ * Only the side that fits the shared color worse can move. Strength widens how far that color may be.
+ * 0 changes nothing. Clear cells and alpha stay. No new color is created.
+ */
+export function applyEdgePreserve(
+  data: Uint8ClampedArray,
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  strength: number,
+): boolean {
+  const amount = Math.min(100, Math.max(0, Math.round(strength)));
+  if (amount <= 0 || width < 1 || height < 1) return false;
+  const cells = width * height;
+  if (data.length < cells * 4 || source.length < cells * 4) return false;
+  const fit = (color: { r: number; g: number; b: number }, slot: { r: number; g: number; b: number }) =>
+    palette.value ? labAssignDistance(srgbToLab(color), srgbToLab(slot)) : rgbAssignDistance(color, slot);
+  const at = (buffer: Uint8ClampedArray, x: number, y: number) => {
+    const index = (y * width + x) * 4;
+    return { r: buffer[index] ?? 0, g: buffer[index + 1] ?? 0, b: buffer[index + 2] ?? 0, a: buffer[index + 3] ?? 0, index };
+  };
+  const next = new Uint32Array(cells);
+  const move = new Uint8Array(cells);
+  let changed = false;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const pixel = at(source, x, y);
+      if (pixel.a <= 0) continue;
+      const mine = at(data, x, y);
+      const shared = { r: mine.r, g: mine.g, b: mine.b };
+      const found: { color: { r: number; g: number; b: number } | null; edge: number } = { color: null, edge: 0 };
+      const look = (nx: number, ny: number) => {
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) return;
+        const other = at(source, nx, ny);
+        if (other.a <= 0) return;
+        const edge = deltaE76(pixel, other);
+        if (edge < EDGE_DELTA_MIN || edge < found.edge) return;
+        const painted = at(data, nx, ny);
+        if (painted.r === shared.r && painted.g === shared.g && painted.b === shared.b) {
+          found.color = { r: other.r, g: other.g, b: other.b };
+          found.edge = edge;
+        }
+      };
+      look(x - 1, y);
+      look(x + 1, y);
+      look(x, y - 1);
+      look(x, y + 1);
+      const neighbor = found.color;
+      if (!neighbor) continue;
+      const myFit = fit(pixel, shared);
+      const neighborFit = fit(neighbor, shared);
+      const myKey = rgbKey(pixel.r, pixel.g, pixel.b);
+      const neighborKey = rgbKey(neighbor.r, neighbor.g, neighbor.b);
+      if (myFit < neighborFit || (myFit === neighborFit && myKey <= neighborKey)) continue;
+      let alt: { r: number; g: number; b: number } | null = null;
+      let altFit = Number.POSITIVE_INFINITY;
+      for (const slot of palette.slots) {
+        if (!slot || (slot.r === shared.r && slot.g === shared.g && slot.b === shared.b)) continue;
+        const mineFit = fit(pixel, slot);
+        if (mineFit >= fit(neighbor, slot) || mineFit >= altFit) continue;
+        alt = slot;
+        altFit = mineFit;
+      }
+      if (!alt) continue;
+      const room = deltaE76(pixel, shared) + (EDGE_SLACK * amount) / 100;
+      if (deltaE76(pixel, alt) > room) continue;
+      next[y * width + x] = rgbKey(alt.r, alt.g, alt.b);
+      move[y * width + x] = 1;
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  for (let index = 0; index < cells; index += 1) {
+    if (!move[index]) continue;
+    const key = next[index] ?? 0;
+    const offset = index * 4;
+    data[offset] = (key >> 16) & 255;
+    data[offset + 1] = (key >> 8) & 255;
+    data[offset + 2] = key & 255;
+  }
+  return true;
+}
+
+/** Adjustments applied while an imported picture is first turned into dots. */
+export type ImportDotTune = {
+  brightness: number;
+  contrast: number;
+  value: boolean;
+  edge: boolean;
+  edgeStrength: number;
+};
+
+/**
+ * Finest existing reduced count. Value and edge read a reduced palette,
+ * so an import uses this count only when one of those is on. Off leaves the sampled colors.
+ */
+const IMPORT_DOT_COUNT: ReducedCount = 32;
+
+/**
+ * Turn a source picture into dots.
+ * Brightness and contrast are applied to a copy, then the picture is fitted.
+ * Value and edge then use the same reduction path as the reduce dialog.
+ * The source buffer is not changed. Alpha of clear cells stays clear.
+ */
+export function composeImportedDots(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+  tune: ImportDotTune,
+): Uint8ClampedArray {
+  const graded = new Uint8ClampedArray(src);
+  const brightness = Math.min(100, Math.max(-100, Math.round(tune.brightness)));
+  const contrast = Math.min(100, Math.max(-100, Math.round(tune.contrast)));
+  if (brightness !== 0 || contrast !== 0) gradeReducePixels(graded, brightness, contrast);
+  const dots = blitContain(graded, srcW, srcH, dstW, dstH);
+  const value = tune.value === true;
+  const edge = tune.edge === true && Math.round(tune.edgeStrength) > 0;
+  if (!value && !edge) return dots;
+  const beforeEdge = edge ? new Uint8ClampedArray(dots) : null;
+  const palette = planReducedImage([dots], IMPORT_DOT_COUNT, { value });
+  applyReducedImage([dots], palette);
+  if (beforeEdge) applyEdgePreserve(dots, beforeEdge, dstW, dstH, palette, tune.edgeStrength);
+  return dots;
+}
+
+/**
+ * Keep a gradient inside the reduced palette.
+ * New colors fill empty slots in order, without duplicates. Anything past the cap snaps to the nearest slot.
+ * Untouched cells and clear cells stay. Alpha of a changed cell stays.
+ */
+export function fitReducedGradient(
+  data: Uint8ClampedArray,
+  before: Uint8ClampedArray,
+  slots: readonly ReducedSlot[],
+): { slots: ReducedSlot[] } {
+  const next = slots.map(cloneReducedSlot);
+  const allowed = slotKeySet(next);
+  const blanks: number[] = [];
+  next.forEach((slot, index) => {
+    if (!slot) blanks.push(index);
+  });
+  const fresh: { r: number; g: number; b: number }[] = [];
+  const seen = new Set<number>();
+  const cells = Math.min(data.length, before.length);
+  for (let index = 0; index + 3 < cells; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    if ((data[index] ?? 0) === (before[index] ?? 0) && (data[index + 1] ?? 0) === (before[index + 1] ?? 0) && (data[index + 2] ?? 0) === (before[index + 2] ?? 0)) continue;
+    const key = rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0);
+    if (allowed.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    fresh.push({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 });
+  }
+  for (const color of fresh) {
+    const index = blanks.shift();
+    if (index == null) break;
+    next[index] = { r: color.r, g: color.g, b: color.b };
+    allowed.add(rgbKey(color.r, color.g, color.b));
+  }
+  for (let index = 0; index + 3 < cells; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    if ((data[index] ?? 0) === (before[index] ?? 0) && (data[index + 1] ?? 0) === (before[index + 1] ?? 0) && (data[index + 2] ?? 0) === (before[index + 2] ?? 0)) continue;
+    const key = rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0);
+    if (allowed.has(key)) continue;
+    const nearest = nearestReducedRgb({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 }, next);
+    if (!nearest) {
+      data[index] = before[index] ?? 0;
+      data[index + 1] = before[index + 1] ?? 0;
+      data[index + 2] = before[index + 2] ?? 0;
+      data[index + 3] = before[index + 3] ?? 0;
+      continue;
+    }
+    data[index] = nearest.r;
+    data[index + 1] = nearest.g;
+    data[index + 2] = nearest.b;
+  }
+  return { slots: next };
+}
+
+/** Snap RGB this edit just wrote onto the reduced palette. A color with nowhere to go is put back. Clear cells stay. */
+export function constrainChangedRgb(data: Uint8ClampedArray, before: Uint8ClampedArray, slots: readonly ReducedSlot[]): boolean {
+  const allowed = slotKeySet(slots);
+  let changed = false;
+  const cells = Math.min(data.length, before.length);
+  for (let index = 0; index + 3 < cells; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    if ((data[index] ?? 0) === (before[index] ?? 0) && (data[index + 1] ?? 0) === (before[index + 1] ?? 0) && (data[index + 2] ?? 0) === (before[index + 2] ?? 0)) continue;
+    const key = rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0);
+    if (allowed.has(key)) continue;
+    const nearest = nearestReducedRgb({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 }, slots);
+    if (!nearest) {
+      data[index] = before[index] ?? 0;
+      data[index + 1] = before[index + 1] ?? 0;
+      data[index + 2] = before[index + 2] ?? 0;
+      data[index + 3] = before[index + 3] ?? 0;
+      changed = true;
+      continue;
+    }
+    data[index] = nearest.r;
+    data[index + 1] = nearest.g;
+    data[index + 2] = nearest.b;
+    changed = true;
+  }
+  return changed;
+}
+
+export function nearestReducedRgb(
+  color: { r: number; g: number; b: number },
+  slots: readonly ReducedSlot[],
+): { r: number; g: number; b: number } | null {
+  let best: { r: number; g: number; b: number } | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const slot of slots) {
+    if (!slot) continue;
+    const distance = (slot.r - color.r) ** 2 + (slot.g - color.g) ** 2 + (slot.b - color.b) ** 2;
+    if (distance < bestDistance || (distance === bestDistance && best && rgbKey(slot.r, slot.g, slot.b) < rgbKey(best.r, best.g, best.b))) {
+      bestDistance = distance;
+      best = { r: slot.r, g: slot.g, b: slot.b };
+    }
+  }
+  return best;
+}
+
+/** Lab match used only while lightness preservation built the palette. L* is weighted; hue still counts. */
+function nearestValueRgb(
+  color: { r: number; g: number; b: number },
+  slots: readonly ReducedSlot[],
+): { r: number; g: number; b: number } | null {
+  const from = srgbToLab(color);
+  let best: { r: number; g: number; b: number } | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const slot of slots) {
+    if (!slot) continue;
+    const to = srgbToLab(slot);
+    const light = VALUE_ASSIGN_L_WEIGHT * (from.l - to.l);
+    const distance = light * light + (from.a - to.a) ** 2 + (from.b - to.b) ** 2;
+    if (distance < bestDistance || (distance === bestDistance && best && rgbKey(slot.r, slot.g, slot.b) < rgbKey(best.r, best.g, best.b))) {
+      bestDistance = distance;
+      best = { r: slot.r, g: slot.g, b: slot.b };
+    }
+  }
+  return best;
+}
+
+/**
+ * Replace one exact RGB on this buffer only.
+ * Clear cells stay clear, even if they still store that RGB. Other colors stay put.
+ * A changed cell keeps its alpha. Returns how many cells changed.
+ */
+export function replaceExactRgb(
+  data: Uint8ClampedArray,
+  from: { r: number; g: number; b: number },
+  to: { r: number; g: number; b: number },
+): number {
+  if (from.r === to.r && from.g === to.g && from.b === to.b) return 0;
+  let painted = 0;
+  for (let index = 0; index + 3 < data.length; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    if ((data[index] ?? 0) !== from.r || (data[index + 1] ?? 0) !== from.g || (data[index + 2] ?? 0) !== from.b) continue;
+    data[index] = to.r & 255;
+    data[index + 1] = to.g & 255;
+    data[index + 2] = to.b & 255;
+    painted += 1;
+  }
+  return painted;
+}
+
+/**
+ * Copy `source` into `data`, then apply exact RGB swaps. Alpha is copied and never remapped.
+ * Clear cells stay clear. Reading `source` each time keeps a preview from stacking.
+ */
+export function restoreRemappedRgb(
+  data: Uint8ClampedArray,
+  source: Uint8ClampedArray,
+  swaps: ReadonlyMap<number, { r: number; g: number; b: number }>,
+): number {
+  const cells = Math.min(data.length, source.length);
+  let painted = 0;
+  for (let index = 0; index + 3 < cells; index += 4) {
+    const r = source[index] ?? 0;
+    const g = source[index + 1] ?? 0;
+    const b = source[index + 2] ?? 0;
+    const a = source[index + 3] ?? 0;
+    data[index + 3] = a;
+    if (a <= 0) {
+      data[index] = r;
+      data[index + 1] = g;
+      data[index + 2] = b;
+      continue;
+    }
+    const next = swaps.get(rgbKey(r, g, b));
+    if (!next || (next.r === r && next.g === g && next.b === b)) {
+      data[index] = r;
+      data[index + 1] = g;
+      data[index + 2] = b;
+      continue;
+    }
+    data[index] = next.r & 255;
+    data[index + 1] = next.g & 255;
+    data[index + 2] = next.b & 255;
+    painted += 1;
+  }
+  return painted;
+}
+
+/** Snap RGB that this edit just wrote, when it is not already a reduced-palette color. Alpha and untouched cells stay. */
+export function snapChangedRgb(data: Uint8ClampedArray, before: Uint8ClampedArray, slots: readonly ReducedSlot[]): boolean {
+  const allowed = new Set<number>();
+  for (const slot of slots) {
+    if (slot) allowed.add(rgbKey(slot.r, slot.g, slot.b));
+  }
+  if (allowed.size === 0) return false;
+  let changed = false;
+  const cells = Math.min(data.length, before.length);
+  for (let index = 0; index + 3 < cells; index += 4) {
+    if ((data[index + 3] ?? 0) <= 0) continue;
+    if ((data[index] ?? 0) === (before[index] ?? 0) && (data[index + 1] ?? 0) === (before[index + 1] ?? 0) && (data[index + 2] ?? 0) === (before[index + 2] ?? 0)) continue;
+    const key = rgbKey(data[index] ?? 0, data[index + 1] ?? 0, data[index + 2] ?? 0);
+    if (allowed.has(key)) continue;
+    const nearest = nearestReducedRgb({ r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 }, slots);
+    if (!nearest) continue;
+    data[index] = nearest.r;
+    data[index + 1] = nearest.g;
+    data[index + 2] = nearest.b;
+    changed = true;
+  }
+  return changed;
+}
+
+function readReducedSlot(value: unknown): ReducedSlot | undefined {
+  if (value == null) return null;
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as { r?: unknown; g?: unknown; b?: unknown };
+  if (!inkByte(row.r) || !inkByte(row.g) || !inkByte(row.b)) return undefined;
+  return { r: row.r, g: row.g, b: row.b };
+}
+
+/** Drop a saved reduced palette that is not one of the four sizes. Missing data stays missing. */
+export function parseReducedPalette(value: unknown): ReducedPalette | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as { count?: unknown; slots?: unknown; generated?: unknown };
+  if (typeof row.count !== "number" || !isReducedCount(row.count) || !Array.isArray(row.slots) || row.slots.length !== row.count) return null;
+  const slots: ReducedSlot[] = [];
+  for (const entry of row.slots) {
+    const slot = readReducedSlot(entry);
+    if (slot === undefined) return null;
+    slots.push(slot);
+  }
+  const generated: ReducedSlot[] = [];
+  const source = Array.isArray(row.generated) && row.generated.length === row.count ? row.generated : slots;
+  for (const entry of source) {
+    const slot = readReducedSlot(entry);
+    if (slot === undefined) return null;
+    generated.push(slot);
+  }
+  const palette: ReducedPalette = { count: row.count, slots, generated };
+  if ((row as { value?: unknown }).value === true) palette.value = true;
+  return palette;
+}
+
 export type PixelHistory = { undo: Uint8ClampedArray[]; redo: Uint8ClampedArray[] };
 
 export const PIXEL_HISTORY_LIMIT = 40;
@@ -333,6 +1775,228 @@ export function redoPixelHistory(history: PixelHistory, current: Uint8ClampedArr
   if (!next) return null;
   history.undo.push(current);
   return next;
+}
+
+/** RGBA kept for one layer. Layers omitted from a snapshot keep their live buffers on restore. */
+export type HistoryLayerPixels = {
+  id: string;
+  pixels: Uint8ClampedArray;
+  rest: ImagePlane | null;
+};
+
+export type HistoryLivePixels = {
+  id: string;
+  visible: boolean;
+  pixels: Uint8ClampedArray;
+  rest: ImagePlane | null;
+};
+
+export type HistoryRestoredPixels = {
+  id: string;
+  visible: boolean;
+  pixels: Uint8ClampedArray;
+  rest: ImagePlane | null;
+  /** True when `pixels` and `rest` are copies of the snapshot. False when the live buffers were kept. */
+  fromSnapshot: boolean;
+};
+
+function copyHistoryBuffer(pixels: Uint8ClampedArray): Uint8ClampedArray {
+  return new Uint8ClampedArray(pixels);
+}
+
+function copyHistoryRest(rest: ImagePlane | null | undefined): ImagePlane | null {
+  if (!rest || rest.width < 1 || rest.height < 1 || rest.pixels.length < rest.width * rest.height * 4) return null;
+  return { x: rest.x, y: rest.y, width: rest.width, height: rest.height, pixels: new Uint8ClampedArray(rest.pixels) };
+}
+
+/**
+ * Layer ids the inverse snapshot has to keep.
+ * A layer saved on the way down must be saved on the way back, and so must a layer that exists only on the current side.
+ * Ids that are not in the live document are still returned; the caller skips those.
+ */
+export function historyRedoChangedIds(beforeLayerIds: readonly string[], beforeChangedIds: readonly string[], currentLayerIds: readonly string[]): string[] {
+  const before = new Set(beforeLayerIds);
+  const ids = new Set<string>();
+  for (const id of beforeChangedIds) ids.add(id);
+  for (const id of currentLayerIds) {
+    if (!before.has(id)) ids.add(id);
+  }
+  return [...ids];
+}
+
+/**
+ * Rebuild layer pixels from a snapshot.
+ * Saved RGBA is copied, so later edits cannot rewrite the history entry.
+ * A layer with no saved RGBA keeps the live buffers.
+ * An existing layer keeps its current visibility. A layer that is neither live nor saved cannot be rebuilt.
+ */
+export function restoreHistoryLayerPixels(
+  metas: readonly { id: string; visible: boolean }[],
+  changed: readonly HistoryLayerPixels[],
+  live: readonly HistoryLivePixels[],
+): HistoryRestoredPixels[] | null {
+  const saved = new Map<string, HistoryLayerPixels>();
+  for (const entry of changed) saved.set(entry.id, entry);
+  const liveById = new Map<string, HistoryLivePixels>();
+  for (const entry of live) liveById.set(entry.id, entry);
+  const out: HistoryRestoredPixels[] = [];
+  for (const meta of metas) {
+    const shot = saved.get(meta.id);
+    const current = liveById.get(meta.id);
+    if (shot) {
+      out.push({
+        id: meta.id,
+        visible: current ? current.visible : meta.visible,
+        pixels: copyHistoryBuffer(shot.pixels),
+        rest: copyHistoryRest(shot.rest),
+        fromSnapshot: true,
+      });
+      continue;
+    }
+    if (!current) return null;
+    out.push({
+      id: meta.id,
+      visible: current.visible,
+      pixels: current.pixels,
+      rest: current.rest,
+      fromSnapshot: false,
+    });
+  }
+  return out;
+}
+
+/** One changed cell, with both RGBA values. `cells` are pixel indexes (`y * width + x`), not byte offsets. */
+export type HistoryPixelDiff = {
+  id: string;
+  cells: Uint32Array;
+  /** Packed RGBA from before the edit. 4 bytes per cell, same order as `cells`. */
+  before: Uint8Array;
+  /** Packed RGBA from after the edit. 4 bytes per cell, same order as `cells`. */
+  after: Uint8Array;
+};
+
+/** Index + before RGBA + after RGBA. */
+export function historyPixelDiffBytes(cells: number): number {
+  return cells * 12;
+}
+
+export function historyPixelDiffSize(diff: HistoryPixelDiff): number {
+  return diff.cells.byteLength + diff.before.byteLength + diff.after.byteLength;
+}
+
+/** A diff this large is not smaller than the layer buffer, so the caller should store the layer instead. */
+export function historyPixelDiffPrefersFull(cells: number, layerBytes: number): boolean {
+  return cells > 0 && historyPixelDiffBytes(cells) >= layerBytes;
+}
+
+/** How many pixels differ. Null when the buffers cannot be compared cell by cell. */
+export function countChangedPixels(before: Uint8ClampedArray, after: Uint8ClampedArray): number | null {
+  if (before.length !== after.length || (before.length & 3) !== 0) return null;
+  let count = 0;
+  for (let index = 0; index < before.length; index += 4) {
+    if (
+      before[index] !== after[index] ||
+      (before[index + 1] ?? 0) !== (after[index + 1] ?? 0) ||
+      (before[index + 2] ?? 0) !== (after[index + 2] ?? 0) ||
+      (before[index + 3] ?? 0) !== (after[index + 3] ?? 0)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Pixels whose RGBA actually changed.
+ * Alpha-only changes count. Clear cells keep the RGB that was stored.
+ * Returns null when nothing changed or the buffers are not the same length.
+ * The result does not alias either buffer.
+ */
+export function historyPixelDiff(id: string, before: Uint8ClampedArray, after: Uint8ClampedArray): HistoryPixelDiff | null {
+  const count = countChangedPixels(before, after);
+  if (count == null || count === 0) return null;
+  const cells = new Uint32Array(count);
+  const beforeRgba = new Uint8Array(count * 4);
+  const afterRgba = new Uint8Array(count * 4);
+  let at = 0;
+  for (let index = 0; index < before.length; index += 4) {
+    if (
+      before[index] === after[index] &&
+      (before[index + 1] ?? 0) === (after[index + 1] ?? 0) &&
+      (before[index + 2] ?? 0) === (after[index + 2] ?? 0) &&
+      (before[index + 3] ?? 0) === (after[index + 3] ?? 0)
+    ) {
+      continue;
+    }
+    cells[at] = index / 4;
+    const dest = at * 4;
+    beforeRgba[dest] = before[index] ?? 0;
+    beforeRgba[dest + 1] = before[index + 1] ?? 0;
+    beforeRgba[dest + 2] = before[index + 2] ?? 0;
+    beforeRgba[dest + 3] = before[index + 3] ?? 0;
+    afterRgba[dest] = after[index] ?? 0;
+    afterRgba[dest + 1] = after[index + 1] ?? 0;
+    afterRgba[dest + 2] = after[index + 2] ?? 0;
+    afterRgba[dest + 3] = after[index + 3] ?? 0;
+    at += 1;
+  }
+  return { id, cells, before: beforeRgba, after: afterRgba };
+}
+
+/** True when every cell fits in `targetLength` and both RGBA packs match the cell count. */
+export function historyPixelDiffFits(diff: HistoryPixelDiff, targetLength: number): boolean {
+  const count = diff.cells.length;
+  if (diff.before.length !== count * 4 || diff.after.length !== count * 4) return false;
+  for (let index = 0; index < count; index += 1) {
+    const byte = (diff.cells[index] ?? 0) * 4;
+    if (byte < 0 || byte + 3 >= targetLength) return false;
+  }
+  return true;
+}
+
+/**
+ * Write one side onto `target`.
+ * Checks every cell before writing, so a bad index leaves the buffer alone.
+ * Does not modify `diff`.
+ */
+export function applyHistoryPixelDiff(target: Uint8ClampedArray, diff: HistoryPixelDiff, side: "before" | "after"): boolean {
+  if (!historyPixelDiffFits(diff, target.length)) return false;
+  const packed = side === "before" ? diff.before : diff.after;
+  for (let index = 0; index < diff.cells.length; index += 1) {
+    const byte = (diff.cells[index] ?? 0) * 4;
+    const from = index * 4;
+    target[byte] = packed[from] ?? 0;
+    target[byte + 1] = packed[from + 1] ?? 0;
+    target[byte + 2] = packed[from + 2] ?? 0;
+    target[byte + 3] = packed[from + 3] ?? 0;
+  }
+  return true;
+}
+
+/**
+ * Copy a diff and replace one side with the bytes now in `current`.
+ * Used when Undo / Redo stores the pixels that are actually on the canvas.
+ * Returns null without reading past the buffer. `diff` is not modified.
+ */
+export function invertHistoryPixelDiff(
+  diff: HistoryPixelDiff,
+  current: Uint8ClampedArray,
+  refresh: "before" | "after",
+): HistoryPixelDiff | null {
+  if (!historyPixelDiffFits(diff, current.length)) return null;
+  const cells = new Uint32Array(diff.cells);
+  const before = new Uint8Array(diff.before);
+  const after = new Uint8Array(diff.after);
+  const into = refresh === "before" ? before : after;
+  for (let index = 0; index < cells.length; index += 1) {
+    const byte = (cells[index] ?? 0) * 4;
+    const dest = index * 4;
+    into[dest] = current[byte] ?? 0;
+    into[dest + 1] = current[byte + 1] ?? 0;
+    into[dest + 2] = current[byte + 2] ?? 0;
+    into[dest + 3] = current[byte + 3] ?? 0;
+  }
+  return { id: diff.id, cells, before, after };
 }
 
 export function rememberColor(used: readonly PixelColor[], color: PixelColor): PixelColor[] {
@@ -372,6 +2036,23 @@ export function hasPartialAlpha(data: Uint8ClampedArray): boolean {
     if (alpha > 0 && alpha < 255) return true;
   }
   return false;
+}
+
+/**
+ * Remove transparency-edit marks only.
+ * Cells with alpha 1–254 become opaque. RGB, empty cells, and already opaque cells stay.
+ * Returns null when there is nothing to clear. The input buffer is not changed.
+ */
+export function clearTransparencyEdits(data: Uint8ClampedArray): Uint8ClampedArray | null {
+  const copy = new Uint8ClampedArray(data);
+  let touched = false;
+  for (let index = 3; index < copy.length; index += 4) {
+    const alpha = copy[index] ?? 0;
+    if (alpha <= 0 || alpha >= 255) continue;
+    copy[index] = 255;
+    touched = true;
+  }
+  return touched ? copy : null;
 }
 
 export function canvasHasInk(data: Uint8ClampedArray): boolean {
@@ -451,6 +2132,27 @@ export function panAfterZoom(pan: number, cursor: number, origin: number, oldSiz
   const offset = cursor - origin;
   const newOrigin = cursor - offset * (newSize / oldSize);
   return newOrigin - center + newSize / 2;
+}
+
+/**
+ * Stored cell under a view cell.
+ * A horizontal mirror only swaps the column. Callers still write the original buffer.
+ */
+export function viewCellToLogical(x: number, y: number, width: number, mirrorX: boolean): { x: number; y: number } {
+  if (!mirrorX || !(width > 0)) return { x, y };
+  return { x: width - 1 - x, y };
+}
+
+/** Stored point under a view point. The right edge, x = width, lands on logical 0. */
+export function viewPointToLogical(x: number, y: number, width: number, mirrorX: boolean): { x: number; y: number } {
+  if (!mirrorX || !(width > 0)) return { x, y };
+  return { x: width - x, y };
+}
+
+/** Left edge of a logical span, in cells, so chrome sits on the side the user sees. */
+export function viewSpanLeft(x: number, span: number, frameCells: number, mirrorX: boolean): number {
+  if (!mirrorX) return x;
+  return frameCells - (x + span);
 }
 
 const PALETTE: PixelColor[] = [];
@@ -585,6 +2287,133 @@ export function selectionHas(selection: PixelSelection, x: number, y: number, si
   return selection.mask[y * width + x] === 1;
 }
 
+export type StampCut = { width: number; height: number; rgba: Uint8ClampedArray };
+
+/**
+ * Tight copy of every dot whose alpha is above 0, including partial alpha.
+ * Fully clear margins are dropped. Holes inside the box stay clear.
+ * The source buffer is not changed.
+ */
+export function trimStampPixels(data: Uint8ClampedArray, width: number, height: number): StampCut | null {
+  const box = opaquePixelBounds(data, { width, height });
+  if (!box || box.w < 1 || box.h < 1) return null;
+  const rgba = new Uint8ClampedArray(box.w * box.h * 4);
+  for (let y = 0; y < box.h; y += 1) {
+    const from = ((box.y + y) * width + box.x) * 4;
+    rgba.set(data.subarray(from, from + box.w * 4), y * box.w * 4);
+  }
+  return { width: box.w, height: box.h, rgba };
+}
+
+/**
+ * Top-left of a stamp so the clicked cell is its center.
+ * Odd sizes put the center pixel on that cell.
+ * Even sizes keep the click on the upper-left pixel of the central pair,
+ * so the extra pixel falls toward the bottom-right and the error stays half a pixel.
+ */
+export function stampOrigin(cellX: number, cellY: number, width: number, height: number): { x: number; y: number } {
+  const w = Math.max(1, Math.floor(width));
+  const h = Math.max(1, Math.floor(height));
+  return {
+    x: cellX - Math.floor((w - 1) / 2),
+    y: cellY - Math.floor((h - 1) / 2),
+  };
+}
+
+/**
+ * Copy stamp dots onto a canvas. Alpha 0 does not erase. Other dots replace the cell, so the stamp's color and alpha stay.
+ * Cells outside the canvas or the selection are skipped. The stamp buffer is not changed.
+ * Returns how many cells actually changed.
+ */
+export function paintStamp(
+  dest: Uint8ClampedArray,
+  destW: number,
+  destH: number,
+  stamp: StampCut,
+  originX: number,
+  originY: number,
+  selection: PixelSelection | null = null,
+): number {
+  if (destW < 1 || destH < 1 || stamp.width < 1 || stamp.height < 1) return 0;
+  if (dest.length < destW * destH * 4 || stamp.rgba.length < stamp.width * stamp.height * 4) return 0;
+  const span = { width: destW, height: destH };
+  let wrote = 0;
+  for (let y = 0; y < stamp.height; y += 1) {
+    const dy = originY + y;
+    if (dy < 0 || dy >= destH) continue;
+    for (let x = 0; x < stamp.width; x += 1) {
+      const dx = originX + x;
+      if (dx < 0 || dx >= destW) continue;
+      if (selection && !selectionHas(selection, dx, dy, span)) continue;
+      const from = (y * stamp.width + x) * 4;
+      const alpha = stamp.rgba[from + 3] ?? 0;
+      if (alpha <= 0) continue;
+      const to = (dy * destW + dx) * 4;
+      const red = stamp.rgba[from] ?? 0;
+      const green = stamp.rgba[from + 1] ?? 0;
+      const blue = stamp.rgba[from + 2] ?? 0;
+      if ((dest[to] ?? 0) === red && (dest[to + 1] ?? 0) === green && (dest[to + 2] ?? 0) === blue && (dest[to + 3] ?? 0) === alpha) continue;
+      dest[to] = red;
+      dest[to + 1] = green;
+      dest[to + 2] = blue;
+      dest[to + 3] = alpha;
+      wrote += 1;
+    }
+  }
+  return wrote;
+}
+
+export type StoredStamp = { id: string; name: string; width: number; height: number; png: string };
+
+const STAMP_NAME_MAX = 40;
+
+/** Next automatic name. Existing numbered names are skipped. Other names do not matter. */
+export function nextStampName(names: readonly string[]): string {
+  let max = 0;
+  for (const name of names) {
+    const match = /^スタンプ(\d+)$/.exec(name);
+    if (!match) continue;
+    const value = Number(match[1]);
+    if (Number.isInteger(value) && value > max) max = value;
+  }
+  return `スタンプ${max + 1}`;
+}
+
+/** Keep order, ids, and names. Broken rows are dropped. */
+export function parseStampList(raw: string): StoredStamp[] {
+  if (!raw) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  const list = parsed && typeof parsed === "object" && Array.isArray((parsed as { stamps?: unknown }).stamps) ? (parsed as { stamps: unknown[] }).stamps : [];
+  const out: StoredStamp[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as { id?: unknown; name?: unknown; width?: unknown; height?: unknown; png?: unknown };
+    if (typeof row.id !== "string" || row.id.length === 0 || seen.has(row.id)) continue;
+    if (typeof row.png !== "string" || row.png.length === 0) continue;
+    if (!Number.isInteger(row.width) || !Number.isInteger(row.height)) continue;
+    const width = row.width as number;
+    const height = row.height as number;
+    if (width < 1 || height < 1 || width > 4096 || height > 4096) continue;
+    const name = typeof row.name === "string" ? row.name.trim().slice(0, STAMP_NAME_MAX) : "";
+    if (!name) continue;
+    seen.add(row.id);
+    out.push({ id: row.id, name, width, height, png: row.png });
+  }
+  return out;
+}
+
+export function encodeStampList(stamps: readonly StoredStamp[]): string {
+  return JSON.stringify({
+    stamps: stamps.map((stamp) => ({ id: stamp.id, name: stamp.name, width: stamp.width, height: stamp.height, png: stamp.png })),
+  });
+}
+
 /** Swap selected and unselected cells. Pixel data is not touched. A solid block stays a rectangle. */
 export function invertPixelSelection(selection: PixelSelection, size: PixelSpan): PixelSelection | null {
   const { width, height } = gridOf(size);
@@ -599,6 +2428,42 @@ export function invertPixelSelection(selection: PixelSelection, size: PixelSpan)
     for (let x = 0; x < width; x += 1) {
       if (selectionHas(selection, x, y, size)) continue;
       mask[y * width + x] = 1;
+      count += 1;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (count === 0) return null;
+  const rect = { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+  if (count === rect.w * rect.h) return { kind: "rect", rect };
+  return { kind: "lasso", mask, bounds: rect };
+}
+
+/**
+ * Cells to select from one layer buffer. The buffer is not changed.
+ * `rgba` is normal drawing: any alpha above 0, including partial alpha. Clear RGB is not drawn.
+ * `alpha` is the transparency edit stored in that same buffer: alpha from 1 through 254.
+ * Opaque ink (255) is the normal picture and is left out. The preview composite is not read.
+ * A solid block is a rectangle. A gap stays a mask. Nothing to select returns null.
+ */
+export function selectDrawnPixels(data: Uint8ClampedArray, span: PixelSpan, mode: "rgba" | "alpha" = "rgba"): PixelSelection | null {
+  const { width, height } = gridOf(span);
+  if (width < 1 || height < 1 || data.length < width * height * 4) return null;
+  const mask = new Uint8Array(width * height);
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  let count = 0;
+  const alphaOnly = mode === "alpha";
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const alpha = data[(row + x) * 4 + 3] ?? 0;
+      if (alphaOnly ? alpha <= 0 || alpha >= 255 : alpha <= 0) continue;
+      mask[row + x] = 1;
       count += 1;
       if (x < minX) minX = x;
       if (y < minY) minY = y;
@@ -795,9 +2660,9 @@ export function lassoMask(points: readonly { x: number; y: number }[], size: Pix
 }
 
 /**
- * 4-connected region of one color. Diagonal neighbors stay separate.
- * Opaque and translucent cells match only an exact RGBA.
- * Fully clear cells match other clear cells, ignoring leftover RGB, and never match ink.
+ * 4-connected region of one exact RGBA color. Diagonal neighbors stay separate.
+ * A fully clear cell is not selectable: clicking one returns nothing, and clear cells never join a region.
+ * Opaque and translucent cells match only the same red, green, blue, and alpha.
  * The source buffer is not written.
  */
 export function magicWandMask(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number): PixelSelection | null {
@@ -808,12 +2673,11 @@ export function magicWandMask(data: Uint8ClampedArray, size: PixelSpan, x: numbe
   const tg = data[origin + 1] ?? 0;
   const tb = data[origin + 2] ?? 0;
   const ta = data[origin + 3] ?? 0;
+  if (ta <= 0) return null;
   const mask = new Uint8Array(width * height);
   const matches = (px: number, py: number): boolean => {
     const at = (py * width + px) * 4;
-    const alpha = data[at + 3] ?? 0;
-    if (ta <= 0) return alpha <= 0;
-    return alpha === ta && (data[at] ?? 0) === tr && (data[at + 1] ?? 0) === tg && (data[at + 2] ?? 0) === tb;
+    return (data[at + 3] ?? 0) === ta && (data[at] ?? 0) === tr && (data[at + 1] ?? 0) === tg && (data[at + 2] ?? 0) === tb;
   };
   let minX = width;
   let minY = height;
@@ -859,7 +2723,7 @@ export function magicWandMask(data: Uint8ClampedArray, size: PixelSpan, x: numbe
 
 /**
  * Every pixel of the clicked color, including ones that do not touch.
- * Match rule is the same as the magic wand: exact RGBA, while fully clear cells match any other clear cell.
+ * Match rule is exact RGBA. Fully clear cells match any other clear cell, ignoring leftover RGB, and never match ink.
  * The source buffer is not written.
  */
 export function colorSelectMask(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number): PixelSelection | null {
@@ -1172,6 +3036,28 @@ export function copyPixelSelection(data: Uint8ClampedArray, size: PixelSpan, sel
   return { w: box.w, h: box.h, rgba, mask, x: box.x, y: box.y };
 }
 
+/** Mirrors a clip inside its own box. The source clip is not changed. */
+export function flipPixelClip(clip: PixelClip, axis: "x" | "y"): PixelClip {
+  const w = Math.max(0, clip.w);
+  const h = Math.max(0, clip.h);
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  const mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const nx = axis === "x" ? w - 1 - x : x;
+      const ny = axis === "y" ? h - 1 - y : y;
+      const from = (y * w + x) * 4;
+      const to = (ny * w + nx) * 4;
+      rgba[to] = clip.rgba[from] ?? 0;
+      rgba[to + 1] = clip.rgba[from + 1] ?? 0;
+      rgba[to + 2] = clip.rgba[from + 2] ?? 0;
+      rgba[to + 3] = clip.rgba[from + 3] ?? 0;
+      mask[ny * w + nx] = clip.mask[y * w + x] ?? 0;
+    }
+  }
+  return { ...clip, w, h, rgba, mask };
+}
+
 export function clipHas(clip: PixelClip, ox: number, oy: number, x: number, y: number): boolean {
   const lx = x - ox;
   const ly = y - oy;
@@ -1358,7 +3244,7 @@ export type PixelWarp = {
   scaleY: number;
   /** Clockwise degrees. Positive and negative are both kept. */
   degrees: number;
-  filter: "nearest" | "bilinear";
+  filter: "nearest" | "bilinear" | "dot";
 };
 
 const WARP_MAX_EDGE = 4096;
@@ -1416,6 +3302,53 @@ export function warpRotateHandles(clip: PixelClip, warp: PixelWarp, pad: number)
     const len = Math.hypot(vx, vy) || 1;
     return { x: corner.x + (vx / len) * gap, y: corner.y + (vy / len) * gap };
   });
+}
+
+export type WarpHandleKind = "nw" | "ne" | "se" | "sw" | "n" | "e" | "s" | "w" | "move" | "rotate";
+
+/**
+ * Nearest scale or rotate handle within `hit` canvas pixels, else the quad interior.
+ * Points outside 0..width are valid: a handle past the canvas edge still wins.
+ */
+export function warpHandleAtPoint(
+  point: { x: number; y: number },
+  hit: number,
+  rotatePad: number,
+  clip: PixelClip,
+  warp: PixelWarp,
+): WarpHandleKind | null {
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !(hit > 0)) return null;
+  const corners = warpCorners(clip, warp);
+  const c0 = corners[0];
+  const c1 = corners[1];
+  const c2 = corners[2];
+  const c3 = corners[3];
+  if (!c0 || !c1 || !c2 || !c3) return null;
+  const handles: { kind: WarpHandleKind; x: number; y: number }[] = [
+    { kind: "nw", x: c0.x, y: c0.y },
+    { kind: "ne", x: c1.x, y: c1.y },
+    { kind: "se", x: c2.x, y: c2.y },
+    { kind: "sw", x: c3.x, y: c3.y },
+    { kind: "n", x: (c0.x + c1.x) / 2, y: (c0.y + c1.y) / 2 },
+    { kind: "e", x: (c1.x + c2.x) / 2, y: (c1.y + c2.y) / 2 },
+    { kind: "s", x: (c2.x + c3.x) / 2, y: (c2.y + c3.y) / 2 },
+    { kind: "w", x: (c3.x + c0.x) / 2, y: (c3.y + c0.y) / 2 },
+    ...warpRotateHandles(clip, warp, rotatePad).map((handle) => ({ kind: "rotate" as const, x: handle.x, y: handle.y })),
+  ];
+  let kind: WarpHandleKind | null = null;
+  let best = hit;
+  for (const handle of handles) {
+    const distance = Math.hypot(point.x - handle.x, point.y - handle.y);
+    if (distance <= best) {
+      best = distance;
+      kind = handle.kind;
+    }
+  }
+  if (kind == null) {
+    const local = warpLocal(clip, warp, point.x, point.y);
+    if (local.x >= 0 && local.y >= 0 && local.x <= clip.w && local.y <= clip.h) kind = "move";
+  }
+  return kind;
 }
 
 /** Grow or shrink both axes together. The scale ratio from the drag start stays put. */
@@ -1516,10 +3449,307 @@ function selectionFromMask(mask: Uint8Array, size: PixelSpan): PixelSelection | 
   return { kind: "lasso", mask, bounds: rect };
 }
 
+/** Working image stays at most this long on a side, so a full canvas does not allocate an 8× buffer. */
+const DOT_MAX_EDGE = 1024;
+
+/**
+ * Integer upscale used before a dot-art transform.
+ * 8× is the RotSprite baseline. Larger clips step down to 4, 2, or 1 so the buffer stays within DOT_MAX_EDGE.
+ */
+export function dotWarpScale(width: number, height: number): number {
+  const w = Math.max(1, Math.round(width) || 1);
+  const h = Math.max(1, Math.round(height) || 1);
+  let scale = 8;
+  while (scale > 1 && (w * scale > DOT_MAX_EDGE || h * scale > DOT_MAX_EDGE)) scale >>= 1;
+  return scale;
+}
+
+/** Right angles and whole-number scales already land on pixels. Those stay on the nearest path. */
+function gridAlignedWarp(warp: PixelWarp): boolean {
+  if (!(warp.scaleX > 0) || !(warp.scaleY > 0) || !Number.isFinite(warp.degrees)) return false;
+  const turns = ((warp.degrees % 360) + 360) % 360;
+  const right =
+    turns <= 1e-4 ||
+    Math.abs(turns - 90) <= 1e-4 ||
+    Math.abs(turns - 180) <= 1e-4 ||
+    Math.abs(turns - 270) <= 1e-4 ||
+    Math.abs(turns - 360) <= 1e-4;
+  if (!right) return false;
+  const whole = (value: number) => Number.isFinite(value) && Math.abs(value - Math.round(value)) <= 1e-4;
+  return whole(warp.scaleX) && whole(warp.scaleY);
+}
+
+type DotField = { scale: number; width: number; height: number; rgba: Uint8ClampedArray };
+
+const dotFieldCache = new WeakMap<Uint8ClampedArray, { scale: number; mask: Uint8Array; field: DotField }>();
+
+/** Aseprite / EPX Scale2x. Each output pixel is one existing color, never a blend. Edges repeat the center. */
+function scale2xRgba(src: Uint8ClampedArray, width: number, height: number): Uint8ClampedArray {
+  const dw = width * 2;
+  const dst = new Uint8ClampedArray(dw * height * 2 * 4);
+  const same = (a: number, b: number) =>
+    src[a] === src[b] && src[a + 1] === src[b + 1] && src[a + 2] === src[b + 2] && src[a + 3] === src[b + 3];
+  const paint = (from: number, at: number) => {
+    dst[at] = src[from] ?? 0;
+    dst[at + 1] = src[from + 1] ?? 0;
+    dst[at + 2] = src[from + 2] ?? 0;
+    dst[at + 3] = src[from + 3] ?? 0;
+  };
+  for (let y = 0; y < height; y += 1) {
+    const rowBytes = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      const p = rowBytes + x * 4;
+      const up = y > 0 ? p - width * 4 : p;
+      const right = x + 1 < width ? p + 4 : p;
+      const left = x > 0 ? p - 4 : p;
+      const down = y + 1 < height ? p + width * 4 : p;
+      const dest = (y * 2 * dw + x * 2) * 4;
+      const below = dest + dw * 4;
+      paint(same(left, up) && !same(left, down) && !same(up, right) ? up : p, dest);
+      paint(same(up, right) && !same(up, left) && !same(right, down) ? right : p, dest + 4);
+      paint(same(down, left) && !same(down, right) && !same(left, up) ? left : p, below);
+      paint(same(right, down) && !same(right, up) && !same(down, left) ? down : p, below + 4);
+    }
+  }
+  return dst;
+}
+
+function buildDotField(clip: PixelClip, scale: number): DotField {
+  const cached = dotFieldCache.get(clip.rgba);
+  if (cached && cached.scale === scale && cached.mask === clip.mask) return cached.field;
+  const count = Math.max(0, clip.w) * Math.max(0, clip.h);
+  let image: Uint8ClampedArray = new Uint8ClampedArray(count * 4);
+  const maskLen = Math.min(clip.mask.length, count);
+  for (let index = 0; index < maskLen; index += 1) {
+    if (clip.mask[index] !== 1) continue;
+    const from = index * 4;
+    if (from + 3 >= clip.rgba.length) break;
+    image[from] = clip.rgba[from] ?? 0;
+    image[from + 1] = clip.rgba[from + 1] ?? 0;
+    image[from + 2] = clip.rgba[from + 2] ?? 0;
+    image[from + 3] = clip.rgba[from + 3] ?? 0;
+  }
+  let width = Math.max(0, clip.w);
+  let height = Math.max(0, clip.h);
+  let factor = 1;
+  if (scale >= 2 && width > 0 && height > 0) {
+    image = scale2xRgba(image, width, height);
+    width *= 2;
+    height *= 2;
+    factor = 2;
+  }
+  if (factor < scale && width > 0 && height > 0) {
+    const grow = scale / factor;
+    const dw = width * grow;
+    const dh = height * grow;
+    const dst = new Uint8ClampedArray(dw * dh * 4);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const from = (y * width + x) * 4;
+        for (let j = 0; j < grow; j += 1) {
+          const row = ((y * grow + j) * dw + x * grow) * 4;
+          for (let i = 0; i < grow; i += 1) {
+            const at = row + i * 4;
+            dst[at] = image[from] ?? 0;
+            dst[at + 1] = image[from + 1] ?? 0;
+            dst[at + 2] = image[from + 2] ?? 0;
+            dst[at + 3] = image[from + 3] ?? 0;
+          }
+        }
+      }
+    }
+    image = dst;
+    width *= grow;
+    height *= grow;
+    factor = scale;
+  }
+  const field: DotField = { scale: factor, width, height, rgba: image };
+  if (clip.rgba.length > 0) dotFieldCache.set(clip.rgba, { scale: factor, mask: clip.mask, field });
+  return field;
+}
+
+export type WarpSample = {
+  /** Preview may read fewer samples. Both read the same upscaled field, and neither reads a previous result. */
+  quality?: "preview" | "final";
+  /** When set, an opaque color outside this list snaps to the nearest slot. Null slots are ignored. */
+  palette?: readonly ReducedSlot[] | null;
+};
+
+function dotColorKey(r: number, g: number, b: number, a: number): number {
+  if (a <= 0) return 0;
+  return (r & 255) + ((g & 255) << 8) + ((b & 255) << 16) + (a & 255) * 16777216;
+}
+
+/**
+ * RotSprite-style transform.
+ * Scale2x three times (or fewer when the clip is large), sample that field through the same
+ * inverse map as the other filters, then keep one existing RGBA.
+ * A nearest-neighbor hit is never erased, so a thin mark cannot gain a hole.
+ * A cell nearest leaves empty is filled only when the smoothed sample covers it,
+ * which closes notches without mixing a new color.
+ * Fully clear samples never become a new color. The source buffer is not changed.
+ */
+function warpDotPixels(
+  base: Uint8ClampedArray,
+  size: PixelSpan,
+  clip: PixelClip,
+  ox: number,
+  oy: number,
+  warp: PixelWarp,
+  limit: PixelSelection | null,
+  sample: WarpSample | null,
+): { data: Uint8ClampedArray; selection: PixelSelection | null } {
+  const { width, height } = gridOf(size);
+  const data = new Uint8ClampedArray(base);
+  const written = new Uint8Array(width * height);
+  for (let y = 0; y < clip.h; y += 1) {
+    const dy = oy + y;
+    if (dy < 0 || dy >= height) continue;
+    for (let x = 0; x < clip.w; x += 1) {
+      if (clip.mask[y * clip.w + x] !== 1) continue;
+      const dx = ox + x;
+      if (dx < 0 || dx >= width) continue;
+      const at = (dy * width + dx) * 4;
+      data[at] = 0;
+      data[at + 1] = 0;
+      data[at + 2] = 0;
+      data[at + 3] = 0;
+    }
+  }
+  const corners = warpCorners(clip, warp);
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (const corner of corners) {
+    minX = Math.min(minX, Math.floor(corner.x));
+    minY = Math.min(minY, Math.floor(corner.y));
+    maxX = Math.max(maxX, Math.ceil(corner.x));
+    maxY = Math.max(maxY, Math.ceil(corner.y));
+  }
+  const x0 = Math.max(0, minX);
+  const y0 = Math.max(0, minY);
+  const x1 = Math.min(width - 1, maxX);
+  const y1 = Math.min(height - 1, maxY);
+  const scale = dotWarpScale(clip.w, clip.h);
+  const field = buildDotField(clip, scale);
+  const quality = sample?.quality === "preview" ? "preview" : "final";
+  const grid = scale <= 1 ? 1 : quality === "preview" ? Math.min(4, scale) : scale;
+  const slots = sample?.palette ?? null;
+  let allowed: Set<number> | null = null;
+  if (slots) {
+    for (const slot of slots) {
+      if (!slot) continue;
+      if (!allowed) allowed = new Set();
+      allowed.add(rgbKey(slot.r, slot.g, slot.b));
+    }
+  }
+  const { sin, cos } = warpSinCos(warp.degrees);
+  const readKey = (fx: number, fy: number) => {
+    if (!(warp.scaleX > 0) || !(warp.scaleY > 0) || field.width < 1 || field.height < 1) return 0;
+    const dx = fx - warp.cx;
+    const dy = fy - warp.cy;
+    const px = (dx * cos + dy * sin) / warp.scaleX;
+    const py = (-dx * sin + dy * cos) / warp.scaleY;
+    const u = px + clip.w / 2 - 0.5;
+    const v = py + clip.h / 2 - 0.5;
+    const hx = Math.floor((u + 0.5) * field.scale);
+    const hy = Math.floor((v + 0.5) * field.scale);
+    if (hx < 0 || hy < 0 || hx >= field.width || hy >= field.height) return 0;
+    const at = (hy * field.width + hx) * 4;
+    return dotColorKey(field.rgba[at] ?? 0, field.rgba[at + 1] ?? 0, field.rgba[at + 2] ?? 0, field.rgba[at + 3] ?? 0);
+  };
+  const mid = (grid - 1) / 2;
+  const keys: number[] = [];
+  const weights: number[] = [];
+  for (let y = y0; y <= y1; y += 1) {
+    for (let x = x0; x <= x1; x += 1) {
+      if (limit && !selectionHas(limit, x, y, size)) continue;
+      keys.length = 0;
+      weights.length = 0;
+      let totalW = 0;
+      for (let j = 0; j < grid; j += 1) {
+        for (let i = 0; i < grid; i += 1) {
+          const key = readKey(x + (i + 0.5) / grid, y + (j + 0.5) / grid);
+          const weight = grid - Math.abs(i - mid) - Math.abs(j - mid);
+          totalW += weight;
+          let found = -1;
+          for (let index = 0; index < keys.length; index += 1) {
+            if (keys[index] === key) {
+              found = index;
+              break;
+            }
+          }
+          if (found >= 0) weights[found] = (weights[found] ?? 0) + weight;
+          else {
+            keys.push(key);
+            weights.push(weight);
+          }
+        }
+      }
+      const centerKey = readKey(x + 0.5, y + 0.5);
+      let best = 0;
+      let bestW = -1;
+      for (let index = 0; index < keys.length; index += 1) {
+        const key = keys[index] ?? 0;
+        const weight = weights[index] ?? 0;
+        if (weight < bestW) continue;
+        if (weight === bestW) {
+          if (key === centerKey) best = key;
+          else if (best !== centerKey && key !== 0 && (best === 0 || key < best)) best = key;
+          continue;
+        }
+        best = key;
+        bestW = weight;
+      }
+      const dotKey = best !== 0 && bestW * 2 >= totalW ? best : centerKey;
+      const dx = x + 0.5 - warp.cx;
+      const dy = y + 0.5 - warp.cy;
+      const px = (dx * cos + dy * sin) / warp.scaleX;
+      const py = (-dx * sin + dy * cos) / warp.scaleY;
+      const nearestHit = warpSample(clip, px + clip.w / 2 - 0.5, py + clip.h / 2 - 0.5, "nearest");
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      if (nearestHit && nearestHit.a > 0) {
+        r = nearestHit.r;
+        g = nearestHit.g;
+        b = nearestHit.b;
+        a = nearestHit.a;
+      } else if (dotKey !== 0) {
+        r = dotKey & 255;
+        g = (dotKey >> 8) & 255;
+        b = (dotKey >> 16) & 255;
+        a = Math.floor(dotKey / 16777216) & 255;
+      }
+      if (a <= 0) continue;
+      if (allowed && !allowed.has(rgbKey(r, g, b))) {
+        const nearest = nearestReducedRgb({ r, g, b }, slots ?? []);
+        if (nearest) {
+          r = nearest.r;
+          g = nearest.g;
+          b = nearest.b;
+        }
+      }
+      const at = (y * width + x) * 4;
+      data[at] = r;
+      data[at + 1] = g;
+      data[at + 2] = b;
+      data[at + 3] = a;
+      written[y * width + x] = 1;
+    }
+  }
+  return { data, selection: selectionFromMask(written, size) };
+}
+
 /**
  * Move, scale, and rotate a clip onto a copy of the canvas.
- * The source buffer is not changed. Samples that miss the mask, or land outside, are skipped.
- * `limit`, when set, also drops samples that fall outside that selection.
+ * The source buffer is not changed. Samples that miss the mask, or land outside the canvas, are skipped.
+ * `limit`, when set, also drops samples outside that selection. A selection warp passes null:
+ * the clip is already a floating copy, so the old selection is not a destination fence.
+ * `dot` keeps right-angle integer scales on the nearest path, so those stay exact.
+ * Other angles and scales upsample with Scale2x, transform, then pick an existing color.
  */
 export function warpPixels(
   base: Uint8ClampedArray,
@@ -1529,7 +3759,10 @@ export function warpPixels(
   oy: number,
   warp: PixelWarp,
   limit: PixelSelection | null = null,
+  sample: WarpSample | null = null,
 ): { data: Uint8ClampedArray; selection: PixelSelection | null } {
+  if (warp.filter === "dot" && !gridAlignedWarp(warp)) return warpDotPixels(base, size, clip, ox, oy, warp, limit, sample);
+  const filter: PixelWarp["filter"] = warp.filter === "bilinear" ? "bilinear" : "nearest";
   const { width, height } = gridOf(size);
   const data = new Uint8ClampedArray(base);
   const written = new Uint8Array(width * height);
@@ -1571,7 +3804,7 @@ export function warpPixels(
       const py = (-dx * sin + dy * cos) / warp.scaleY;
       const u = px + clip.w / 2 - 0.5;
       const v = py + clip.h / 2 - 0.5;
-      const sample = warpSample(clip, u, v, warp.filter);
+      const sample = warpSample(clip, u, v, filter);
       if (!sample) continue;
       if (limit && !selectionHas(limit, x, y, size)) continue;
       if (limit && !selectionHas(limit, x, y, size)) continue;
@@ -1628,8 +3861,17 @@ export function rememberDrop(history: readonly InkPick[], pick: InkPick, cap = P
   return [pick, ...rest].slice(0, Math.max(1, cap));
 }
 
+/** Remember a color that was actually painted. Duplicates stay put, and the oldest color falls off after 25. */
+export function rememberUsedColor(history: readonly InkPick[], pick: InkPick, cap = PAINT_HISTORY_CAP): InkPick[] {
+  if (pick === "clear") return history as InkPick[];
+  const key = inkKey(pick);
+  if (history.some((item) => inkKey(item) === key)) return history as InkPick[];
+  const next = [...history, pick];
+  return next.length > cap ? next.slice(next.length - cap) : next;
+}
+
 export function encodePixelInk(color: InkPick, drops: readonly InkPick[]): string {
-  return JSON.stringify({ color, drops: drops.slice(0, PIXEL_DROP_CAP) });
+  return JSON.stringify({ color, drops: drops.slice(0, PAINT_HISTORY_CAP) });
 }
 
 export function parsePixelInk(raw: string): { color: InkPick | null; drops: InkPick[] } {
@@ -1648,7 +3890,7 @@ export function parsePixelInk(raw: string): { color: InkPick | null; drops: InkP
         if (seen.has(key)) continue;
         seen.add(key);
         drops.push(pick);
-        if (drops.length >= PIXEL_DROP_CAP) break;
+        if (drops.length >= PAINT_HISTORY_CAP) break;
       }
     }
     return { color: parseInkPick(row.color), drops };
@@ -1881,6 +4123,13 @@ export function clipAxisLine(axis: SymmetryAxis, size: PixelSpan): { x0: number;
   return { x0: start.x, y0: start.y, x1: end.x, y1: end.y };
 }
 
+/** Straight SVG segment of the same line the mirror uses. It does not paint cells. */
+export function symmetryGuidePath(axis: SymmetryAxis, size: PixelSpan): string {
+  const line = clipAxisLine(axis, size);
+  if (!line) return "";
+  return `M${line.x0} ${line.y0}L${line.x1} ${line.y1}`;
+}
+
 /**
  * Cells a freehand stroke should stamp when a symmetry ruler is active.
  * Source cells stay in order. Each one is mirrored, and a gap between
@@ -2009,7 +4258,114 @@ export function ellipseOutline(x0: number, y0: number, x1: number, y1: number): 
   return points;
 }
 
+/** Inclusive rectangle edge. The drag ends are opposite corners. A 1px side is that side only. */
+export function rectOutline(x0: number, y0: number, x1: number, y1: number): { x: number; y: number }[] {
+  const left = Math.min(x0, x1);
+  const right = Math.max(x0, x1);
+  const top = Math.min(y0, y1);
+  const bottom = Math.max(y0, y1);
+  const points: { x: number; y: number }[] = [];
+  for (let x = left; x <= right; x += 1) points.push({ x, y: top });
+  if (bottom !== top) {
+    for (let y = top + 1; y < bottom; y += 1) {
+      points.push({ x: left, y });
+      if (right !== left) points.push({ x: right, y });
+    }
+    for (let x = left; x <= right; x += 1) points.push({ x, y: bottom });
+  }
+  return points;
+}
+
+/** Inclusive rectangle, edge and interior. Every cell from corner to corner is painted once. */
+export function rectFill(x0: number, y0: number, x1: number, y1: number): { x: number; y: number }[] {
+  const left = Math.min(x0, x1);
+  const right = Math.max(x0, x1);
+  const top = Math.min(y0, y1);
+  const bottom = Math.max(y0, y1);
+  const points: { x: number; y: number }[] = [];
+  for (let y = top; y <= bottom; y += 1) {
+    for (let x = left; x <= right; x += 1) points.push({ x, y });
+  }
+  return points;
+}
+
+/**
+ * The same ellipse as `ellipseOutline`, with each row filled from its leftmost rim to its rightmost.
+ * A missing row keeps the span between the rows above and below, so the disk has no hole.
+ */
+export function ellipseFill(x0: number, y0: number, x1: number, y1: number): { x: number; y: number }[] {
+  const rows = new Map<number, { min: number; max: number }>();
+  let top = 0;
+  let bottom = 0;
+  let seen = false;
+  for (const point of ellipseOutline(x0, y0, x1, y1)) {
+    const row = rows.get(point.y);
+    if (!row) rows.set(point.y, { min: point.x, max: point.x });
+    else {
+      if (point.x < row.min) row.min = point.x;
+      if (point.x > row.max) row.max = point.x;
+    }
+    if (!seen || point.y < top) top = point.y;
+    if (!seen || point.y > bottom) bottom = point.y;
+    seen = true;
+  }
+  if (!seen) return [];
+  const points: { x: number; y: number }[] = [];
+  for (let y = top; y <= bottom; y += 1) {
+    let row = rows.get(y);
+    if (!row) {
+      let above = y - 1;
+      while (above >= top && !rows.has(above)) above -= 1;
+      let below = y + 1;
+      while (below <= bottom && !rows.has(below)) below += 1;
+      const up = rows.get(above);
+      const down = rows.get(below);
+      if (up && down && below !== above) {
+        const t = (y - above) / (below - above);
+        row = {
+          min: Math.round(up.min + (down.min - up.min) * t),
+          max: Math.round(up.max + (down.max - up.max) * t),
+        };
+      } else row = up ?? down;
+    }
+    if (!row || row.max < row.min) continue;
+    for (let x = row.min; x <= row.max; x += 1) points.push({ x, y });
+  }
+  return points;
+}
+
 export type EllipseInk = { mode: "rgba"; color: PixelColor } | { mode: "alpha"; alpha: number };
+export type ShapeStamp = "line" | "ellipse" | "ellipseFill" | "rect" | "rectFill";
+
+export function shapeCells(kind: ShapeStamp, x0: number, y0: number, x1: number, y1: number): { x: number; y: number }[] {
+  if (kind === "line") return bresenham(x0, y0, x1, y1);
+  if (kind === "ellipseFill") return ellipseFill(x0, y0, x1, y1);
+  if (kind === "rect") return rectOutline(x0, y0, x1, y1);
+  if (kind === "rectFill") return rectFill(x0, y0, x1, y1);
+  return ellipseOutline(x0, y0, x1, y1);
+}
+
+function paintCells(
+  data: Uint8ClampedArray,
+  size: PixelSpan,
+  points: readonly { x: number; y: number }[],
+  ink: EllipseInk,
+  selection: PixelSelection | null,
+): number {
+  const { width, height } = gridOf(size);
+  if (width < 1 || height < 1) return 0;
+  let changed = 0;
+  for (const point of points) {
+    if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) continue;
+    if (selection && !selectionHas(selection, point.x, point.y, size)) continue;
+    const before = readPixel(data, size, point.x, point.y);
+    if (ink.mode === "alpha") writeAlpha(data, size, point.x, point.y, ink.alpha);
+    else if (ink.color.a <= 0) writePixel(data, size, point.x, point.y, PIXEL_CLEAR);
+    else writeRgb(data, size, point.x, point.y, ink.color);
+    if (!samePixel(before, readPixel(data, size, point.x, point.y))) changed += 1;
+  }
+  return changed;
+}
 
 /** Paint the ellipse rim. Selection clips. Alpha mode only retints ink that already exists. Returns how many cells changed. */
 export function paintEllipse(
@@ -2022,19 +4378,22 @@ export function paintEllipse(
   ink: EllipseInk,
   selection: PixelSelection | null,
 ): number {
-  const { width, height } = gridOf(size);
-  if (width < 1 || height < 1) return 0;
-  let changed = 0;
-  for (const point of ellipseOutline(x0, y0, x1, y1)) {
-    if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) continue;
-    if (selection && !selectionHas(selection, point.x, point.y, size)) continue;
-    const before = readPixel(data, size, point.x, point.y);
-    if (ink.mode === "alpha") writeAlpha(data, size, point.x, point.y, ink.alpha);
-    else if (ink.color.a <= 0) writePixel(data, size, point.x, point.y, PIXEL_CLEAR);
-    else writeRgb(data, size, point.x, point.y, ink.color);
-    if (!samePixel(before, readPixel(data, size, point.x, point.y))) changed += 1;
-  }
-  return changed;
+  return paintShape(data, size, x0, y0, x1, y1, ink, selection, "ellipse");
+}
+
+/** Paint a dot shape. `line` is the inclusive Bresenham segment. `ellipse` stays the existing rim. */
+export function paintShape(
+  data: Uint8ClampedArray,
+  size: PixelSpan,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  ink: EllipseInk,
+  selection: PixelSelection | null,
+  kind: ShapeStamp,
+): number {
+  return paintCells(data, size, shapeCells(kind, x0, y0, x1, y1), ink, selection);
 }
 
 export type StrokePoint = { x: number; y: number };
@@ -2086,7 +4445,7 @@ export function notePerfectStep(points: StrokePoint[], next: StrokePoint): Strok
   return dropped ?? null;
 }
 
-/** Paint one cell, then put a detected jaggy back to its pre-stroke color. */
+/** Paint one cell, then put a detected jaggy back to its pre-stroke color. Returns that restored cell, or null. */
 export function commitPerfectPixel(
   points: StrokePoint[],
   data: Uint8ClampedArray,
@@ -2094,16 +4453,17 @@ export function commitPerfectPixel(
   size: PixelSpan,
   step: StrokePoint,
   paint: (x: number, y: number) => void,
-): void {
+): StrokePoint | null {
   const { width, height } = gridOf(size);
   paint(step.x, step.y);
   const drop = notePerfectStep(points, step);
-  if (!drop || drop.x < 0 || drop.y < 0 || drop.x >= width || drop.y >= height) return;
+  if (!drop || drop.x < 0 || drop.y < 0 || drop.x >= width || drop.y >= height) return null;
   const index = (drop.y * width + drop.x) * 4;
   data[index] = before[index] ?? 0;
   data[index + 1] = before[index + 1] ?? 0;
   data[index + 2] = before[index + 2] ?? 0;
   data[index + 3] = before[index + 3] ?? 0;
+  return drop;
 }
 
 /**
@@ -2133,8 +4493,11 @@ export function gradientSpanCells(
 }
 
 /**
- * Recolor the cells between two ends. The ends stay put, and each cell keeps its alpha.
- * RGB is mixed by how far the cell sits along the whole line. A selection skips the rest.
+ * Recolor the cells between two ends. The ends stay put.
+ * RGB is mixed by how far the cell sits along the whole line.
+ * A fully clear cell takes that color at full opacity when both ends already have ink.
+ * A cell that already has ink keeps its alpha. Two clear ends do not invent a color.
+ * A selection skips the rest.
  */
 export function applyPixelGradient(
   data: Uint8ClampedArray,
@@ -2151,6 +4514,7 @@ export function applyPixelGradient(
   const start = readPixel(data, size, ax, ay);
   const end = readPixel(data, size, cx, cy);
   const span = line.length - 1;
+  const paintClear = start.a > 0 && end.a > 0;
   const mix = (from: number, to: number, t: number) => Math.max(0, Math.min(255, Math.round(from + (to - from) * t)));
   let changed = false;
   for (const point of cells) {
@@ -2159,8 +4523,9 @@ export function applyPixelGradient(
     const t = at / span;
     const rgb = { r: mix(start.r, end.r, t), g: mix(start.g, end.g, t), b: mix(start.b, end.b, t) };
     const current = readPixel(data, size, point.x, point.y);
-    if (current.r === rgb.r && current.g === rgb.g && current.b === rgb.b) continue;
-    writePixel(data, size, point.x, point.y, { ...rgb, a: current.a });
+    const alpha = current.a > 0 ? current.a : paintClear ? 255 : current.a;
+    if (current.r === rgb.r && current.g === rgb.g && current.b === rgb.b && current.a === alpha) continue;
+    writePixel(data, size, point.x, point.y, { ...rgb, a: alpha });
     changed = true;
   }
   return changed;
@@ -2283,6 +4648,219 @@ export function moveTabOrder<T extends { id: string }>(tabs: readonly T[], id: s
   return next;
 }
 
+export type PixelTabFolder = { id: string; name: string; collapsed: boolean; tabIds: string[] };
+export type PixelTabSlot = { kind: "tab"; id: string } | { kind: "folder"; id: string };
+export type PixelTabDrop = { kind: "into"; folderId: string } | { kind: "before"; id: string } | { kind: "end" };
+
+/** `新しいフォルダ`, then `新しいフォルダ2`. Does not move any tab. */
+export function nextPixelFolderName(names: readonly string[]): string {
+  const used = new Set(names);
+  if (!used.has("新しいフォルダ")) return "新しいフォルダ";
+  for (let index = 2; index < 10000; index += 1) {
+    const name = `新しいフォルダ${index}`.slice(0, PIXEL_TAB_NAME_MAX);
+    if (!used.has(name)) return name;
+  }
+  return "新しいフォルダ";
+}
+
+function cloneTabFolders(folders: readonly PixelTabFolder[]): PixelTabFolder[] {
+  return folders.map((folder) => ({ id: folder.id, name: folder.name, collapsed: folder.collapsed, tabIds: folder.tabIds.slice() }));
+}
+
+/**
+ * Keep each tab in one place. Unknown ids are dropped.
+ * Tabs that are not listed yet stay at the root, in their previous order.
+ * An old save with no folders stays a flat list.
+ */
+export function normalizePixelTabs(
+  tabIds: readonly string[],
+  foldersIn: readonly PixelTabFolder[],
+  orderIn: readonly PixelTabSlot[],
+): { folders: PixelTabFolder[]; order: PixelTabSlot[] } {
+  const known = new Set(tabIds);
+  const seenTabs = new Set<string>();
+  const folderById = new Map<string, PixelTabFolder>();
+  const folders: PixelTabFolder[] = [];
+  for (const folder of foldersIn) {
+    if (!folder?.id || folderById.has(folder.id)) continue;
+    const ids: string[] = [];
+    for (const id of folder.tabIds) {
+      if (!known.has(id) || seenTabs.has(id)) continue;
+      seenTabs.add(id);
+      ids.push(id);
+    }
+    const name = folder.name.trim().slice(0, PIXEL_TAB_NAME_MAX) || "新しいフォルダ";
+    const next = { id: folder.id, name, collapsed: folder.collapsed === true, tabIds: ids };
+    folderById.set(folder.id, next);
+    folders.push(next);
+  }
+  const order: PixelTabSlot[] = [];
+  const seenSlots = new Set<string>();
+  for (const slot of orderIn) {
+    if (!slot?.id) continue;
+    if (slot.kind === "folder") {
+      if (!folderById.has(slot.id) || seenSlots.has(slot.id)) continue;
+      seenSlots.add(slot.id);
+      order.push({ kind: "folder", id: slot.id });
+    } else if (slot.kind === "tab") {
+      if (!known.has(slot.id) || seenTabs.has(slot.id) || seenSlots.has(slot.id)) continue;
+      seenSlots.add(slot.id);
+      order.push({ kind: "tab", id: slot.id });
+    }
+  }
+  for (const folder of folders) {
+    if (seenSlots.has(folder.id)) continue;
+    seenSlots.add(folder.id);
+    order.push({ kind: "folder", id: folder.id });
+  }
+  for (const id of tabIds) {
+    if (seenTabs.has(id) || seenSlots.has(id)) continue;
+    order.push({ kind: "tab", id });
+  }
+  return { folders, order };
+}
+
+function samePixelLayout(
+  leftFolders: readonly PixelTabFolder[],
+  leftOrder: readonly PixelTabSlot[],
+  rightFolders: readonly PixelTabFolder[],
+  rightOrder: readonly PixelTabSlot[],
+): boolean {
+  if (leftOrder.length !== rightOrder.length || leftFolders.length !== rightFolders.length) return false;
+  for (let index = 0; index < leftOrder.length; index += 1) {
+    const left = leftOrder[index];
+    const right = rightOrder[index];
+    if (!left || !right || left.kind !== right.kind || left.id !== right.id) return false;
+  }
+  for (const left of leftFolders) {
+    const right = rightFolders.find((folder) => folder.id === left.id);
+    if (!right || right.tabIds.length !== left.tabIds.length) return false;
+    for (let index = 0; index < left.tabIds.length; index += 1) {
+      if (left.tabIds[index] !== right.tabIds[index]) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Move a tab or a folder. The tab id and its pixels stay the same.
+ * A folder cannot be nested. Dropping a tab on a folder header puts it at the end of that folder.
+ */
+export function movePixelTab(
+  foldersIn: readonly PixelTabFolder[],
+  orderIn: readonly PixelTabSlot[],
+  movingId: string,
+  drop: PixelTabDrop,
+): { folders: PixelTabFolder[]; order: PixelTabSlot[] } | null {
+  const known = [
+    ...orderIn.filter((slot) => slot.kind === "tab").map((slot) => slot.id),
+    ...foldersIn.flatMap((folder) => folder.tabIds),
+  ];
+  const base = normalizePixelTabs(known, foldersIn, orderIn);
+  const folders = cloneTabFolders(base.folders);
+  let order = base.order.map((slot) => ({ ...slot }));
+  const movingFolder = folders.some((folder) => folder.id === movingId);
+  const movingTab = !movingFolder && known.includes(movingId);
+  if (!movingFolder && !movingTab) return null;
+  if (movingFolder && drop.kind === "into") {
+    const index = order.findIndex((slot) => slot.kind === "folder" && slot.id === drop.folderId);
+    if (index < 0 || drop.folderId === movingId) return null;
+    order = order.filter((slot) => !(slot.kind === "folder" && slot.id === movingId));
+    const dest = order.findIndex((slot) => slot.kind === "folder" && slot.id === drop.folderId);
+    order.splice(dest < 0 ? order.length : dest, 0, { kind: "folder", id: movingId });
+  } else if (movingFolder) {
+    order = order.filter((slot) => !(slot.kind === "folder" && slot.id === movingId));
+    const beforeId = drop.kind === "before" ? (folders.find((folder) => folder.tabIds.includes(drop.id))?.id ?? drop.id) : null;
+    const dest = beforeId ? order.findIndex((slot) => slot.id === beforeId) : -1;
+    order.splice(dest < 0 ? order.length : dest, 0, { kind: "folder", id: movingId });
+  } else {
+    order = order.filter((slot) => !(slot.kind === "tab" && slot.id === movingId));
+    for (const folder of folders) folder.tabIds = folder.tabIds.filter((id) => id !== movingId);
+    if (drop.kind === "into") {
+      const folder = folders.find((entry) => entry.id === drop.folderId);
+      if (!folder) return null;
+      folder.tabIds.push(movingId);
+    } else if (drop.kind === "end") {
+      order.push({ kind: "tab", id: movingId });
+    } else {
+      const parent = folders.find((folder) => folder.tabIds.includes(drop.id));
+      if (parent) parent.tabIds.splice(parent.tabIds.indexOf(drop.id), 0, movingId);
+      else {
+        const dest = order.findIndex((slot) => slot.id === drop.id);
+        order.splice(dest < 0 ? order.length : dest, 0, { kind: "tab", id: movingId });
+      }
+    }
+  }
+  if (samePixelLayout(base.folders, base.order, folders, order)) return null;
+  return { folders, order };
+}
+
+/** Put a new tab beside `afterId`, in the same folder when that tab is stored. */
+export function placeNewPixelTab(
+  foldersIn: readonly PixelTabFolder[],
+  orderIn: readonly PixelTabSlot[],
+  tabId: string,
+  afterId: string | null,
+): { folders: PixelTabFolder[]; order: PixelTabSlot[] } {
+  const folders = cloneTabFolders(foldersIn);
+  const order = orderIn.map((slot) => ({ ...slot }));
+  if (afterId) {
+    const parent = folders.find((folder) => folder.tabIds.includes(afterId));
+    if (parent) {
+      parent.tabIds.splice(parent.tabIds.indexOf(afterId) + 1, 0, tabId);
+      return { folders, order };
+    }
+    const index = order.findIndex((slot) => slot.kind === "tab" && slot.id === afterId);
+    if (index >= 0) {
+      order.splice(index + 1, 0, { kind: "tab", id: tabId });
+      return { folders, order };
+    }
+  }
+  order.push({ kind: "tab", id: tabId });
+  return { folders, order };
+}
+
+/** Root order, with each folder's tabs in their stored order. Collapsed folders are included. */
+export function orderedPixelTabIds(folders: readonly PixelTabFolder[], order: readonly PixelTabSlot[]): string[] {
+  const ids: string[] = [];
+  for (const slot of order) {
+    if (slot.kind === "tab") ids.push(slot.id);
+    else folders.find((folder) => folder.id === slot.id)?.tabIds.forEach((id) => ids.push(id));
+  }
+  return ids;
+}
+
+/** Read a saved folder list. Missing fields become an empty layout, which keeps the old flat tabs. */
+export function readPixelTabLayout(value: unknown): { folders: PixelTabFolder[]; order: PixelTabSlot[] } {
+  if (!value || typeof value !== "object") return { folders: [], order: [] };
+  const record = value as { folders?: unknown; order?: unknown };
+  const folders: PixelTabFolder[] = [];
+  if (Array.isArray(record.folders)) {
+    for (const entry of record.folders) {
+      if (!entry || typeof entry !== "object") continue;
+      const folder = entry as { id?: unknown; name?: unknown; collapsed?: unknown; tabIds?: unknown };
+      if (typeof folder.id !== "string" || !folder.id) continue;
+      const tabIds = Array.isArray(folder.tabIds) ? folder.tabIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+      folders.push({
+        id: folder.id,
+        name: typeof folder.name === "string" ? folder.name : "",
+        collapsed: folder.collapsed === true,
+        tabIds,
+      });
+    }
+  }
+  const order: PixelTabSlot[] = [];
+  if (Array.isArray(record.order)) {
+    for (const entry of record.order) {
+      if (!entry || typeof entry !== "object") continue;
+      const slot = entry as { kind?: unknown; id?: unknown };
+      if ((slot.kind !== "tab" && slot.kind !== "folder") || typeof slot.id !== "string" || !slot.id) continue;
+      order.push({ kind: slot.kind, id: slot.id });
+    }
+  }
+  return { folders, order };
+}
+
 export type ContainFit = {
   scale: number;
   dw: number;
@@ -2291,20 +4869,20 @@ export type ContainFit = {
   oy: number;
 };
 
-/** Fit inside the square without scaling up. Leftover cells stay outside dw×dh. */
-export function containFit(srcW: number, srcH: number, dst: number): ContainFit {
-  if (srcW < 1 || srcH < 1 || dst < 1) return { scale: 1, dw: 0, dh: 0, ox: 0, oy: 0 };
-  const scale = Math.min(1, dst / srcW, dst / srcH);
-  let dw = Math.min(dst, Math.max(0, Math.round(srcW * scale)));
-  let dh = Math.min(dst, Math.max(0, Math.round(srcH * scale)));
+/** Fit inside the destination without scaling up. Leftover cells stay outside dw×dh. One destination edge means a square. */
+export function containFit(srcW: number, srcH: number, dstW: number, dstH = dstW): ContainFit {
+  if (srcW < 1 || srcH < 1 || dstW < 1 || dstH < 1) return { scale: 1, dw: 0, dh: 0, ox: 0, oy: 0 };
+  const scale = Math.min(1, dstW / srcW, dstH / srcH);
+  let dw = Math.min(dstW, Math.max(0, Math.round(srcW * scale)));
+  let dh = Math.min(dstH, Math.max(0, Math.round(srcH * scale)));
   if (dw < 1) dw = 1;
   if (dh < 1) dh = 1;
   return {
     scale,
     dw,
     dh,
-    ox: Math.floor((dst - dw) / 2),
-    oy: Math.floor((dst - dh) / 2),
+    ox: Math.floor((dstW - dw) / 2),
+    oy: Math.floor((dstH - dh) / 2),
   };
 }
 
@@ -2364,19 +4942,27 @@ function averageRect(
 }
 
 /**
- * Draws the source into a new square buffer.
+ * Draws the source into a new buffer.
  * Aspect is kept, the image is never enlarged, and unused cells stay transparent.
+ * One destination edge means a square. Pass height to fit a rectangle of that canvas.
  */
-export function blitContain(src: Uint8ClampedArray, srcW: number, srcH: number, dstSize: number): Uint8ClampedArray {
-  const out = createPixels(dstSize);
-  const fit = containFit(srcW, srcH, dstSize);
+export function blitContain(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH = dstW,
+): Uint8ClampedArray {
+  const out = createPixels(dstW, dstH);
+  const fit = containFit(srcW, srcH, dstW, dstH);
   if (fit.dw < 1 || fit.dh < 1) return out;
+  const span = { width: dstW, height: dstH };
   for (let y = 0; y < fit.dh; y += 1) {
     const sy0 = (y * srcH) / fit.dh;
     const sy1 = ((y + 1) * srcH) / fit.dh;
     for (let x = 0; x < fit.dw; x += 1) {
       const color = averageRect(src, srcW, srcH, (x * srcW) / fit.dw, sy0, ((x + 1) * srcW) / fit.dw, sy1);
-      writePixel(out, dstSize, fit.ox + x, fit.oy + y, color);
+      writePixel(out, span, fit.ox + x, fit.oy + y, color);
     }
   }
   return out;
@@ -2533,6 +5119,72 @@ export function nextPixelLayerName(names: readonly string[]): string {
   return `レイヤー${max + 1}`;
 }
 
+/** Orthogonal neighbors, then the four diagonals. Order does not change the result. */
+const OUTLINE_DIRS: readonly (readonly [number, number])[] = [
+  [0, -1],
+  [0, 1],
+  [-1, 0],
+  [1, 0],
+  [-1, -1],
+  [1, -1],
+  [-1, 1],
+  [1, 1],
+];
+
+export type OutlineNeighbors = 4 | 8;
+
+/**
+ * One-pixel fringe around opaque cells. Alpha above 0 counts as painted.
+ * Only a transparent cell inside the canvas is filled, and only from the source.
+ * The fringe is not read back, so it cannot grow. The source buffer is not written.
+ * The outline color is stored fully opaque.
+ */
+export function pixelOutline(
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  color: { r: number; g: number; b: number },
+  neighbors: OutlineNeighbors,
+): Uint8ClampedArray {
+  const w = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+  const h = Number.isFinite(height) ? Math.max(0, Math.floor(height)) : 0;
+  const out = createPixels(w, h);
+  const need = w * h * 4;
+  if (w < 1 || h < 1 || source.length < need) return out;
+  const limit = neighbors === 8 ? 8 : 4;
+  const r = color.r & 255;
+  const g = color.g & 255;
+  const b = color.b & 255;
+  for (let y = 0; y < h; y += 1) {
+    const row = y * w;
+    for (let x = 0; x < w; x += 1) {
+      const at = (row + x) * 4;
+      if ((source[at + 3] ?? 0) === 0) continue;
+      for (let dir = 0; dir < limit; dir += 1) {
+        const step = OUTLINE_DIRS[dir]!;
+        const nx = x + step[0];
+        const ny = y + step[1];
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const to = (ny * w + nx) * 4;
+        if ((source[to + 3] ?? 0) !== 0) continue;
+        out[to] = r;
+        out[to + 1] = g;
+        out[to + 2] = b;
+        out[to + 3] = 255;
+      }
+    }
+  }
+  return out;
+}
+
+/** `アウトライン`, then `アウトライン（1）` when that name is already used. Nothing is renamed. */
+export function nextOutlineLayerName(names: readonly string[]): string {
+  const base = "アウトライン";
+  const taken = names.map((name) => name.trim());
+  if (!taken.includes(base)) return base;
+  return duplicatePixelTabName(base, taken);
+}
+
 /**
  * Porter-Duff source-over. A fully clear source pixel leaves the destination alone.
  * An opaque source replaces it. Partial alpha blends and does not hide the destination's RGB outside that alpha.
@@ -2560,6 +5212,44 @@ export function blendPixelOver(dst: Uint8ClampedArray, src: Uint8ClampedArray): 
     dst[at + 2] = Math.round(((src[at + 2] ?? 0) * s + (dst[at + 2] ?? 0) * keep) / outA);
     dst[at + 3] = Math.round(outA * 255);
   }
+}
+
+/**
+ * The one full-canvas pixel layer that a composite would copy unchanged, or null.
+ * Hidden layers are ignored. A visible image, a second visible layer, a faded layer,
+ * or a buffer that is not exactly the canvas size keeps the normal composite.
+ * The returned array is the layer buffer itself and must not be written.
+ */
+export function singleOpaquePixelBuffer(
+  layers: readonly {
+    id?: string;
+    visible: boolean;
+    pixels: Uint8ClampedArray;
+    opacity?: number;
+    kind?: PixelLayerKind;
+  }[],
+  width: number,
+  height: number,
+  active?: { id: string; pixels: Uint8ClampedArray } | null,
+  guides = true,
+): Uint8ClampedArray | null {
+  const canvasW = Math.max(0, width);
+  const canvasH = Math.max(0, height);
+  const need = canvasW * canvasH * 4;
+  if (need < 4) return null;
+  let found: Uint8ClampedArray | null = null;
+  for (const layer of layers) {
+    if (!layer?.visible) continue;
+    const image = layer.kind === "image";
+    if (image && !guides) continue;
+    if (image) return null;
+    if (clampLayerOpacity(layer.opacity ?? 100) < 100) return null;
+    const src = active && layer.id != null && layer.id === active.id ? active.pixels : layer.pixels;
+    if (src.length !== need) return null;
+    if (found) return null;
+    found = src;
+  }
+  return found;
 }
 
 /**
@@ -2608,6 +5298,153 @@ export function compositePixelLayers(
     blendPixelOverOpacity(out, src, layer.opacity ?? 100);
   }
   return out;
+}
+
+/** Logical-pixel box. `w` and `h` are the cell counts, not the exclusive edge. */
+export type PixelDirtyRect = { x: number; y: number; w: number; h: number };
+
+/**
+ * Grow a clipped box by another cell span.
+ * Coordinates may start outside the canvas; the result stays inside it.
+ * A span that misses the canvas leaves the previous box unchanged.
+ */
+export function unionPixelRect(
+  prev: PixelDirtyRect | null,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  canvasW: number,
+  canvasH: number,
+): PixelDirtyRect | null {
+  if (canvasW < 1 || canvasH < 1) return prev;
+  const x0 = Math.max(0, Math.floor(x));
+  const y0 = Math.max(0, Math.floor(y));
+  const x1 = Math.min(canvasW, Math.ceil(x + w));
+  const y1 = Math.min(canvasH, Math.ceil(y + h));
+  if (x1 <= x0 || y1 <= y0) return prev;
+  const next = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  if (!prev) return next;
+  const nx0 = Math.min(prev.x, next.x);
+  const ny0 = Math.min(prev.y, next.y);
+  const nx1 = Math.max(prev.x + prev.w, next.x + next.w);
+  const ny1 = Math.max(prev.y + prev.h, next.y + next.h);
+  return { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 };
+}
+
+function copyRectRows(src: Uint8ClampedArray, canvasW: number, x0: number, y0: number, rw: number, rh: number): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rw * rh * 4);
+  const rowBytes = rw * 4;
+  for (let row = 0; row < rh; row += 1) {
+    const from = ((y0 + row) * canvasW + x0) * 4;
+    out.set(src.subarray(from, from + rowBytes), row * rowBytes);
+  }
+  return out;
+}
+
+function blendCanvasRect(
+  dst: Uint8ClampedArray,
+  src: Uint8ClampedArray,
+  canvasW: number,
+  x0: number,
+  y0: number,
+  rw: number,
+  rh: number,
+  opacity: number,
+): void {
+  if (clampLayerOpacity(opacity) <= 0) return;
+  blendPixelOverOpacity(dst, copyRectRows(src, canvasW, x0, y0, rw, rh), opacity);
+}
+
+function blendPlaneRect(
+  dst: Uint8ClampedArray,
+  plane: ImagePlane,
+  x0: number,
+  y0: number,
+  rw: number,
+  rh: number,
+  opacity: number,
+): void {
+  if (clampLayerOpacity(opacity) <= 0) return;
+  if (plane.width < 1 || plane.height < 1 || plane.pixels.length < plane.width * plane.height * 4) return;
+  const cropped = new Uint8ClampedArray(rw * rh * 4);
+  const yStart = Math.max(y0, plane.y);
+  const yEnd = Math.min(y0 + rh, plane.y + plane.height);
+  const xStart = Math.max(x0, plane.x);
+  const xEnd = Math.min(x0 + rw, plane.x + plane.width);
+  for (let cy = yStart; cy < yEnd; cy += 1) {
+    const sy = cy - plane.y;
+    const dy = cy - y0;
+    for (let cx = xStart; cx < xEnd; cx += 1) {
+      const sx = cx - plane.x;
+      const dx = cx - x0;
+      const from = (sy * plane.width + sx) * 4;
+      const to = (dy * rw + dx) * 4;
+      cropped[to] = plane.pixels[from] ?? 0;
+      cropped[to + 1] = plane.pixels[from + 1] ?? 0;
+      cropped[to + 2] = plane.pixels[from + 2] ?? 0;
+      cropped[to + 3] = plane.pixels[from + 3] ?? 0;
+    }
+  }
+  blendPixelOverOpacity(dst, cropped, opacity);
+}
+
+/**
+ * The same picture as `compositePixelLayers`, limited to one logical rectangle.
+ * A single opaque pixel layer is copied raw, including clear-cell RGB, matching `singleOpaquePixelBuffer`.
+ * Every other stack is blended with `blendPixelOverOpacity` onto an empty rectangle.
+ * Image planes are sampled only inside the rectangle. The layer buffers are not changed.
+ * Returns null when the rectangle misses the canvas.
+ */
+export function compositePixelRect(
+  layers: readonly {
+    id?: string;
+    visible: boolean;
+    pixels: Uint8ClampedArray;
+    opacity?: number;
+    kind?: PixelLayerKind;
+    x?: number;
+    y?: number;
+    imgW?: number;
+    imgH?: number;
+  }[],
+  width: number,
+  height: number,
+  rect: PixelDirtyRect,
+  active?: { id: string; pixels: Uint8ClampedArray } | null,
+  options?: { guides?: boolean },
+): (PixelDirtyRect & { pixels: Uint8ClampedArray }) | null {
+  const canvasW = Math.max(0, width);
+  const canvasH = Math.max(0, height);
+  const x0 = Math.max(0, Math.floor(rect.x));
+  const y0 = Math.max(0, Math.floor(rect.y));
+  const x1 = Math.min(canvasW, Math.ceil(rect.x + rect.w));
+  const y1 = Math.min(canvasH, Math.ceil(rect.y + rect.h));
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  if (rw < 1 || rh < 1) return null;
+  const guides = options?.guides !== false;
+  const direct = singleOpaquePixelBuffer(layers, canvasW, canvasH, active, guides);
+  if (direct) return { x: x0, y: y0, w: rw, h: rh, pixels: copyRectRows(direct, canvasW, x0, y0, rw, rh) };
+  const out = createPixels(rw, rh);
+  const need = canvasW * canvasH * 4;
+  for (let index = layers.length - 1; index >= 0; index -= 1) {
+    const layer = layers[index];
+    if (!layer?.visible) continue;
+    const image = layer.kind === "image";
+    if (image && !guides) continue;
+    if (clampLayerOpacity(layer.opacity ?? 100) <= 0) continue;
+    if (image) {
+      const planeW = layer.imgW ?? 0;
+      const planeH = layer.imgH ?? 0;
+      blendPlaneRect(out, { x: layer.x ?? 0, y: layer.y ?? 0, width: planeW, height: planeH, pixels: layer.pixels }, x0, y0, rw, rh, layer.opacity ?? 100);
+      continue;
+    }
+    const src = active && layer.id != null && layer.id === active.id ? active.pixels : layer.pixels;
+    if (src.length < need) continue;
+    blendCanvasRect(out, src, canvasW, x0, y0, rw, rh, layer.opacity ?? 100);
+  }
+  return { x: x0, y: y0, w: rw, h: rh, pixels: out };
 }
 
 /**
@@ -2682,6 +5519,35 @@ export function moveLayerIndex<T>(layers: readonly T[], from: number, gap: numbe
   const dest = from < gap ? gap - 1 : gap;
   next.splice(dest, 0, item);
   return next;
+}
+
+/**
+ * A new layer directly under the source. Front stays index 0.
+ * Pixels, the off-canvas rest, and markers are copied. The source row is not changed.
+ */
+export function duplicateLayerBelow<
+  T extends {
+    id: string;
+    pixels: Uint8ClampedArray;
+    rest?: { x: number; y: number; width: number; height: number; pixels: Uint8ClampedArray } | null;
+    picks?: readonly object[] | undefined;
+  },
+>(layers: readonly T[], sourceId: string, nextId: string): { layers: T[]; id: string } | null {
+  const index = layers.findIndex((layer) => layer.id === sourceId);
+  const source = layers[index];
+  if (!source || !nextId || layers.some((layer) => layer.id === nextId)) return null;
+  const copy = {
+    ...source,
+    id: nextId,
+    pixels: new Uint8ClampedArray(source.pixels),
+    png: "",
+    restPng: "",
+    rest: source.rest ? { ...source.rest, pixels: new Uint8ClampedArray(source.rest.pixels) } : (source.rest ?? null),
+    picks: source.picks ? source.picks.map((marker) => structuredClone(marker)) : source.picks,
+  } as T;
+  const next = layers.slice();
+  next.splice(index + 1, 0, copy);
+  return { layers: next, id: nextId };
 }
 
 /** Pixel art, or a reference image that is never part of a finished export. */

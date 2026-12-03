@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { strToU8, zipSync } from "fflate";
-import { createPixels, writePixel } from "./pixel-board.ts";
+import { createPixels, reducedCustomized, writePixel } from "./pixel-board.ts";
+import { createPickMarker } from "./dot-pick.ts";
 import {
   PIXEL_PROJECT_MAX_BYTES,
   PixelProjectError,
@@ -74,6 +75,21 @@ describe("pixel project file", () => {
     assert.equal(back.width, 2);
     assert.equal(back.active, 0);
     assert.equal(back.color, 12);
+    assert.equal(back.reduced ?? null, null);
+    assert.equal(back.reducedOn ?? false, false);
+    const colored = project({
+      reduced: {
+        count: 4,
+        slots: [{ r: 1, g: 2, b: 3 }, null, { r: 4, g: 5, b: 6 }, null],
+        generated: [{ r: 9, g: 0, b: 0 }, null, null, null],
+      },
+      reducedOn: true,
+    });
+    const saved = await decodePixelProject(await encodePixelProject(colored));
+    assert.equal(saved.reducedOn, true);
+    assert.deepEqual(saved.reduced?.slots, colored.reduced?.slots);
+    assert.deepEqual(saved.reduced?.generated, colored.reduced?.generated);
+    assert.equal(reducedCustomized(saved.reduced!), true);
     assert.equal(back.zoom, 4);
     assert.equal(back.panX, 3);
     assert.equal(back.panY, -2);
@@ -201,5 +217,64 @@ describe("pixel project file", () => {
     assert.equal(pixelProjectFileName("bad:name?.png"), "badname.pdxpixel");
     assert.equal(pixelProjectTabName("character.pdxpixel", []), "character");
     assert.equal(pixelProjectTabName("character.pdxpixel", ["character"]), "character（1）");
+  });
+
+  it("keeps layer ids, that layer's markers, and the canvas they were saved against", async () => {
+    const head = createPickMarker(3);
+    head.angle = Math.PI / 2;
+    head.span = 0.3;
+    head.cells = [{ x: 1, y: 0 }];
+    head.arrows = [{ id: 1, u: 0.25, v: 0.5, angle: 0, span: 0.3 }];
+    const body = createPickMarker(4);
+    body.cells = [{ x: 0, y: 1 }];
+    const pixels = createPixels(2, 2);
+    const doc = project({
+      picksBasis: { width: 2, height: 2 },
+      layers: [
+        {
+          id: "lay-head",
+          name: "頭",
+          visible: true,
+          opacity: 100,
+          kind: "pixel",
+          x: 0,
+          y: 0,
+          width: 2,
+          height: 2,
+          pixels,
+          rest: null,
+          picks: [head],
+        },
+        {
+          id: "lay-body",
+          name: "体",
+          visible: true,
+          opacity: 100,
+          kind: "pixel",
+          x: 0,
+          y: 0,
+          width: 2,
+          height: 2,
+          pixels: createPixels(2, 2),
+          rest: null,
+          picks: [body],
+        },
+      ],
+    });
+    const back = await decodePixelProject(await encodePixelProject(doc));
+    assert.equal(back.layers[0]?.id, "lay-head");
+    assert.equal(back.layers[1]?.id, "lay-body");
+    assert.deepEqual(back.picksBasis, { width: 2, height: 2 });
+    assert.deepEqual(back.layers[0]?.picks?.[0]?.cells, [{ x: 1, y: 0 }]);
+    assert.deepEqual(back.layers[1]?.picks?.[0]?.cells, [{ x: 0, y: 1 }]);
+    assert.equal(back.layers[0]?.picks?.[0]?.angle, Math.PI / 2);
+    assert.equal(back.layers[0]?.picks?.[0]?.span, 0.3);
+    assert.equal(back.layers[0]?.picks?.[0]?.arrows?.[0]?.u, 0.25);
+    head.cells[0]!.x = 9;
+    assert.equal(back.layers[0]?.picks?.[0]?.cells[0]?.x, 1);
+    const plain = await decodePixelProject(await encodePixelProject(project()));
+    assert.equal(plain.picksBasis, null);
+    assert.equal(plain.layers[0]?.id, undefined);
+    assert.equal(plain.layers[0]?.picks, undefined);
   });
 });

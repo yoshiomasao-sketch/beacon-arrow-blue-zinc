@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { desktopDropPoint, desktopDropsListening, fileNameFromPath, isDesktopShell, parseDesktopDropEvent, startDesktopFileDrops } from "./desktop-drop.ts";
+import { desktopDropPoint, desktopDropsListening, desktopJoin, fileNameFromPath, isDesktopShell, parseDesktopDropEvent, startDesktopFileDrops } from "./desktop-drop.ts";
 
 describe("desktop file drops", () => {
   it("is inactive in a normal browser page", async () => {
@@ -23,5 +23,8 @@ describe("desktop file drops", () => {
     assert.equal(fileNameFromPath("C:\\pics\\a.jpg"), "a.jpg");
     assert.equal(fileNameFromPath("/home/me/b.png"), "b.png");
     assert.equal(parseDesktopDropEvent({ payload: { paths: [] } }), null);
+    assert.equal(desktopJoin("C:\\pics", "キャンバス1_マーカー_2x.gif"), "C:\\pics\\キャンバス1_マーカー_2x.gif");
+    assert.equal(desktopJoin("/home/me/", "a.gif"), "/home/me/a.gif");
+    assert.equal(desktopJoin("/home/me", "nested/a.gif"), "/home/me/a.gif");
   });
 });

@@ -2,14 +2,14 @@ import { Check, Eye, EyeOff, Heart, Pencil, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { readInk, readPixels } from "@/lib/portfolio/db";
-import { primeOriginal } from "@/lib/portfolio/export-file";
+import { beginOwnFileDrag, cachedExternalUrl, cachedOriginal, endOwnFileDrag, hideNativeDragImage, holdOwnFileDrag, ownFileDragArming, ownFileDragLive, primeOriginal, rememberExternalUrl, writeOriginalDrag } from "@/lib/portfolio/export-file";
 import { type FlowBox } from "@/lib/portfolio/logic";
 import { integerPixelFit, isSmallPixelArt } from "@/lib/portfolio/sprite-sheet";
 import { SHOT_TIMEOUT_MS, shotAfterFailure, shotRetryDelay } from "@/lib/portfolio/shot-load";
 import { invalidateThumb, loadThumb, peekThumb, pinThumb } from "@/lib/portfolio/thumbs";
 import { TAG_DRAG, type ImageMeta, type Tag } from "@/lib/portfolio/types";
 import { currentTagDrag, eventIsTagDrag } from "@/lib/portfolio/tag-drag";
-import { setInkVisible, usePortfolio } from "@/lib/portfolio/store";
+import { setInkVisible, usePortfolio, type GalleryPlate } from "@/lib/portfolio/store";
 import { placeSpot } from "@/components/portfolio/spot-confirm";
 import { DotFilter } from "@/components/portfolio/dot-filter";
 import { activeDot, dotView } from "@/lib/portfolio/dot-filter";
@@ -22,6 +22,12 @@ const DRAG_SLOP = 6;
 
 function stylusPointer(type: string): boolean {
   return type === "pen" || type === "touch";
+}
+
+/** Original pixel size. A missing or invalid record shows nothing rather than a guess. */
+function shotPixelSize(width: number, height: number): string | null {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1) return null;
+  return `${width}×${height}`;
 }
 
 function hasBytes(bytes: Uint8Array, needle: number[]): boolean {
@@ -358,7 +364,7 @@ export function ImageCard({
   insertEdge: "before" | "after" | null;
   onOpen: (id: string, from?: ZoomRect) => void;
   onInk: (id: string) => void;
-  onDragStart: (id: string, event: PointerEvent) => void;
+  onDragStart: (id: string, event: { clientX: number; clientY: number; preventDefault: () => void; type?: string }) => void;
   flash: boolean;
   fading: boolean;
   origin?: string;
@@ -373,7 +379,7 @@ export function ImageCard({
   viewer?: boolean;
   gifMotion?: boolean;
   zoomSource?: boolean;
-  plate?: "clear" | "white" | "green";
+  plate?: GalleryPlate;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const contactRef = useRef<HTMLDivElement>(null);
@@ -711,6 +717,7 @@ export function ImageCard({
   }, []);
 
   const menu = hover || pinned;
+  const pixelSize = shotPixelSize(item.width, item.height);
   const fit = menuFit(box.w, box.h);
   const sourceW = gifSize?.w || item.width;
   const sourceH = gifSize?.h || item.height;
@@ -718,17 +725,56 @@ export function ImageCard({
   const pixelFit = pixelGif || pixelStill;
   const mediaStyle = pixelFit ? pixelFitStyle(box.w, box.h, sourceW, sourceH) : placedMedia(box.w, box.h, item.width, item.height);
 
-  const prepareExport = () => {
-    if (viewer) return;
-    void primeOriginal(item).catch(() => undefined);
+  const exportUrlRef = useRef<string | null>(null);
+  const exportHold = useRef(0);
+  const exportReleaseTimer = useRef(0);
+  const [exportSrc, setExportSrc] = useState<string | null>(null);
+
+  const releaseExport = () => {
+    if (exportHold.current) return;
+    const url = exportUrlRef.current;
+    exportUrlRef.current = null;
+    setExportSrc(null);
+    if (url) URL.revokeObjectURL(url);
   };
+
+  const armExport = (file: File) => {
+    if (exportUrlRef.current) return;
+    void rememberExternalUrl(file);
+    const url = URL.createObjectURL(file);
+    exportUrlRef.current = url;
+    setExportSrc(url);
+  };
+
+  const prepareExport = (urgent = false) => {
+    if (viewer || !item.mime.startsWith("image/")) return;
+    window.clearTimeout(exportReleaseTimer.current);
+    const cached = cachedOriginal(item.id);
+    if (cached) {
+      armExport(cached);
+      return;
+    }
+    void primeOriginal(item, urgent)
+      .then((file) => {
+        if (file) armExport(file);
+      })
+      .catch(() => undefined);
+  };
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(exportReleaseTimer.current);
+      releaseExport();
+    },
+    [],
+  );
 
   const onPointerDown = (event: ReactPointerEvent<HTMLLIElement>) => {
     if (event.button !== 0) return;
     // The phone list uses this gesture for scrolling and the side menus.
     // Reorder, the drag clone, and the return flight stay on the desktop layout.
     if (viewer) return;
-    prepareExport();
+    prepareExport(true);
     const startX = event.clientX;
     const startY = event.clientY;
     const pointerId = event.pointerId;
@@ -791,11 +837,42 @@ export function ImageCard({
     window.addEventListener("pointercancel", end, true);
   };
 
-  const onExportDragStart = (event: React.DragEvent<HTMLButtonElement>) => {
-    // The picture is not a native drag source. Chrome would otherwise steal
-    // the gesture before the pointer slop, and a cached file never started
-    // that drag because the image itself is not draggable.
-    event.preventDefault();
+  const onExportDragStart = (event: React.DragEvent<HTMLImageElement>) => {
+    // The drag source is this image, whose src is the stored original — not the
+    // reduced thumbnail. Chrome packages that bitmap for the other window.
+    const node = event.currentTarget;
+    const file = cachedOriginal(item.id);
+    const transfer = event.dataTransfer;
+    if (viewer || !item.mime.startsWith("image/") || !file || !transfer || !node.complete || node.naturalWidth < 1) {
+      event.preventDefault();
+      return;
+    }
+    try {
+      holdOwnFileDrag(() => {
+        writeOriginalDrag(transfer, item.id, file, cachedExternalUrl(file) ?? undefined);
+        hideNativeDragImage(transfer);
+        exportHold.current += 1;
+        suppressClick.current = true;
+        slopCleanup.current?.();
+        beginOwnFileDrag();
+        // Register the card session first so its dragend commits the in-app
+        // gesture before this listener drops the own-file flag.
+        onDragStart(item.id, event.nativeEvent);
+        const end = () => {
+          if (ownFileDragArming() || !ownFileDragLive()) return;
+          endOwnFileDrag();
+          exportHold.current = Math.max(0, exportHold.current - 1);
+          window.setTimeout(() => {
+            suppressClick.current = false;
+          }, 0);
+          window.removeEventListener("dragend", end);
+        };
+        window.addEventListener("dragend", end);
+      });
+    } catch {
+      event.preventDefault();
+      return;
+    }
   };
 
   const className = [
@@ -827,7 +904,7 @@ export function ImageCard({
       onPointerEnter={(event) => {
         if (event.currentTarget.closest(".is-shuffle-run")) return;
         if (event.pointerType === "mouse") setHover(true);
-        prepareExport();
+        prepareExport(false);
       }}
       onPointerMove={(event) => {
         if (event.currentTarget.closest(".is-shuffle-run")) return;
@@ -856,6 +933,10 @@ export function ImageCard({
       }}
       onPointerLeave={(event) => {
         if (event.pointerType === "mouse") setHover(false);
+        if (!dragging && !pointerOwned.current) {
+          window.clearTimeout(exportReleaseTimer.current);
+          exportReleaseTimer.current = window.setTimeout(releaseExport, 700);
+        }
         if (event.pointerType !== "mouse") return;
         if (dragging || pointerOwned.current) return;
         tiltLive.current = false;
@@ -898,7 +979,6 @@ export function ImageCard({
         draggable={false}
         aria-label={`${item.name}を拡大`}
         aria-expanded={viewer ? undefined : menu}
-        onDragStart={onExportDragStart}
         onClick={(event) => {
           if (suppressClick.current) {
             suppressClick.current = false;
@@ -931,6 +1011,9 @@ export function ImageCard({
           open();
         }}
       >
+        {exportSrc ? (
+          <img className="shot-export" src={exportSrc} alt="" draggable onDragStart={onExportDragStart} />
+        ) : null}
         <div ref={frameRef} className="shot-frame">
           <div className="shot-sensor">
           <div ref={contactRef} className={plate === "clear" ? "shot-contact" : `shot-contact is-plate-${plate}`}>
@@ -1081,6 +1164,7 @@ export function ImageCard({
           >
             <Trash2 aria-hidden="true" />
           </button>
+          {pixelSize ? <span className="shot-size">{pixelSize}</span> : null}
           {item.animated ? null : hasInk ? (
             <span className="shot-ink-pair">
               <button

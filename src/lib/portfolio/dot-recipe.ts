@@ -77,6 +77,8 @@ export type DotPatch = {
   blackLineOn?: boolean;
   alphaOn?: boolean;
   markers?: DotMarker[];
+  /** Manual logical width. Null clears it. Omitted leaves the saved value. */
+  logicCols?: number | null;
 };
 
 export type DotImage = {
@@ -481,6 +483,8 @@ export function mergeDot(existing: ImageDot | null | undefined, patch: DotPatch)
     colors: snapDotColors(patch.colors ?? existing?.colors ?? DOT_COLOR_DEFAULT),
     colorOn: patch.colorOn !== undefined ? patch.colorOn === true : view.colorOn,
   };
+  const manual = patch.logicCols === null ? undefined : typeof patch.logicCols === "number" ? patch.logicCols : existing?.logicCols;
+  if (typeof manual === "number" && Number.isInteger(manual) && manual >= 1) base.logicCols = manual;
   return attachRecipe(base, recipe);
 }
 
@@ -499,6 +503,8 @@ export function storedDotExtras(raw: unknown): Partial<ImageDot> | null {
   delete extra.cols;
   delete extra.colors;
   delete extra.colorOn;
+  const logicCols = (raw as { logicCols?: unknown }).logicCols;
+  if (typeof logicCols === "number" && Number.isInteger(logicCols) && logicCols >= 1) extra.logicCols = logicCols;
   return Object.keys(extra).length > 0 ? extra : null;
 }
 

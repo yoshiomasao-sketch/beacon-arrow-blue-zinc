@@ -4,8 +4,8 @@ import { withDeadline } from "@/lib/portfolio/load-deadline";
 import { clearActive, clearFailure, reportActive, reportFailure } from "@/lib/portfolio/load-report";
 
 /**
- * Small effect sounds stay decoded. Voice favorites do not use this cache.
- * Gain stays at 1. The voice slider does not change these.
+ * Small effect sounds stay decoded.
+ * Gain stays at 1.
  */
 
 const buffers = new Map<string, AudioBuffer>();
