@@ -7,13 +7,20 @@
   "overrides": {},
   "routes": [
     {
+      "handle": "filesystem"
+    },
+    {
+      "handle": "hit"
+    },
+    {
+      "src": "/assets/(.*)",
       "headers": {
         "cache-control": "public, max-age=31536000, immutable"
       },
-      "src": "/assets/(.*)"
+      "continue": true
     },
     {
-      "handle": "filesystem"
+      "handle": "rewrite"
     },
     {
       "src": "/(.*)",

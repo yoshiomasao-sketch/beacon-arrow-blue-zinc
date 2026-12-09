@@ -1,4 +1,4 @@
-import { Check, Eye, EyeOff, Heart, Pencil, Trash2 } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Heart, Palette, Pencil, Trash2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { readInk, readPixels } from "@/lib/portfolio/db";
@@ -11,6 +11,7 @@ import { TAG_DRAG, type ImageMeta, type Tag } from "@/lib/portfolio/types";
 import { currentTagDrag, eventIsTagDrag } from "@/lib/portfolio/tag-drag";
 import { setInkVisible, usePortfolio, type GalleryPlate } from "@/lib/portfolio/store";
 import { placeSpot } from "@/components/portfolio/spot-confirm";
+import { ShotActionTip } from "@/components/portfolio/hover-tip";
 import { DotFilter } from "@/components/portfolio/dot-filter";
 import { activeDot, dotView } from "@/lib/portfolio/dot-filter";
 import { dotRecipe, recipeIsPlain, recipeKey } from "@/lib/portfolio/dot-recipe";
@@ -347,14 +348,18 @@ export function ImageCard({
   selected,
   bulk,
   onToggleSelect,
+  onCopySelection,
   onFavorite,
   onDelete,
+  onSimilar,
   onAssignTag,
   onTagPrompt,
   viewer = false,
   gifMotion = true,
   zoomSource = false,
   plate = "clear",
+  likeness = null,
+  reference = false,
 }: {
   item: ImageMeta;
   box: FlowBox;
@@ -371,8 +376,10 @@ export function ImageCard({
   selected: boolean;
   bulk: boolean;
   onToggleSelect: (id: string) => void;
+  onCopySelection?: () => void;
   onFavorite: (id: string) => void;
   onDelete: (id: string) => void;
+  onSimilar?: (id: string) => void;
   onMemo: (id: string, memo: string) => void;
   onAssignTag: (id: string, tagId: string) => void;
   onTagPrompt: (imageId: string, tagId: string, rect: DOMRect) => void;
@@ -380,6 +387,8 @@ export function ImageCard({
   gifMotion?: boolean;
   zoomSource?: boolean;
   plate?: GalleryPlate;
+  likeness?: number | null;
+  reference?: boolean;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const contactRef = useRef<HTMLDivElement>(null);
@@ -717,6 +726,24 @@ export function ImageCard({
   }, []);
 
   const menu = hover || pinned;
+  const [shotTip, setShotTip] = useState<{ id: "select" | "sheet" | "favorite" | "similar" | "delete" | "memo"; rect: DOMRect } | null>(null);
+  useEffect(() => {
+    if (menu) return;
+    setShotTip(null);
+  }, [menu]);
+  const showShotTip = (id: "select" | "sheet" | "favorite" | "similar" | "delete" | "memo", event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === "touch") return;
+    setShotTip({ id, rect: event.currentTarget.getBoundingClientRect() });
+  };
+  const hideShotTip = () => setShotTip(null);
+  const shotTipText =
+    shotTip?.id === "select" ? (selected ? "選択解除" : "選択") :
+    shotTip?.id === "sheet" ? "選択画像を1枚の画像としてコピーする" :
+    shotTip?.id === "favorite" ? "お気に入り" :
+    shotTip?.id === "similar" ? "類似画像検索" :
+    shotTip?.id === "delete" ? "削除" :
+    shotTip?.id === "memo" ? "メモ書き込み" :
+    null;
   const pixelSize = shotPixelSize(item.width, item.height);
   const fit = menuFit(box.w, box.h);
   const sourceW = gifSize?.w || item.width;
@@ -1015,6 +1042,7 @@ export function ImageCard({
           <img className="shot-export" src={exportSrc} alt="" draggable onDragStart={onExportDragStart} />
         ) : null}
         <div ref={frameRef} className="shot-frame">
+          {reference ? <span className="color-match-badge">基準画像</span> : likeness != null ? <span className="color-match-badge">{`類似 ${Math.round(likeness * 100)}`}</span> : null}
           <div className="shot-sensor">
           <div ref={contactRef} className={plate === "clear" ? "shot-contact" : `shot-contact is-plate-${plate}`}>
           {origin ? <span className="shot-origin">{origin}</span> : null}
@@ -1117,6 +1145,7 @@ export function ImageCard({
       ) : null}
       {viewer ? null : (
       <div className="shot-menu" aria-hidden={!menu}>
+        {menu && shotTip && shotTipText ? <ShotActionTip text={shotTipText} anchor={shotTip.rect} /> : null}
         <ShotName name={item.name} active={menu} />
         <p className="shot-meta">
           {item.width} × {item.height}
@@ -1128,11 +1157,30 @@ export function ImageCard({
             className={selected ? "shot-icon is-selected" : "shot-icon"}
             aria-label={selected ? `${item.name}の選択を解除` : `${item.name}を選択`}
             aria-pressed={selected}
+            onPointerEnter={(event) => showShotTip("select", event)}
+            onPointerLeave={hideShotTip}
             onPointerDown={(event) => event.stopPropagation()}
             onClick={() => onToggleSelect(item.id)}
           >
             <Check aria-hidden="true" />
           </button>
+          {bulk && selected && onCopySelection ? (
+            <button
+              type="button"
+              className="shot-icon"
+              aria-label="選択画像を1枚の画像としてコピーする"
+              onPointerEnter={(event) => showShotTip("sheet", event)}
+              onPointerLeave={hideShotTip}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onCopySelection();
+              }}
+            >
+              <Copy aria-hidden="true" />
+            </button>
+          ) : null}
           <button
             type="button"
             className={item.favorite ? "shot-icon is-favorite" : "shot-icon"}
@@ -1144,16 +1192,36 @@ export function ImageCard({
                   : `${item.name}をお気に入りに追加`
             }
             aria-pressed={item.favorite}
+            onPointerEnter={(event) => showShotTip("favorite", event)}
+            onPointerLeave={hideShotTip}
             onPointerDown={(event) => event.stopPropagation()}
             onClick={() => onFavorite(item.id)}
           >
             <Heart aria-hidden="true" fill={item.favorite ? "currentColor" : "none"} />
           </button>
+          {onSimilar && item.mime.startsWith("image/") ? (
+            <button
+              type="button"
+              className="shot-icon"
+              aria-label={`${item.name}に似ている画像を探す`}
+              onPointerEnter={(event) => showShotTip("similar", event)}
+              onPointerLeave={hideShotTip}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onSimilar(item.id);
+              }}
+            >
+              <Palette aria-hidden="true" />
+            </button>
+          ) : null}
           <button
             ref={deleteTrigger}
             type="button"
             className="shot-icon"
             aria-label={bulk && selected ? "選択中の画像を削除" : `${item.name}を削除`}
+            onPointerEnter={(event) => showShotTip("delete", event)}
+            onPointerLeave={hideShotTip}
             onPointerDown={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation();
@@ -1171,6 +1239,8 @@ export function ImageCard({
                 type="button"
                 className="shot-icon shot-memo"
                 aria-label={`${item.name}のペン書き込み`}
+                onPointerEnter={(event) => showShotTip("memo", event)}
+                onPointerLeave={hideShotTip}
                 onPointerDown={(event) => event.stopPropagation()}
                 onClick={(event) => {
                   event.stopPropagation();
@@ -1198,6 +1268,8 @@ export function ImageCard({
               type="button"
               className="shot-icon shot-memo"
               aria-label={`${item.name}のペン書き込み`}
+              onPointerEnter={(event) => showShotTip("memo", event)}
+              onPointerLeave={hideShotTip}
               onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => {
                 event.stopPropagation();

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
+import { HoverTip } from "@/components/portfolio/hover-tip";
 import { readKvString, readPixels, writeKv } from "@/lib/portfolio/db";
 import { createEdgeScroller } from "@/lib/portfolio/drag-scroll";
 import { browserFramePainter } from "@/lib/portfolio/gif-frame-paint";
@@ -84,7 +85,7 @@ import { notify, addSpriteGif } from "@/lib/portfolio/store";
 import { OWN_FILE_DRAG, SHOT_DRAG } from "@/lib/portfolio/export-file";
 import { TAG_DRAG } from "@/lib/portfolio/types";
 
-type Transport = "stop" | "play" | "pause";
+type Transport = "stop" | "play";
 
 type SplitAsk = {
   width: number;
@@ -230,6 +231,55 @@ function paintSpriteCanvas(node: HTMLCanvasElement | null, pixels: Uint8ClampedA
   ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), width, height), 0, 0);
 }
 
+function SpriteRemovePop({ id, onCancel, onDelete }: { id: string; onCancel: () => void; onDelete: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [box, setBox] = useState<{ left: number; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const place = () => {
+      const anchor = document.querySelector(`[data-sprite-remove="${CSS.escape(id)}"]`);
+      const pop = ref.current;
+      if (!(anchor instanceof HTMLElement) || !pop) {
+        if (!anchor) onCancel();
+        return;
+      }
+      const rect = anchor.getBoundingClientRect();
+      const width = pop.offsetWidth;
+      const height = pop.offsetHeight;
+      let left = rect.right - width;
+      let top = rect.bottom + 4;
+      if (top + height > window.innerHeight - 8) top = rect.top - height - 4;
+      if (left < 8) left = 8;
+      if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - 8 - width);
+      if (top < 8) top = 8;
+      setBox((current) => (current?.left === left && current.top === top ? current : { left, top }));
+    };
+    place();
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+    };
+  }, [id, onCancel]);
+
+  return createPortal(
+    <div
+      ref={ref}
+      className="sprite-remove-pop"
+      role="group"
+      aria-label="フレームの削除確認"
+      style={{ left: box?.left ?? 0, top: box?.top ?? 0, visibility: box ? "visible" : "hidden" }}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <button type="button" className="is-delete" onClick={onDelete}>削除</button>
+      <button type="button" onClick={onCancel}>キャンセル</button>
+    </div>,
+    document.body,
+  );
+}
+
 export function SpriteBoard() {
   const [doc, setDoc] = useState<SpriteDoc>(emptySpriteDoc);
   const [ready, setReady] = useState(false);
@@ -244,6 +294,7 @@ export function SpriteBoard() {
   const [split, setSplit] = useState<SplitAsk | null>(null);
   const [shrink, setShrink] = useState<ShrinkAsk | null>(null);
   const [wipe, setWipe] = useState(false);
+  const [removeId, setRemoveId] = useState<string | null>(null);
   const [gifOver, setGifOver] = useState(false);
   const [previewLarge, setPreviewLarge] = useState(false);
   const [onion, setOnion] = useState<OnionSkin>(emptyOnionSkin);
@@ -1310,6 +1361,41 @@ export function SpriteBoard() {
   };
 
   useEffect(() => {
+    const editingText = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return false;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+      if (target instanceof HTMLElement && target.isContentEditable) return true;
+      return Boolean(target.closest("input, textarea, select, [contenteditable='true'], [role='textbox']"));
+    };
+    const stepFrame = (delta: number) => {
+      const frames = docRef.current.frames;
+      if (frames.length === 0) return;
+      if (transportRef.current === "play") {
+        transportRef.current = "stop";
+        playRef.current = { cursor: 0, acc: 0, loops: 0 };
+        setTransport("stop");
+      }
+      const count = frames.length;
+      const current = ((shownRef.current % count) + count) % count;
+      const next = (current + delta + count) % count;
+      reveal(next);
+      const id = frames[next]?.id;
+      if (!id) return;
+      setSelected([id]);
+      setAnchorId(id);
+      const node = document.querySelector(`[data-sprite-id="${CSS.escape(id)}"]`);
+      if (node instanceof HTMLElement) node.scrollIntoView({ block: "nearest", inline: "nearest" });
+    };
+    const onArrow = (event: KeyboardEvent) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (editingText(event.target)) return;
+      if (document.querySelector("[aria-modal='true']")) return;
+      if (docRef.current.frames.length === 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      stepFrame(event.key === "ArrowRight" ? 1 : -1);
+    };
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       const target = event.target;
@@ -1327,9 +1413,48 @@ export function SpriteBoard() {
         redoFrames();
       }
     };
+    const blockModeSpace = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement)) return;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable) return;
+      const label = target.textContent?.replace(/\s+/g, "") ?? "";
+      if (label !== "キャンバス" && label !== "ピクセル" && label !== "スプライト") return;
+      event.preventDefault();
+    };
+    window.addEventListener("keydown", onArrow, true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", blockModeSpace, true);
+    window.addEventListener("keyup", blockModeSpace, true);
+    return () => {
+      window.removeEventListener("keydown", onArrow, true);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", blockModeSpace, true);
+      window.removeEventListener("keyup", blockModeSpace, true);
+    };
   }, []);
+
+  useEffect(() => {
+    if (!removeId) return;
+    if (!docRef.current.frames.some((frame) => frame.id === removeId)) {
+      setRemoveId(null);
+      return;
+    }
+    const dismiss = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest(".sprite-remove-pop") || target.closest("[data-sprite-remove]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setRemoveId(null);
+    };
+    window.addEventListener("pointerdown", dismiss, true);
+    window.addEventListener("click", dismiss, true);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss, true);
+      window.removeEventListener("click", dismiss, true);
+    };
+  }, [removeId]);
 
   useEffect(() => {
     const node = stageRef.current;
@@ -1371,7 +1496,7 @@ export function SpriteBoard() {
     [largeBox.h, largeBox.w, previewCell.height, previewCell.width],
   );
   const sideFit = useMemo(
-    () => integerPixelFit(256, 256, previewCell.width, previewCell.height),
+    () => integerPixelFit(192, 192, previewCell.width, previewCell.height),
     [previewCell.height, previewCell.width],
   );
 
@@ -1514,6 +1639,7 @@ export function SpriteBoard() {
                 }}
               >
                 <span className="sprite-checker">
+                  <HoverTip text="複製を追加">
                   <button
                     type="button"
                     className="sprite-copy"
@@ -1529,6 +1655,8 @@ export function SpriteBoard() {
                       <path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" />
                     </svg>
                   </button>
+                  </HoverTip>
+                  <HoverTip text="非表示">
                   <button
                     type="button"
                     className={frame.hidden ? "sprite-eye is-off" : "sprite-eye"}
@@ -1551,19 +1679,23 @@ export function SpriteBoard() {
                       )}
                     </svg>
                   </button>
+                  </HoverTip>
+                  <HoverTip text="削除">
                   <button
                     type="button"
                     className="sprite-remove"
                     aria-label={`${index + 1}番のフレームを削除`}
+                    data-sprite-remove={frame.id}
                     disabled={doc.frames.length <= 1}
                     onPointerDown={(event) => event.stopPropagation()}
                     onClick={(event) => {
                       event.stopPropagation();
-                      dropFrames([frame.id]);
+                      setRemoveId(frame.id);
                     }}
                   >
                     ×
                   </button>
+                  </HoverTip>
                   <FrameThumb frame={frame} zoom={doc.zoom} />
                 </span>
                 <span className="sprite-index">
@@ -1675,6 +1807,7 @@ export function SpriteBoard() {
           ) : null}
         </div>
         <aside className="sprite-side">
+          <div className="sprite-preview-panel">
           <div
             className={`sprite-preview is-checker${pivotMode ? " is-pivot" : ""}`}
             role={pivotMode ? "application" : "button"}
@@ -1743,7 +1876,6 @@ export function SpriteBoard() {
             >
               再生
             </button>
-            <button type="button" onClick={() => { transportRef.current = "pause"; setTransport("pause"); }} disabled={transport !== "play"}>一時停止</button>
             <button
               type="button"
               onClick={() => {
@@ -1771,6 +1903,8 @@ export function SpriteBoard() {
               最初から
             </button>
           </div>
+          </div>
+          <div className="sprite-side-rest">
           <label className="sprite-field">
             再生方式
             <select aria-label="再生方式" value={doc.order} onChange={(event) => patch({ order: event.target.value as SpriteOrder })}>
@@ -2289,6 +2423,7 @@ export function SpriteBoard() {
               全削除
             </button>
           </div>
+          </div>
         </aside>
       </div>
       <div className="sprite-dock">
@@ -2415,6 +2550,19 @@ export function SpriteBoard() {
             </div>,
             document.body,
           )
+        : null}
+      {removeId
+        ? (
+          <SpriteRemovePop
+            id={removeId}
+            onCancel={() => setRemoveId(null)}
+            onDelete={() => {
+              const id = removeId;
+              setRemoveId(null);
+              dropFrames([id]);
+            }}
+          />
+        )
         : null}
       {wipe
         ? createPortal(

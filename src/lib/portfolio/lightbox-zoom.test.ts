@@ -34,6 +34,7 @@ import {
   infoSheetStep,
   incomingX,
   incomingSlideVisible,
+  neighborDisplayEdge,
   parkedX,
   releaseSwipe,
   rubberOffset,
@@ -587,6 +588,13 @@ describe("lightbox zoom", () => {
     assert.equal(scrimForDrag(400, 800), 0.5);
     assert.equal(scrimForDrag(800, 800), 0);
     assert.equal(scrimForDrag(900, 800), 0);
+
+    const landscape = neighborDisplayEdge(4000, 3000, 390, 766, 3);
+    assert.ok(landscape >= 1000);
+    assert.ok(landscape < 1600);
+    assert.equal(neighborDisplayEdge(4000, 3000, 390, 766, 3), neighborDisplayEdge(4000, 3000, 390, 766, 4));
+    assert.ok(neighborDisplayEdge(3000, 4000, 390, 766, 3) > landscape);
+    assert.equal(neighborDisplayEdge(0, 0, 390, 766, 2), Math.ceil(766 * 2));
 
     assert.equal(scrimForPinch(true, 1), 1);
     assert.equal(scrimForPinch(true, 1 - ZOOM_EPSILON / 2), 1);

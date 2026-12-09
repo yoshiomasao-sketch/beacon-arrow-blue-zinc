@@ -1,5 +1,6 @@
 {
   "VITE_AUTH_ENABLED": "false",
+  "VITE_DROPBOX_APP_KEY": "3f44xqqdot99f4u",
   "deploy": {
     "database": false
   }

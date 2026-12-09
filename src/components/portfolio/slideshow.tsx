@@ -9,25 +9,31 @@ import { dotRecipe, recipeKey, type DotRecipe } from "@/lib/portfolio/dot-recipe
 import { flowRowOrders, type FlowRows } from "@/lib/portfolio/flow-saver";
 import {
   advanceDeck,
+  clampPickCount,
   clampSlideSeconds,
+  layoutRandomPick,
+  pickImagePlacement,
+  pickRandomIndexes,
   slideshowCandidates,
   startDeck,
+  type PickCount,
+  type PickFrame,
   type SlideshowCursor,
   type SlideshowOrder,
 } from "@/lib/portfolio/slideshow";
+import { isSmallPixelArt } from "@/lib/portfolio/sprite-sheet";
 import { dockedSlideshowKeyAction, type DockedKeyPlace } from "@/lib/portfolio/canvas-shell";
 import { notify } from "@/lib/portfolio/store";
 import type { ImageMeta } from "@/lib/portfolio/types";
 
 const EMPTY_NOTE = "表示中の画像がないため、スライドショーを開始できません。";
 
-type SlideshowMode = "slides" | FlowRows;
+type SlideshowMode = "slides" | "pick" | "flow";
 
 const VIEW_MODES: { id: SlideshowMode; label: string }[] = [
   { id: "slides", label: "通常のスライドショー" },
-  { id: 1, label: "連続流動型（1段）" },
-  { id: 2, label: "連続流動型（2段）" },
-  { id: 3, label: "連続流動型（3段）" },
+  { id: "pick", label: "ランダムピック" },
+  { id: "flow", label: "連続流動型" },
 ];
 
 type SlidePlay = {
@@ -44,6 +50,12 @@ type FlowPlay = {
   items: ImageMeta[];
   rows: FlowRows;
   orders: number[][];
+};
+
+type PickPlay = {
+  kind: "pick";
+  pool: ImageMeta[];
+  count: PickCount;
 };
 
 export function Slideshow({
@@ -68,7 +80,9 @@ export function Slideshow({
   const [seconds, setSeconds] = useState(5);
   const [showClock, setShowClock] = useState(false);
   const [zoom, setZoom] = useState(true);
-  const [play, setPlay] = useState<SlidePlay | FlowPlay | null>(null);
+  const [pickCount, setPickCount] = useState<PickCount>(3);
+  const [flowRows, setFlowRows] = useState<FlowRows>(3);
+  const [play, setPlay] = useState<SlidePlay | FlowPlay | PickPlay | null>(null);
 
   useEffect(() => {
     if (open) return;
@@ -78,6 +92,8 @@ export function Slideshow({
     setSeconds(5);
     setShowClock(false);
     setZoom(true);
+    setPickCount(3);
+    setFlowRows(3);
   }, [open]);
 
   if (!open || typeof document === "undefined") return null;
@@ -89,6 +105,14 @@ export function Slideshow({
       return createPortal(
         <SlideshowFrame docked={dock} mode={`flow-${play.rows}`} onClose={() => onOpenChange(false)}>
           <FlowSaver items={play.items} rows={play.rows} orders={play.orders} />
+        </SlideshowFrame>,
+        host,
+      );
+    }
+    if (play.kind === "pick") {
+      return createPortal(
+        <SlideshowFrame docked={dock} mode="pick" closeOnClick={false} onClose={() => onOpenChange(false)}>
+          <RandomPick pool={play.pool} count={play.count} onClose={() => onOpenChange(false)} />
         </SlideshowFrame>,
         host,
       );
@@ -119,8 +143,13 @@ export function Slideshow({
       setPlay({ kind: "slides", items: list, order, seconds: clampSlideSeconds(seconds), showClock, zoom });
       return;
     }
+    if (mode === "pick") {
+      onPlay?.();
+      setPlay({ kind: "pick", pool: list, count: pickCount });
+      return;
+    }
     onPlay?.();
-    setPlay({ kind: "flow", items: list, rows: mode, orders: flowRowOrders(list.length, mode) });
+    setPlay({ kind: "flow", items: list, rows: flowRows, orders: flowRowOrders(list.length, flowRows) });
   };
 
   return createPortal(
@@ -131,11 +160,15 @@ export function Slideshow({
       seconds={seconds}
       showClock={showClock}
       zoom={zoom}
+      pickCount={pickCount}
+      flowRows={flowRows}
       onOrder={setOrder}
       onMode={setMode}
       onSeconds={setSeconds}
       onShowClock={setShowClock}
       onZoom={setZoom}
+      onPickCount={setPickCount}
+      onFlowRows={setFlowRows}
       onClose={() => onOpenChange(false)}
       onStart={start}
     />,
@@ -150,11 +183,15 @@ function SlideshowSetup({
   seconds,
   showClock,
   zoom,
+  pickCount,
+  flowRows,
   onOrder,
   onMode,
   onSeconds,
   onShowClock,
   onZoom,
+  onPickCount,
+  onFlowRows,
   onClose,
   onStart,
 }: {
@@ -164,11 +201,15 @@ function SlideshowSetup({
   seconds: number;
   showClock: boolean;
   zoom: boolean;
+  pickCount: PickCount;
+  flowRows: FlowRows;
   onOrder: (order: SlideshowOrder) => void;
   onMode: (mode: SlideshowMode) => void;
   onSeconds: (seconds: number) => void;
   onShowClock: (shown: boolean) => void;
   onZoom: (zoom: boolean) => void;
+  onPickCount: (count: PickCount) => void;
+  onFlowRows: (rows: FlowRows) => void;
   onClose: () => void;
   onStart: () => void;
 }) {
@@ -247,6 +288,32 @@ function SlideshowSetup({
             ))}
           </div>
         </div>
+        {mode === "pick" ? (
+          <label className="text-sm">
+            ピックする枚数
+            <select aria-label="ピックする枚数" value={pickCount} onChange={(event) => onPickCount(clampPickCount(Number(event.target.value)))}>
+              {[1, 2, 3, 4, 5].map((count) => (
+                <option key={count} value={count}>
+                  {count}枚
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        {mode === "flow" ? (
+          <label className="text-sm">
+            段数
+            <select
+              aria-label="連続流動型の段数"
+              value={flowRows}
+              onChange={(event) => onFlowRows(event.target.value === "1" ? 1 : event.target.value === "2" ? 2 : 3)}
+            >
+              <option value={1}>1段</option>
+              <option value={2}>2段</option>
+              <option value={3}>3段</option>
+            </select>
+          </label>
+        ) : null}
         {mode === "slides" ? (
           <>
         <div>
@@ -333,11 +400,13 @@ function SlideshowFrame({
   docked,
   mode,
   onClose,
+  closeOnClick = true,
   children,
 }: {
   docked: boolean;
   mode: string;
   onClose: () => void;
+  closeOnClick?: boolean;
   children: ReactNode;
 }) {
   const onCloseRef = useRef(onClose);
@@ -381,6 +450,7 @@ function SlideshowFrame({
       aria-label="スライドショーを終了"
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => {
+        if (!closeOnClick) return;
         event.preventDefault();
         event.stopPropagation();
         onClose();
@@ -559,4 +629,292 @@ function decodeImage(url: string): Promise<void> {
   image.src = url;
   if (typeof image.decode === "function") return image.decode().catch(() => ready);
   return ready;
+}
+
+function samplePick(pool: readonly ImageMeta[], count: PickCount): ImageMeta[] {
+  return pickRandomIndexes(pool.length, count).flatMap((index) => {
+    const item = pool[index];
+    return item ? [item] : [];
+  });
+}
+
+function RandomPick({ pool, count: startCount, onClose }: { pool: ImageMeta[]; count: PickCount; onClose: () => void }) {
+  const areaRef = useRef<HTMLDivElement>(null);
+  const bitmapsRef = useRef<ImageBitmap[]>([]);
+  const crispRef = useRef<boolean[]>([]);
+  const framesRef = useRef<PickFrame[]>([]);
+  const copying = useRef(false);
+  const onCloseRef = useRef(onClose);
+  const countRef = useRef<HTMLDivElement>(null);
+  onCloseRef.current = onClose;
+  const [box, setBox] = useState({ width: 0, height: 0 });
+  const [photos, setPhotos] = useState<{ url: string; aspect: number; width: number; height: number; pixel: boolean }[]>([]);
+  const [ready, setReady] = useState(false);
+  const [count, setCount] = useState<PickCount>(startCount);
+  const [shown, setShown] = useState<ImageMeta[]>(() => samplePick(pool, startCount));
+  const [countOpen, setCountOpen] = useState(false);
+
+  useLayoutEffect(() => {
+    const node = areaRef.current;
+    if (!node) return;
+    const measure = () => {
+      const rect = node.getBoundingClientRect();
+      setBox((current) => (current.width === rect.width && current.height === rect.height ? current : { width: rect.width, height: rect.height }));
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!countOpen) return;
+    const close = (event: PointerEvent) => {
+      const node = countRef.current;
+      if (node && event.target instanceof Node && node.contains(event.target)) return;
+      setCountOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [countOpen]);
+
+  useEffect(() => {
+    let alive = true;
+    const urls: string[] = [];
+    const bitmaps: ImageBitmap[] = [];
+    const crisp: boolean[] = [];
+    const release = () => {
+      for (const bitmap of bitmaps) bitmap.close();
+      bitmaps.length = 0;
+      crisp.length = 0;
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.length = 0;
+      bitmapsRef.current = [];
+      crispRef.current = [];
+    };
+    setReady(false);
+    void (async () => {
+      const loaded: { url: string; aspect: number; width: number; height: number; pixel: boolean }[] = [];
+      for (const item of shown) {
+        const blob = await readPixels(item.id, "original");
+        if (!alive) return;
+        if (!blob) continue;
+        let bitmap: ImageBitmap;
+        try {
+          bitmap = await createImageBitmap(blob);
+        } catch {
+          continue;
+        }
+        if (!alive) {
+          bitmap.close();
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        urls.push(url);
+        bitmaps.push(bitmap);
+        const pixel = isSmallPixelArt(bitmap.width, bitmap.height);
+        crisp.push(pixel);
+        const aspect = bitmap.width > 0 && bitmap.height > 0 ? bitmap.width / bitmap.height : 1;
+        loaded.push({ url, aspect, width: bitmap.width, height: bitmap.height, pixel });
+        await decodeImage(url).catch(() => undefined);
+        if (!alive) return;
+      }
+      if (!alive) return;
+      bitmapsRef.current = bitmaps;
+      crispRef.current = crisp;
+      if (loaded.length === 0) {
+        notify("画像を表示できませんでした。");
+        onCloseRef.current();
+        return;
+      }
+      setPhotos(loaded);
+      setReady(true);
+    })();
+    return () => {
+      alive = false;
+      release();
+    };
+  }, [shown]);
+
+  const frames = layoutRandomPick(
+    photos.map((photo) => photo.aspect),
+    box,
+    4,
+  );
+  framesRef.current = frames;
+
+  const copyStrip = () => {
+    if (copying.current) return;
+    const clip = navigator.clipboard;
+    if (!clip || typeof clip.write !== "function" || typeof ClipboardItem === "undefined") {
+      notify("この環境では画像をクリップボードにコピーできません。");
+      return;
+    }
+    const bitmaps = bitmapsRef.current;
+    const current = framesRef.current;
+    if (!ready || bitmaps.length === 0 || current.length !== bitmaps.length) {
+      notify("画像の読み込みが終わるまでコピーできません。");
+      return;
+    }
+    copying.current = true;
+    const pending = renderPickPng(bitmaps, current, crispRef.current);
+    void clip
+      .write([new ClipboardItem({ "image/png": pending as unknown as Blob })])
+      .then(() => notify("ランダムピックをコピーしました。"))
+      .catch(() => notify("クリップボードへのコピーに失敗しました。"))
+      .finally(() => {
+        copying.current = false;
+      });
+  };
+
+  const retry = () => {
+    const next = samplePick(pool, count);
+    if (next.length === 0) {
+      notify(EMPTY_NOTE);
+      return;
+    }
+    setCountOpen(false);
+    setReady(false);
+    setPhotos([]);
+    setShown(next);
+  };
+
+  return (
+    <div className="random-pick">
+      <div
+        ref={areaRef}
+        className="random-pick-view"
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) return;
+          onClose();
+        }}
+      >
+        {photos.map((photo, index) => {
+          const frame = frames[index];
+          if (!frame) return null;
+          const placed = pickImagePlacement(frame, photo.width, photo.height, photo.pixel);
+          return (
+            <button
+              key={photo.url}
+              type="button"
+              className="random-pick-photo"
+              style={{ left: frame.x, top: frame.y, width: frame.width, height: frame.height }}
+              aria-label="ランダムピックを終了"
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onClose();
+              }}
+            >
+              <img
+                src={photo.url}
+                alt=""
+                draggable={false}
+                className={photo.pixel ? "is-pixel" : undefined}
+                style={photo.pixel ? { left: placed.x, top: placed.y, width: placed.width, height: placed.height } : undefined}
+              />
+            </button>
+          );
+        })}
+      </div>
+      <div
+        className="random-pick-bar"
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <button type="button" disabled={!ready} onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          copyStrip();
+        }}>
+          コピー
+        </button>
+        <div className="random-pick-split" ref={countRef}>
+          <button type="button" onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            retry();
+          }}>
+            リトライ
+          </button>
+          <div className="random-pick-count">
+            <button
+              type="button"
+              aria-label="抽選枚数"
+              aria-haspopup="listbox"
+              aria-expanded={countOpen}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setCountOpen((open) => !open);
+              }}
+            >
+              {count}枚
+            </button>
+            {countOpen ? (
+              <div className="random-pick-count-menu" role="listbox" aria-label="抽選枚数">
+                {([1, 2, 3, 4, 5] as const).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="option"
+                    aria-selected={value === count}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setCount(value);
+                      setCountOpen(false);
+                    }}
+                  >
+                    {value}枚
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+        <button type="button" onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }}>
+          終了
+        </button>
+      </div>
+    </div>
+  );
+}
+
+async function renderPickPng(bitmaps: readonly ImageBitmap[], frames: readonly PickFrame[], crisp: readonly boolean[]): Promise<Blob> {
+  const minX = Math.min(...frames.map((frame) => frame.x));
+  const minY = Math.min(...frames.map((frame) => frame.y));
+  const maxX = Math.max(...frames.map((frame) => frame.x + frame.width));
+  const maxY = Math.max(...frames.map((frame) => frame.y + frame.height));
+  const span = Math.max(1, maxX - minX, maxY - minY);
+  const scale = Math.min(3, 4096 / span);
+  const width = Math.max(1, Math.round((maxX - minX) * scale));
+  const height = Math.max(1, Math.round((maxY - minY) * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d", { alpha: true });
+  if (!context) throw new Error("canvas");
+  context.clearRect(0, 0, width, height);
+  bitmaps.forEach((bitmap, index) => {
+    const frame = frames[index];
+    if (!frame) return;
+    const pixel = crisp[index] === true;
+    const placed = pickImagePlacement(frame, bitmap.width, bitmap.height, pixel);
+    context.imageSmoothingEnabled = !pixel;
+    context.drawImage(
+      bitmap,
+      (frame.x - minX + placed.x) * scale,
+      (frame.y - minY + placed.y) * scale,
+      placed.width * scale,
+      placed.height * scale,
+    );
+  });
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob((next) => resolve(next), "image/png"));
+  if (!blob) throw new Error("png");
+  return blob;
 }

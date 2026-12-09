@@ -7,6 +7,7 @@ import {
   clipCanvasToSelection,
   cloneSelection,
   extractSelection,
+  lassoRings,
   lassoSelection,
   moveSelection,
   pointInSelection,
@@ -19,6 +20,7 @@ import {
   type InkSelection,
 } from "@/lib/portfolio/ink-select";
 import { pointerAngle, pointerDistance, rotatedDegrees } from "@/lib/portfolio/canvas";
+import { clipSegment, pointOnSheet, shapeMeetsSheet, sheetLassoSelection, sheetRectSelection } from "@/lib/portfolio/ink-clip";
 import { noteInkPresence } from "@/lib/portfolio/store";
 
 function canvasBlank(canvas: HTMLCanvasElement): boolean {
@@ -69,6 +71,34 @@ function canvasPoint(clientX: number, clientY: number, canvas: HTMLCanvasElement
   };
 }
 
+function clientInside(rect: DOMRect, x: number, y: number): boolean {
+  return x >= rect.left && y >= rect.top && x <= rect.right && y <= rect.bottom;
+}
+
+/** Inside samples only, split wherever the pointer left the sheet. Outside samples are dropped, not clamped. */
+function sampleRuns(event: PointerEvent, canvas: HTMLCanvasElement, rect: DOMRect): { x: number; y: number }[][] {
+  const runs: { x: number; y: number }[][] = [];
+  let run: { x: number; y: number }[] = [];
+  for (const sample of coalescedSamples(event)) {
+    if (!clientInside(rect, sample.clientX, sample.clientY)) {
+      if (run.length > 0) {
+        runs.push(run);
+        run = [];
+      }
+      continue;
+    }
+    run.push(canvasPoint(sample.clientX, sample.clientY, canvas, rect));
+  }
+  if (run.length > 0) runs.push(run);
+  return runs;
+}
+
+function eventEndsInside(event: PointerEvent, rect: DOMRect): boolean {
+  const samples = coalescedSamples(event);
+  const last = samples[samples.length - 1] ?? event;
+  return clientInside(rect, last.clientX, last.clientY);
+}
+
 function eventPoints(event: PointerEvent, canvas: HTMLCanvasElement, rect: DOMRect): { x: number; y: number }[] {
   return coalescedSamples(event).map((sample) => canvasPoint(sample.clientX, sample.clientY, canvas, rect));
 }
@@ -104,6 +134,16 @@ function paintSnapshot(target: HTMLCanvasElement, snap: HTMLCanvasElement): void
   ctx.globalAlpha = 1;
   ctx.clearRect(0, 0, target.width, target.height);
   ctx.drawImage(snap, 0, 0, target.width, target.height);
+}
+
+function paintShifted(target: HTMLCanvasElement, snap: HTMLCanvasElement, dx: number, dy: number): void {
+  const ctx = drawingContext(target);
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
+  ctx.clearRect(0, 0, target.width, target.height);
+  ctx.drawImage(snap, dx, dy);
 }
 
 function toPng(canvas: HTMLCanvasElement): Promise<Blob | null> {
@@ -161,10 +201,99 @@ export type CanvasInkApi = {
   composite: () => HTMLCanvasElement | null;
 };
 
-type DrawTool = "pen" | "erase" | "rect" | "lasso";
+type DrawTool = "pen" | "erase" | "line" | "frame" | "oval" | "rect" | "lasso" | "move" | "hand";
+type ShapeKind = "line" | "frame" | "oval";
+
+function isShapeKind(tool: DrawTool): tool is ShapeKind {
+  return tool === "line" || tool === "frame" || tool === "oval";
+}
+
+function pointInPlacement(
+  px: number,
+  py: number,
+  item: { x: number; y: number; width: number; height: number; rotation: number },
+): boolean {
+  const rad = (item.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = px - item.x;
+  const dy = py - item.y;
+  const lx = dx * cos + dy * sin;
+  const ly = -dx * sin + dy * cos;
+  return Math.abs(lx) <= item.width / 2 + 0.01 && Math.abs(ly) <= item.height / 2 + 0.01;
+}
+
+function placementInSelection(
+  item: { x: number; y: number; width: number; height: number; rotation: number },
+  selection: InkSelection,
+): boolean {
+  if (pointInSelection(selection, item.x, item.y)) return true;
+  const hw = item.width / 2;
+  const hh = item.height / 2;
+  const rad = (item.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corners: [number, number][] = [
+    [-hw, -hh],
+    [hw, -hh],
+    [-hw, hh],
+    [hw, hh],
+  ];
+  for (const [lx, ly] of corners) {
+    if (pointInSelection(selection, item.x + lx * cos - ly * sin, item.y + lx * sin + ly * cos)) return true;
+  }
+  if (selection.kind === "rect") {
+    const samples: [number, number][] = [
+      [selection.x, selection.y],
+      [selection.x + selection.w, selection.y],
+      [selection.x, selection.y + selection.h],
+      [selection.x + selection.w, selection.y + selection.h],
+      [selection.x + selection.w / 2, selection.y + selection.h / 2],
+    ];
+    if (samples.some(([x, y]) => pointInPlacement(x, y, item))) return true;
+    if (Math.abs(rad) >= 0.001) return false;
+    const left = item.x - hw;
+    const top = item.y - hh;
+    const ix = Math.max(selection.x, left);
+    const iy = Math.max(selection.y, top);
+    const ax = Math.min(selection.x + selection.w, item.x + hw);
+    const ay = Math.min(selection.y + selection.h, item.y + hh);
+    return ax - ix > 0.5 && ay - iy > 0.5;
+  }
+  return selection.points.some((point) => pointInPlacement(point.x, point.y, item));
+}
+
+/** Outline only. A flat ellipse falls back to the same round stroke as a line. */
+function strokeFigure(ctx: CanvasRenderingContext2D, kind: ShapeKind, x0: number, y0: number, x1: number, y1: number, width: number, stroke: string): void {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = width;
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.strokeStyle = stroke;
+  ctx.beginPath();
+  const rx = Math.abs(x1 - x0) / 2;
+  const ry = Math.abs(y1 - y0) / 2;
+  if (kind === "line" || (kind === "oval" && (rx < 0.01 || ry < 0.01))) {
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+  } else if (kind === "frame") {
+    ctx.rect(Math.min(x0, x1), Math.min(y0, y1), Math.abs(x1 - x0), Math.abs(y1 - y0));
+  } else {
+    ctx.ellipse((x0 + x1) / 2, (y0 + y1) / 2, rx, ry, 0, 0, Math.PI * 2);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
 
 function shapeNode(shape: InkSelection, className: string, stroke: number) {
   if (shape.kind === "rect") return <rect className={className} x={shape.x} y={shape.y} width={shape.w} height={shape.h} strokeWidth={stroke} fillRule="evenodd" />;
+  if (shape.cuts?.length) {
+    return lassoRings(shape).map((ring, index) => (
+      <polygon key={index} className={className} points={ring.map((point) => `${point.x},${point.y}`).join(" ")} strokeWidth={stroke} fillRule="evenodd" />
+    ));
+  }
   return <polygon className={className} points={shape.points.map((point) => `${point.x},${point.y}`).join(" ")} strokeWidth={stroke} fillRule="evenodd" />;
 }
 
@@ -192,8 +321,48 @@ function ScaleGlyph() {
   );
 }
 
+function CanvasToolIcon({ kind }: { kind: "image" | "pen" | "erase" | "line" | "frame" | "oval" | "rect" | "lasso" | "move" | "hand" }) {
+  return (
+    <svg className="canvas-rail-icon" viewBox="0 0 24 24" aria-hidden="true">
+      {kind === "image" ? <path d="M4 6.5h16v11H4zM4 15.5l4.2-4.2 3.1 3.1 2.2-2.2L20 16" /> : null}
+      {kind === "pen" ? <path d="M13.2 5.2 18.8 10.8 8.2 21.4 3 22.2 3.8 17zM12.2 6.2l5.6 5.6" /> : null}
+      {kind === "erase" ? <path d="M4.5 14.5 13.2 5.8a2 2 0 0 1 2.8 0l2.2 2.2a2 2 0 0 1 0 2.8L9.5 19.5H4.5zM8.2 19.5h11.3" /> : null}
+      {kind === "line" ? <path d="M5 18.5 19 5.5" /> : null}
+      {kind === "frame" ? <path d="M5.5 6.5h13v11h-13z" /> : null}
+      {kind === "oval" ? <ellipse cx="12" cy="12" rx="7.2" ry="5.2" /> : null}
+      {kind === "rect" ? <path d="M5.5 6.5h13v11h-13z" strokeDasharray="2.4 1.6" /> : null}
+      {kind === "lasso" ? <path d="M8 7.5c4-3 9 .2 8 4.2-1 4-6 3.2-7.2.4C7.6 9.2 12 8 14.2 10.4" /> : null}
+      {kind === "move" ? <path d="M12 3.2v17.6M12 3.2 9.1 6.1M12 3.2l2.9 2.9M12 20.8l-2.9-2.9M12 20.8l2.9-2.9M3.2 12h17.6M3.2 12l2.9-2.9M3.2 12 6.1 14.9M20.8 12l-2.9-2.9M20.8 12l-2.9 2.9" /> : null}
+      {kind === "hand" ? (
+        <>
+          <path d="M8 11.2V7.4a1.35 1.35 0 0 1 2.7 0" />
+          <path d="M10.7 10.6V5.2a1.35 1.35 0 0 1 2.7 0V11" />
+          <path d="M13.4 10.4V6.8a1.35 1.35 0 0 1 2.7 0v6.4c0 3.3-2.1 5.6-5.5 5.6h-.7c-2.6 0-4.3-1.2-5.1-3.2L4.4 12.4a1.25 1.25 0 0 1 2.2-1.2L8 13.6" />
+        </>
+      ) : null}
+    </svg>
+  );
+}
+
 const GRAB_HAND =
   "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256' aria-hidden='true'><path fill='#fff' stroke='#fff' stroke-width='28' stroke-linejoin='round' d='M216,104v48a88,88,0,0,1-176,0V136a16,16,0,0,1,32,0v8a8,8,0,0,0,16,0V88a16,16,0,0,1,32,0v16a8,8,0,0,0,16,0V88a16,16,0,0,1,32,0v16a8,8,0,0,0,16,0,16,16,0,0,1,32,0Z'/><path fill='#fff' stroke='#1c1408' stroke-width='12' stroke-linejoin='round' d='M216,104v48a88,88,0,0,1-176,0V136a16,16,0,0,1,32,0v8a8,8,0,0,0,16,0V88a16,16,0,0,1,32,0v16a8,8,0,0,0,16,0V88a16,16,0,0,1,32,0v16a8,8,0,0,0,16,0,16,16,0,0,1,32,0Z'/></svg>";
+
+/** Centers a popup on an anchor and seats its bottom edge on the anchor's top. Shifts only enough to stay inside the viewport. */
+function placeFlushAbove(
+  anchor: { left: number; top: number; width: number },
+  pop: { width: number; height: number },
+  viewport: { width: number; height: number },
+  margin = 8,
+): { left: number; top: number } {
+  let left = anchor.left + anchor.width / 2 - pop.width / 2;
+  let top = anchor.top - pop.height;
+  const maxLeft = viewport.width - pop.width - margin;
+  left = maxLeft < margin ? margin : Math.min(Math.max(left, margin), maxLeft);
+  if (top < margin) top = margin;
+  const maxTop = viewport.height - pop.height - margin;
+  if (top > maxTop) top = Math.max(margin, maxTop);
+  return { left, top };
+}
 
 export function ImageInk({
   imageId,
@@ -203,6 +372,7 @@ export function ImageInk({
   live,
   shown,
   toolsRoot = null,
+  railRoot = null,
   canvasBridge = null,
 }: {
   imageId: string;
@@ -212,6 +382,7 @@ export function ImageInk({
   live: boolean;
   shown: boolean;
   toolsRoot?: HTMLElement | null;
+  railRoot?: HTMLElement | null;
   canvasBridge?: {
     imageActive: boolean;
     onImageTool: () => void;
@@ -226,7 +397,18 @@ export function ImageInk({
       undo: () => void;
       redo: () => void;
       noteInk: (before: InkSnap) => void;
+      topUndo: () => "ink" | "placements" | null;
+      topRedo: () => "ink" | "placements" | null;
     } | null;
+    clearImages?: () => void;
+    onHand?: (active: boolean) => void;
+    panPointer?: (event: PointerEvent) => void;
+    slideImages?: {
+      centers: () => { id: string; x: number; y: number; width: number; height: number; rotation: number }[];
+      preview: (dx: number, dy: number, ids: readonly string[] | null) => { dx: number; dy: number };
+      commit: () => boolean;
+      cancel: () => void;
+    };
   } | null;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -243,10 +425,95 @@ export function ImageInk({
   const rectAt = useRef(0);
   const activePointer = useRef<number | null>(null);
   const [tool, setTool] = useState<DrawTool>("pen");
+  const [spaceOn, setSpaceOn] = useState(false);
+  const toolRef = useRef<DrawTool>("pen");
+  const spaceHandRef = useRef(false);
+  const handNowRef = useRef(false);
+  const onHandRef = useRef<((active: boolean) => void) | null>(null);
+  const boardRef = useRef(false);
+  toolRef.current = tool;
+  boardRef.current = Boolean(canvasBridge);
+  onHandRef.current = canvasBridge?.onHand ?? null;
+  handNowRef.current = Boolean(canvasBridge) && (tool === "hand" || spaceHandRef.current);
+  useEffect(() => {
+    onHandRef.current?.(boardRef.current && (toolRef.current === "hand" || spaceOn));
+  }, [tool, spaceOn]);
+  useEffect(() => {
+    const typing = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return false;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+      if (target instanceof HTMLElement && target.isContentEditable) return true;
+      return Boolean(target.closest("[aria-modal='true'], [role='dialog'], [role='textbox']"));
+    };
+    const modeButton = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || typing(event)) return false;
+      const label = (target.textContent || "").replace(/\s+/g, "");
+      return label === "キャンバス" || label === "ピクセル" || label === "スプライト";
+    };
+    const publish = (held: boolean) => {
+      spaceHandRef.current = held;
+      handNowRef.current = boardRef.current && (toolRef.current === "hand" || held);
+      onHandRef.current?.(handNowRef.current);
+      setSpaceOn(held);
+    };
+    const release = () => {
+      if (!spaceHandRef.current) return;
+      publish(false);
+    };
+    const onDown = (event: KeyboardEvent) => {
+      if (!boardRef.current) return;
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (modeButton(event)) event.preventDefault();
+      if (event.repeat) {
+        if (spaceHandRef.current || modeButton(event)) event.preventDefault();
+        return;
+      }
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (typing(event)) return;
+      if (document.querySelector("[aria-modal='true']")) return;
+      event.preventDefault();
+      if (spaceHandRef.current) return;
+      publish(true);
+    };
+    const onUp = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (modeButton(event)) event.preventDefault();
+      if (!spaceHandRef.current) return;
+      event.preventDefault();
+      release();
+    };
+    const onHide = () => {
+      if (document.hidden) release();
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", onHide);
+      if (spaceHandRef.current) {
+        spaceHandRef.current = false;
+        handNowRef.current = false;
+        onHandRef.current?.(false);
+      }
+    };
+  }, []);
   const [widthId, setWidthId] = useState<InkWidthId>("thin");
   const [color, setColor] = useState<string>(INK_COLORS[2]);
   const [steady, setSteady] = useState<InkSteady>("mid");
   const [palette, setPalette] = useState(false);
+  const [widthPop, setWidthPop] = useState<{ left: number; top: number; placed: boolean } | null>(null);
+  const widthBtnRef = useRef<HTMLButtonElement>(null);
+  const widthPopRef = useRef<HTMLDivElement>(null);
+  const widthOpenRef = useRef(false);
+  const paletteOpenRef = useRef(false);
+  widthOpenRef.current = widthPop !== null;
+  paletteOpenRef.current = palette;
   const [histTick, setHistTick] = useState(0);
   const [selection, setSelection] = useState<InkSelection | null>(null);
   const [draftShape, setDraftShape] = useState<InkSelection | null>(null);
@@ -275,10 +542,54 @@ export function ImageInk({
   const floatViewRef = useRef<HTMLCanvasElement | null>(null);
   const stopLiftGesture = useRef<(() => void) | null>(null);
   const selectGesture = useRef<
-    | { kind: "slide"; pointerId: number; origin: InkSelection; clientX: number; clientY: number; moved: boolean }
-    | { kind: "create"; pointerId: number; tool: "rect" | "lasso"; clientX: number; clientY: number; x0: number; y0: number; points: InkPoint[]; origin: InkSelection | null; moved: boolean }
+    | { kind: "slide"; pointerId: number; origin: InkSelection; clientX: number; clientY: number; moved: boolean; suspended: boolean }
+    | {
+        kind: "create";
+        pointerId: number;
+        tool: "rect" | "lasso";
+        clientX: number;
+        clientY: number;
+        x0: number;
+        y0: number;
+        lastX: number;
+        lastY: number;
+        points: InkPoint[];
+        cuts: number[];
+        origin: InkSelection | null;
+        moved: boolean;
+        suspended: boolean;
+      }
     | null
   >(null);
+  const shapeDrag = useRef<{ pointerId: number; kind: ShapeKind; x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [shapeDraft, setShapeDraft] = useState<{ kind: ShapeKind; x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const approach = useRef<{ pointerId: number } | null>(null);
+  const penRaw = useRef<{ x: number; y: number } | null>(null);
+  const brushGap = useRef(false);
+  const moveImagesRef = useRef(false);
+  const imageFloatIdsRef = useRef<string[] | null>(null);
+  const imageFloatActiveRef = useRef(false);
+  const floatFromMoveRef = useRef(false);
+  const inkSlideSnapRef = useRef<HTMLCanvasElement | null>(null);
+  const imageSlideUndoRef = useRef<(InkSelection | null)[]>([]);
+  const imageSlideRedoRef = useRef<(InkSelection | null)[]>([]);
+  const moveDragRef = useRef<
+    | {
+        pointerId: number;
+        clientX: number;
+        clientY: number;
+        kind: "images" | "ink-all" | "ink-float";
+        selectionOrigin: InkSelection | null;
+        ids: string[] | null;
+        moved: boolean;
+        startedLift: boolean;
+        baseDx: number;
+        baseDy: number;
+      }
+    | null
+  >(null);
+  const [moveHolding, setMoveHolding] = useState(false);
+  const gateRef = useRef({ live: false, armed: false, image: false, board: false });
   void histTick;
 
   useEffect(() => {
@@ -289,16 +600,16 @@ export function ImageInk({
   }, [canvasBridge?.bindInk]);
 
   useEffect(() => {
-    if (!palette) return;
+    if (!palette || railRoot) return;
     const close = (event: PointerEvent) => {
       if (paletteRef.current?.contains(event.target as Node)) return;
       setPalette(false);
     };
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
-  }, [palette]);
+  }, [palette, railRoot]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const previous = loadedId.current;
@@ -382,6 +693,18 @@ export function ImageInk({
     };
   }, [imageId, pixelWidth, pixelHeight]);
 
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  useLayoutEffect(() => {
+    return () => {
+      if (!liveRef.current) return;
+      const canvas = canvasRef.current;
+      const id = loadedId.current;
+      if (!canvas || !id || !painted.current) return;
+      void persistInk(id, cloneCanvas(canvas), true);
+    };
+  }, []);
+
   useEffect(() => {
     if (live) return;
     const canvas = canvasRef.current;
@@ -424,7 +747,7 @@ export function ImageInk({
   const cursorAt = useRef<{ x: number; y: number } | null>(null);
   const fileDrag = useRef(false);
   const selectTool = tool === "rect" || tool === "lasso";
-  const brushLive = Boolean(live && !canvasBridge?.imageActive && (tool === "pen" || tool === "erase"));
+  const brushLive = Boolean(live && !canvasBridge?.imageActive && !spaceOn && (tool === "pen" || tool === "erase"));
 
   useEffect(() => {
     if (!brushLive) return;
@@ -688,6 +1011,7 @@ export function ImageInk({
     beforeSelection.current = null;
     clipStroke.current = false;
     stroke.current = null;
+    penRaw.current = null;
     if (!canvas || !id) return;
     if (clipped) {
       const scratch = scratchRef.current;
@@ -721,6 +1045,8 @@ export function ImageInk({
     liftRef.current = null;
     setLift(null);
     selectGesture.current = null;
+    shapeDrag.current = null;
+    setShapeDraft(null);
     setDraftShape(null);
     paintSnapshot(canvas, next.pixels);
     const sel = cloneSelection(next.selection);
@@ -760,8 +1086,33 @@ export function ImageInk({
   };
 
   const undo = () => {
-    if (stroke.current || liftRef.current || holdRef.current) return;
+    if (stroke.current || moveDragRef.current) return;
+    if (floatFromMoveRef.current && (holdRef.current || liftRef.current)) {
+      const lifting = liftRef.current;
+      const moved = Boolean(lifting && (lifting.dx !== 0 || lifting.dy !== 0 || lifting.scale !== 1 || lifting.rotation !== 0));
+      if (!moved) {
+        cancelLift();
+        return;
+      }
+      confirmLift();
+    } else if (liftRef.current || holdRef.current) return;
     const board = canvasBridge?.history;
+    if (
+      tool === "move" &&
+      moveImagesRef.current &&
+      imageSlideUndoRef.current.length > 0 &&
+      board &&
+      !board.blocked &&
+      board.topUndo() === "placements"
+    ) {
+      const before = imageSlideUndoRef.current.pop() ?? null;
+      imageSlideRedoRef.current.push(cloneSelection(selectionRef.current));
+      board.undo();
+      const sel = cloneSelection(before);
+      selectionRef.current = sel;
+      setSelection(sel);
+      return;
+    }
     if (board) {
       if (board.blocked) return;
       board.undo();
@@ -779,8 +1130,25 @@ export function ImageInk({
   };
 
   const redo = () => {
-    if (stroke.current || liftRef.current || holdRef.current) return;
+    if (stroke.current || moveDragRef.current) return;
+    if (liftRef.current || holdRef.current) return;
     const board = canvasBridge?.history;
+    if (
+      tool === "move" &&
+      moveImagesRef.current &&
+      imageSlideRedoRef.current.length > 0 &&
+      board &&
+      !board.blocked &&
+      board.topRedo() === "placements"
+    ) {
+      const after = imageSlideRedoRef.current.pop() ?? null;
+      imageSlideUndoRef.current.push(cloneSelection(selectionRef.current));
+      board.redo();
+      const sel = cloneSelection(after);
+      selectionRef.current = sel;
+      setSelection(sel);
+      return;
+    }
     if (board) {
       if (board.blocked) return;
       board.redo();
@@ -797,8 +1165,37 @@ export function ImageInk({
     if (restored) applySnap(restored);
   };
 
+  const undoKeyRef = useRef(undo);
+  const redoKeyRef = useRef(redo);
+  undoKeyRef.current = undo;
+  redoKeyRef.current = redo;
+  const canvasKeys = Boolean(canvasBridge);
+  useEffect(() => {
+    if (!canvasKeys) return;
+    const editingText = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return false;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+      if (target instanceof HTMLElement && target.isContentEditable) return true;
+      return Boolean(target.closest("input, textarea, select, [contenteditable='true'], [role='textbox']"));
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!event.ctrlKey || event.metaKey || event.altKey || event.code !== "KeyZ") return;
+      if (editingText(event.target)) return;
+      event.preventDefault();
+      if (event.shiftKey) redoKeyRef.current();
+      else undoKeyRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [canvasKeys]);
+
   const clearAll = () => {
     if (liftRef.current || holdRef.current) return;
+    if (canvasBridge?.imageActive) {
+      canvasBridge.clearImages?.();
+      return;
+    }
     const canvas = canvasRef.current;
     const id = loadedId.current;
     if (!canvas || !id) return;
@@ -857,6 +1254,8 @@ export function ImageInk({
   };
 
   const cancelLift = () => {
+    floatFromMoveRef.current = false;
+    setMoveHolding(false);
     endLiftGesture();
     const hold = holdRef.current;
     const canvas = canvasRef.current;
@@ -875,6 +1274,8 @@ export function ImageInk({
   };
 
   const confirmLift = () => {
+    floatFromMoveRef.current = false;
+    setMoveHolding(false);
     endLiftGesture();
     const canvas = canvasRef.current;
     const hold = holdRef.current;
@@ -922,6 +1323,8 @@ export function ImageInk({
   };
 
   const dismissSelection = () => {
+    imageFloatIdsRef.current = null;
+    imageFloatActiveRef.current = false;
     if (holdRef.current || liftRef.current) {
       cancelLift();
       return;
@@ -931,13 +1334,219 @@ export function ImageInk({
     noteSelectionStep(current, null);
   };
 
+  const endMoveDrag = (commit: boolean) => {
+    const drag = moveDragRef.current;
+    moveDragRef.current = null;
+    activePointer.current = null;
+    if (!drag) return;
+    if (drag.kind === "images") {
+      const slide = canvasBridge?.slideImages;
+      if (commit && drag.moved && slide?.commit()) {
+        imageSlideUndoRef.current.push(cloneSelection(drag.selectionOrigin));
+        imageSlideRedoRef.current = [];
+        if (drag.ids && drag.ids.length > 0) imageFloatActiveRef.current = true;
+      } else {
+        slide?.cancel();
+        if (drag.selectionOrigin) {
+          const sel = cloneSelection(drag.selectionOrigin);
+          selectionRef.current = sel;
+          setSelection(sel);
+        }
+      }
+      return;
+    }
+    if (drag.kind === "ink-all") {
+      const snap = inkSlideSnapRef.current;
+      inkSlideSnapRef.current = null;
+      const canvas = canvasRef.current;
+      const id = loadedId.current;
+      if (!canvas || !snap || !id) return;
+      if (commit && drag.moved) {
+        pushInk({ pixels: snap, selection: cloneSelection(selectionRef.current) });
+        const copy = cloneCanvas(canvas);
+        mirror.current = copy;
+        mirrorFresh.current = true;
+        painted.current = !canvasBlank(canvas);
+        void persistInk(id, canvas, painted.current, copy);
+      } else if (snap) paintSnapshot(canvas, snap);
+      return;
+    }
+    if (!commit) {
+      if (drag.startedLift) cancelLift();
+      else if (liftRef.current) patchLift({ dx: drag.baseDx, dy: drag.baseDy });
+      return;
+    }
+    if (drag.startedLift && !drag.moved) cancelLift();
+  };
+
+  const settleMoveFloat = () => {
+    moveImagesRef.current = false;
+    if (moveDragRef.current?.moved) endMoveDrag(true);
+    else if (moveDragRef.current) endMoveDrag(false);
+    if (floatFromMoveRef.current && (holdRef.current || liftRef.current)) {
+      const lifting = liftRef.current;
+      const moved = Boolean(lifting && (lifting.dx !== 0 || lifting.dy !== 0 || lifting.scale !== 1 || lifting.rotation !== 0));
+      floatFromMoveRef.current = false;
+      if (moved) confirmLift();
+      else cancelLift();
+    } else if (holdRef.current || liftRef.current) cancelLift();
+    const floated = imageFloatActiveRef.current;
+    imageFloatIdsRef.current = null;
+    imageFloatActiveRef.current = false;
+    imageSlideUndoRef.current = [];
+    imageSlideRedoRef.current = [];
+    canvasBridge?.slideImages?.cancel();
+    if (floated) {
+      selectionRef.current = null;
+      setSelection(null);
+      setDraftShape(null);
+    }
+  };
+
+  const chooseMove = () => {
+    if (tool === "move") return;
+    const images = Boolean(canvasBridge?.imageActive);
+    settleMoveFloat();
+    moveImagesRef.current = images;
+    toolRef.current = "move";
+    setTool("move");
+    handNowRef.current = Boolean(canvasBridge) && spaceHandRef.current;
+    onHandRef.current?.(handNowRef.current);
+    const canvas = canvasRef.current;
+    if (canvas) canvas.style.cursor = "move";
+    canvasBridge?.onDrawTool("pen");
+  };
+
+  const chooseImage = () => {
+    settleMoveFloat();
+    if (tool === "move" || tool === "hand") {
+      toolRef.current = "pen";
+      setTool("pen");
+    }
+    handNowRef.current = Boolean(canvasBridge) && (toolRef.current === "hand" || spaceHandRef.current);
+    onHandRef.current?.(handNowRef.current);
+    canvasBridge?.onImageTool();
+  };
+
   const chooseDraw = (next: DrawTool) => {
-    if (holdRef.current || liftRef.current) cancelLift();
+    if (next === "move") {
+      chooseMove();
+      return;
+    }
+    settleMoveFloat();
+    if (shapeDrag.current) {
+      shapeDrag.current = null;
+      setShapeDraft(null);
+      activePointer.current = null;
+    }
+    penRaw.current = null;
+    toolRef.current = next;
     setTool(next);
+    handNowRef.current = Boolean(canvasBridge) && (next === "hand" || spaceHandRef.current);
+    onHandRef.current?.(handNowRef.current);
     const canvas = canvasRef.current;
     if (canvas) canvas.style.cursor = "";
     canvasBridge?.onDrawTool(next === "erase" ? "erase" : "pen");
   };
+
+  const openWidthPop = () => setWidthPop({ left: 0, top: 0, placed: false });
+
+  useLayoutEffect(() => {
+    if (!widthPop) return;
+    const place = () => {
+      const node = widthBtnRef.current;
+      const pop = widthPopRef.current;
+      if (!node || !pop) return;
+      const box = node.getBoundingClientRect();
+      const popBox = pop.getBoundingClientRect();
+      if (box.width < 1 || box.height < 1 || popBox.width < 1 || popBox.height < 1) return;
+      const next = placeFlushAbove(
+        { left: box.left, top: box.top, width: box.width },
+        { width: popBox.width, height: popBox.height },
+        { width: window.innerWidth, height: window.innerHeight },
+      );
+      setWidthPop((current) => {
+        if (!current) return current;
+        if (current.placed && Math.abs(current.left - next.left) < 0.5 && Math.abs(current.top - next.top) < 0.5) return current;
+        return { left: next.left, top: next.top, placed: true };
+      });
+    };
+    place();
+    const node = widthBtnRef.current;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    if (observer && node) {
+      observer.observe(node);
+      const dock = node.closest(".canvas-dock");
+      const pane = node.closest(".canvas-pane");
+      if (dock) observer.observe(dock);
+      if (pane) observer.observe(pane);
+    }
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [widthPop !== null]);
+
+  useEffect(() => {
+    if (!railRoot || (!widthPop && !palette)) return;
+    let armed = false;
+    let closeTimer = 0;
+    const dismiss = () => {
+      armed = false;
+      window.clearTimeout(closeTimer);
+      if (widthOpenRef.current) setWidthPop(null);
+      if (paletteOpenRef.current) setPalette(false);
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button !== 0) return;
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      const inWidth = Boolean(widthBtnRef.current?.contains(target) || widthPopRef.current?.contains(target));
+      const inPalette = Boolean(paletteRef.current?.contains(target));
+      if (inWidth || inPalette) {
+        if (!inWidth && widthOpenRef.current) setWidthPop(null);
+        if (!inPalette && paletteOpenRef.current) setPalette(false);
+        return;
+      }
+      if (!widthOpenRef.current && !paletteOpenRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      armed = true;
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (!armed) return;
+      event.stopPropagation();
+      window.clearTimeout(closeTimer);
+      closeTimer = window.setTimeout(() => {
+        if (armed) dismiss();
+      }, 0);
+    };
+    const onClick = (event: MouseEvent) => {
+      if (!armed) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    };
+    const onCancel = (event: PointerEvent) => {
+      if (!armed) return;
+      event.stopPropagation();
+      dismiss();
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+    window.addEventListener("click", onClick, true);
+    return () => {
+      window.clearTimeout(closeTimer);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("pointerup", onPointerUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+      window.removeEventListener("click", onClick, true);
+    };
+  }, [railRoot, widthPop !== null, palette]);
 
   const clientToBitmap = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
@@ -1092,7 +1701,7 @@ export function ImageInk({
     mirror.current = snap;
     mirrorFresh.current = false;
     beforeSelection.current = cloneSelection(selectionRef.current);
-    clipStroke.current = Boolean(selectionRef.current) && (tool === "pen" || tool === "erase");
+    clipStroke.current = Boolean(selectionRef.current) && (tool === "pen" || tool === "erase" || isShapeKind(tool));
     strokeHit.current = false;
     if (clipStroke.current) {
       const scratch = ensureScratch(canvas);
@@ -1154,6 +1763,7 @@ export function ImageInk({
 
   const inputRef = useRef({
     down: (_event: PointerEvent) => undefined,
+    begin: (_event: PointerEvent, _retainStage?: boolean): void => undefined,
     move: (_event: PointerEvent) => undefined,
     up: (_event: PointerEvent) => undefined,
     cancel: (_event: PointerEvent) => undefined,
@@ -1179,34 +1789,146 @@ export function ImageInk({
     rectRef.current = canvas.getBoundingClientRect();
     rectAt.current = performance.now();
   };
-  inputRef.current.down = (event) => {
-    if (!live || !armed || canvasBridge?.imageActive) return;
-    if (event.button !== 0) return;
+  const commitShape = (drag: { kind: ShapeKind; x0: number; y0: number; x1: number; y1: number }) => {
+    const canvas = canvasRef.current;
+    if (!canvas || (drag.x0 === drag.x1 && drag.y0 === drag.y1)) return;
+    if (canvasBridge && !shapeMeetsSheet(drag.x0, drag.y0, drag.x1, drag.y1, lineWidth / 2, canvas.width, canvas.height)) return;
+    takeBefore(canvas);
+    const clipped = clipStroke.current;
+    const ctx = clipped ? ensureScratch(canvas).getContext("2d") : drawingContext(canvas);
+    if (!ctx) return;
+    strokeFigure(ctx, drag.kind, drag.x0, drag.y0, drag.x1, drag.y1, lineWidth, color);
+    if (clipped) restampClipped(canvas);
+    else painted.current = true;
+    finishStroke(true);
+  };
+  gateRef.current = { live, armed, image: Boolean(canvasBridge?.imageActive), board: Boolean(canvasBridge) };
+  const paintBoardStroke = (event: PointerEvent, canvas: HTMLCanvasElement, rect: DOMRect) => {
+    const samples = eventPoints(event, canvas, rect);
+    const sheetW = canvas.width;
+    const sheetH = canvas.height;
+    for (const sample of samples) {
+      const prev = penRaw.current;
+      penRaw.current = sample;
+      if (!prev) {
+        if (pointOnSheet(sample, sheetW, sheetH)) {
+          if (!beforeSnap.current) takeBefore(canvas);
+          extendStroke([sample], true);
+          brushGap.current = false;
+        }
+        continue;
+      }
+      const seg = clipSegment(prev, sample, sheetW, sheetH);
+      if (!seg) {
+        if (stroke.current) {
+          stroke.current = null;
+          brushGap.current = true;
+        }
+        continue;
+      }
+      const prevIn = pointOnSheet(prev, sheetW, sheetH);
+      const nextIn = pointOnSheet(sample, sheetW, sheetH);
+      if (prevIn && nextIn && stroke.current) {
+        extendStroke([sample], false);
+        brushGap.current = false;
+        continue;
+      }
+      if (!beforeSnap.current) takeBefore(canvas);
+      const from = stroke.current && prevIn ? stroke.current : seg.from;
+      const same = from.x === seg.to.x && from.y === seg.to.y;
+      strokeBetween(from, seg.to, same);
+      if (!same) moved.current = true;
+      stroke.current = nextIn ? seg.to : null;
+      brushGap.current = !nextIn;
+    }
+  };
+  const beginDraw = (event: PointerEvent, retainStage = false) => {
+    if (handNowRef.current) {
+      canvasBridge?.panPointer?.(event);
+      return;
+    }
+    if (!live || !armed) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
+    if (tool === "move") {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const stageHeld = retainStage && event.currentTarget instanceof Element && event.currentTarget.hasPointerCapture(event.pointerId);
+      if (!stageHeld) {
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          /* the pointer can already be gone */
+        }
+      }
+      activePointer.current = event.pointerId;
+      canvas.style.cursor = "move";
+      const sel = selectionRef.current;
+      const blank = {
+        pointerId: event.pointerId,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        selectionOrigin: cloneSelection(sel),
+        ids: null as string[] | null,
+        moved: false,
+        startedLift: false,
+        baseDx: 0,
+        baseDy: 0,
+      };
+      if (moveImagesRef.current) {
+        let ids: string[] | null = null;
+        if (sel) {
+          if (!imageFloatIdsRef.current) {
+            const centers = canvasBridge?.slideImages?.centers() ?? [];
+            imageFloatIdsRef.current = centers.filter((center) => placementInSelection(center, sel)).map((center) => center.id);
+          }
+          ids = imageFloatIdsRef.current;
+        } else imageFloatIdsRef.current = null;
+        moveDragRef.current = { ...blank, kind: "images", ids };
+        return;
+      }
+      if (floatFromMoveRef.current && liftRef.current) {
+        moveDragRef.current = { ...blank, kind: "ink-float", baseDx: liftRef.current.dx, baseDy: liftRef.current.dy };
+        return;
+      }
+      if (sel) {
+        moveDragRef.current = { ...blank, kind: "ink-float" };
+        return;
+      }
+      moveDragRef.current = { ...blank, kind: "ink-all" };
+      return;
+    }
+    if (canvasBridge?.imageActive) return;
     if (liftRef.current) {
       event.preventDefault();
       event.stopPropagation();
       return;
     }
+    const onBoard = Boolean(canvasBridge);
+    const captureDraw = () => {
+      const stageHeld = retainStage && event.currentTarget instanceof Element && event.currentTarget.hasPointerCapture(event.pointerId);
+      if (stageHeld) return;
+      try {
+        canvas.setPointerCapture(event.pointerId);
+      } catch {
+        /* the pointer can already be gone */
+      }
+    };
     if (tool === "rect" || tool === "lasso") {
       if (cold.current) inputRef.current.wake();
       const rect = readRect(canvas);
       if (rect.width < 1 || rect.height < 1) return;
       event.preventDefault();
       event.stopPropagation();
-      try {
-        canvas.setPointerCapture(event.pointerId);
-      } catch {
-        /* the pointer can already be gone */
-      }
+      captureDraw();
       const raw = canvasPoint(event.clientX, event.clientY, canvas, rect);
       activePointer.current = event.pointerId;
       const existing = selectionRef.current;
       if (existing && pointInSelection(existing, raw.x, raw.y)) {
         const origin = cloneSelection(existing);
         if (!origin) return;
-        selectGesture.current = { kind: "slide", pointerId: event.pointerId, origin, clientX: event.clientX, clientY: event.clientY, moved: false };
+        selectGesture.current = { kind: "slide", pointerId: event.pointerId, origin, clientX: event.clientX, clientY: event.clientY, moved: false, suspended: false };
         return;
       }
       selectGesture.current = {
@@ -1217,10 +1939,28 @@ export function ImageInk({
         clientY: event.clientY,
         x0: raw.x,
         y0: raw.y,
+        lastX: raw.x,
+        lastY: raw.y,
         points: [{ x: raw.x, y: raw.y }],
+        cuts: [],
         origin: existing ? cloneSelection(existing) : null,
         moved: false,
+        suspended: false,
       };
+      return;
+    }
+    if (isShapeKind(tool)) {
+      if (cold.current) inputRef.current.wake();
+      const rect = readRect(canvas);
+      if (rect.width < 1 || rect.height < 1) return;
+      event.preventDefault();
+      event.stopPropagation();
+      captureDraw();
+      const raw = canvasPoint(event.clientX, event.clientY, canvas, rect);
+      activePointer.current = event.pointerId;
+      brushGap.current = false;
+      shapeDrag.current = { pointerId: event.pointerId, kind: tool, x0: raw.x, y0: raw.y, x1: raw.x, y1: raw.y };
+      setShapeDraft(null);
       return;
     }
     if (cold.current) inputRef.current.wake();
@@ -1228,27 +1968,94 @@ export function ImageInk({
     if (rect.width < 1 || rect.height < 1) return;
     event.preventDefault();
     event.stopPropagation();
-    try {
-      canvas.setPointerCapture(event.pointerId);
-    } catch {
-      /* the pointer can already be gone */
-    }
-    const samples = eventPoints(event, canvas, rect);
-    const raw = samples[0];
-    if (!raw) return;
-    if (canvasBridge?.claimImage(raw.x, raw.y)) {
+    captureDraw();
+    const raw = canvasPoint(event.clientX, event.clientY, canvas, rect);
+    if ((!onBoard || clientInside(rect, event.clientX, event.clientY)) && canvasBridge?.claimImage(raw.x, raw.y)) {
       imageHold.current = { raw, clientX: event.clientX, clientY: event.clientY, pointerId: event.pointerId };
       activePointer.current = event.pointerId;
       return;
     }
     activePointer.current = event.pointerId;
     moved.current = false;
+    brushGap.current = false;
     stroke.current = null;
-    takeBefore(canvas);
-    extendStroke(samples, true);
+    penRaw.current = null;
+    if (onBoard) {
+      paintBoardStroke(event, canvas, rect);
+      if (!stroke.current) brushGap.current = true;
+    } else {
+      const samples = eventPoints(event, canvas, rect);
+      takeBefore(canvas);
+      extendStroke(samples, true);
+    }
   };
+  inputRef.current.down = (event) => {
+    if (handNowRef.current) {
+      const penTip = event.pointerType === "pen" && event.button < 0 && ((event.buttons ?? 0) & 1) === 1;
+      if (event.button !== 0 && !penTip) return;
+      beginDraw(event);
+      return;
+    }
+    if (event.button !== 0) return;
+    beginDraw(event);
+  };
+  inputRef.current.begin = beginDraw;
   inputRef.current.move = (event) => {
     if (!live) return;
+    const moving = moveDragRef.current;
+    if (moving && moving.pointerId === event.pointerId) {
+      event.preventDefault();
+      event.stopPropagation();
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const box = canvas.getBoundingClientRect();
+      if (box.width < 1 || box.height < 1) return;
+      const dx = (event.clientX - moving.clientX) * (canvas.width / box.width);
+      const dy = (event.clientY - moving.clientY) * (canvas.height / box.height);
+      const passed = moving.moved || dx * dx + dy * dy >= 1;
+      if (!passed) return;
+      moving.moved = true;
+      if (moving.kind === "images") {
+        const applied = canvasBridge?.slideImages?.preview(dx, dy, moving.ids) ?? { dx: 0, dy: 0 };
+        if (moving.selectionOrigin && (moving.ids?.length ?? 0) > 0) {
+          const next = moveSelection(moving.selectionOrigin, applied.dx, applied.dy);
+          selectionRef.current = next;
+          setSelection(next);
+        }
+        return;
+      }
+      if (moving.kind === "ink-float") {
+        if (!liftRef.current) {
+          beginLift();
+          moving.startedLift = true;
+        }
+        if (liftRef.current) {
+          floatFromMoveRef.current = true;
+          setMoveHolding(true);
+        }
+        patchLift({ dx: moving.baseDx + dx, dy: moving.baseDy + dy });
+        return;
+      }
+      if (!inkSlideSnapRef.current) inkSlideSnapRef.current = cloneCanvas(canvas);
+      const snap = inkSlideSnapRef.current;
+      if (snap) paintShifted(canvas, snap, dx, dy);
+      return;
+    }
+    const shaping = shapeDrag.current;
+    if (shaping && shaping.pointerId === event.pointerId) {
+      event.preventDefault();
+      event.stopPropagation();
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = readRect(canvas);
+      if (rect.width < 1 || rect.height < 1) return;
+      const samples = eventPoints(event, canvas, rect);
+      const point = samples[samples.length - 1] ?? canvasPoint(event.clientX, event.clientY, canvas, rect);
+      shaping.x1 = point.x;
+      shaping.y1 = point.y;
+      setShapeDraft({ kind: shaping.kind, x0: shaping.x0, y0: shaping.y0, x1: shaping.x1, y1: shaping.y1 });
+      return;
+    }
     const gesture = selectGesture.current;
     if (gesture && gesture.pointerId === event.pointerId) {
       event.preventDefault();
@@ -1257,16 +2064,73 @@ export function ImageInk({
       if (!canvas) return;
       const rect = readRect(canvas);
       if (rect.width < 1 || rect.height < 1) return;
+      const onBoard = Boolean(canvasBridge);
+      if (onBoard && gesture.kind === "create") {
+        const samples = eventPoints(event, canvas, rect);
+        if (gesture.tool === "lasso") {
+          for (const point of samples) {
+            const last = gesture.points[gesture.points.length - 1];
+            if (last && last.x === point.x && last.y === point.y) continue;
+            gesture.points.push(point);
+          }
+        } else {
+          const tip = samples[samples.length - 1];
+          if (tip) {
+            gesture.lastX = tip.x;
+            gesture.lastY = tip.y;
+          }
+        }
+        const dx = event.clientX - gesture.clientX;
+        const dy = event.clientY - gesture.clientY;
+        const passed = gesture.moved || dx * dx + dy * dy >= 16;
+        if (!passed) return;
+        if (!gesture.moved && gesture.origin) {
+          selectionRef.current = null;
+          setSelection(null);
+        }
+        gesture.moved = true;
+        if (gesture.tool === "rect") setDraftShape(sheetRectSelection(gesture.x0, gesture.y0, gesture.lastX, gesture.lastY, canvas.width, canvas.height));
+        else setDraftShape(sheetLassoSelection(gesture.points, canvas.width, canvas.height));
+        canvas.style.cursor = "crosshair";
+        return;
+      }
+      const endsInside = !onBoard || eventEndsInside(event, rect);
+      const runs = onBoard ? sampleRuns(event, canvas, rect) : null;
+      if (onBoard && !endsInside && (!runs || runs.length === 0)) {
+        gesture.suspended = true;
+        return;
+      }
+      if (gesture.kind === "slide") {
+        if (!endsInside) {
+          gesture.suspended = true;
+          return;
+        }
+        if (gesture.suspended) {
+          gesture.suspended = false;
+          gesture.clientX = event.clientX;
+          gesture.clientY = event.clientY;
+          const current = selectionRef.current;
+          if (current) gesture.origin = cloneSelection(current) ?? gesture.origin;
+          return;
+        }
+      }
       const dx = event.clientX - gesture.clientX;
       const dy = event.clientY - gesture.clientY;
       const passed = gesture.moved || dx * dx + dy * dy >= 16;
       if (gesture.kind === "create" && gesture.tool === "lasso") {
-        for (const point of eventPoints(event, canvas, rect)) {
-          const last = gesture.points[gesture.points.length - 1];
-          if (last && last.x === point.x && last.y === point.y) continue;
-          gesture.points.push(point);
+        const segments = runs ?? [eventPoints(event, canvas, rect)];
+        let needCut = Boolean(gesture.suspended && gesture.points.length > 0);
+        for (const segment of segments) {
+          if (needCut && gesture.points.length > 0) gesture.cuts.push(gesture.points.length);
+          needCut = true;
+          for (const point of segment) {
+            const last = gesture.points[gesture.points.length - 1];
+            if (last && last.x === point.x && last.y === point.y) continue;
+            gesture.points.push(point);
+          }
         }
       }
+      gesture.suspended = !endsInside;
       if (!passed) return;
       if (!gesture.moved && gesture.kind === "create" && gesture.origin) {
         selectionRef.current = null;
@@ -1281,16 +2145,27 @@ export function ImageInk({
         return;
       }
       if (gesture.tool === "rect") {
-        const point = canvasPoint(event.clientX, event.clientY, canvas, rect);
+        const lastRun = runs?.[runs.length - 1];
+        const point = onBoard ? (lastRun?.[lastRun.length - 1] ?? null) : canvasPoint(event.clientX, event.clientY, canvas, rect);
+        if (point) {
+          gesture.lastX = point.x;
+          gesture.lastY = point.y;
+        }
         const preview = {
           kind: "rect" as const,
-          x: Math.min(gesture.x0, point.x),
-          y: Math.min(gesture.y0, point.y),
-          w: Math.abs(point.x - gesture.x0),
-          h: Math.abs(point.y - gesture.y0),
+          x: Math.min(gesture.x0, gesture.lastX),
+          y: Math.min(gesture.y0, gesture.lastY),
+          w: Math.abs(gesture.lastX - gesture.x0),
+          h: Math.abs(gesture.lastY - gesture.y0),
         };
         setDraftShape(preview.w > 0 || preview.h > 0 ? preview : null);
-      } else if (gesture.points.length >= 2) setDraftShape({ kind: "lasso", points: gesture.points.map((point) => ({ x: point.x, y: point.y })) });
+      } else if (gesture.points.length >= 2) {
+        setDraftShape({
+          kind: "lasso",
+          points: gesture.points.map((point) => ({ x: point.x, y: point.y })),
+          cuts: gesture.cuts.length ? gesture.cuts.slice() : undefined,
+        });
+      }
       canvas.style.cursor = "crosshair";
       return;
     }
@@ -1321,17 +2196,49 @@ export function ImageInk({
       canvasBridge?.onImageDrag(hold.raw.x, hold.raw.y, hold.clientX, hold.clientY, event.clientX, event.clientY, event.pointerId);
       return;
     }
-    if (!stroke.current || activePointer.current !== event.pointerId) return;
+    if (activePointer.current !== event.pointerId || (!stroke.current && !brushGap.current)) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = readRect(canvas);
     if (rect.width < 1 || rect.height < 1) return;
     event.preventDefault();
     event.stopPropagation();
-    extendStroke(eventPoints(event, canvas, rect), false);
+    if (canvasBridge) {
+      paintBoardStroke(event, canvas, rect);
+      return;
+    }
+    const samples = eventPoints(event, canvas, rect);
+    if (samples.length === 0) return;
+    extendStroke(samples, false);
   };
   inputRef.current.up = (event) => {
     if (!live) return;
+    if (moveDragRef.current && moveDragRef.current.pointerId === event.pointerId) {
+      event.preventDefault();
+      event.stopPropagation();
+      endMoveDrag(true);
+      return;
+    }
+    const shaping = shapeDrag.current;
+    if (shaping && shaping.pointerId === event.pointerId) {
+      shapeDrag.current = null;
+      setShapeDraft(null);
+      activePointer.current = null;
+      event.preventDefault();
+      event.stopPropagation();
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const rect = readRect(canvas);
+        if (rect.width >= 1 && rect.height >= 1) {
+          const samples = eventPoints(event, canvas, rect);
+          const point = samples[samples.length - 1] ?? canvasPoint(event.clientX, event.clientY, canvas, rect);
+          shaping.x1 = point.x;
+          shaping.y1 = point.y;
+        }
+      }
+      commitShape(shaping);
+      return;
+    }
     const gesture = selectGesture.current;
     if (gesture && gesture.pointerId === event.pointerId) {
       selectGesture.current = null;
@@ -1347,12 +2254,39 @@ export function ImageInk({
       if (gesture.moved && canvas) {
         const rect = readRect(canvas);
         if (rect.width > 0) {
-          const point = canvasPoint(event.clientX, event.clientY, canvas, rect);
-          if (gesture.tool === "rect") next = rectSelection(gesture.x0, gesture.y0, point.x, point.y);
-          else {
-            const last = gesture.points[gesture.points.length - 1];
-            if (!last || last.x !== point.x || last.y !== point.y) gesture.points.push(point);
-            next = lassoSelection(gesture.points);
+          if (canvasBridge) {
+            const samples = eventPoints(event, canvas, rect);
+            if (gesture.tool === "lasso") {
+              for (const point of samples) {
+                const last = gesture.points[gesture.points.length - 1];
+                if (last && last.x === point.x && last.y === point.y) continue;
+                gesture.points.push(point);
+              }
+              next = sheetLassoSelection(gesture.points, canvas.width, canvas.height);
+            } else {
+              const tip = samples[samples.length - 1];
+              if (tip) {
+                gesture.lastX = tip.x;
+                gesture.lastY = tip.y;
+              }
+              next = sheetRectSelection(gesture.x0, gesture.y0, gesture.lastX, gesture.lastY, canvas.width, canvas.height);
+            }
+          } else {
+            const point = canvasPoint(event.clientX, event.clientY, canvas, rect);
+            gesture.lastX = point.x;
+            gesture.lastY = point.y;
+            if (gesture.tool === "lasso") {
+              const last = gesture.points[gesture.points.length - 1];
+              if (!last || last.x !== point.x || last.y !== point.y) gesture.points.push(point);
+            }
+            if (gesture.tool === "rect") next = rectSelection(gesture.x0, gesture.y0, gesture.lastX, gesture.lastY);
+            else {
+              next = lassoSelection(gesture.points);
+              if (next && next.kind === "lasso" && gesture.cuts.length) {
+                const count = next.points.length;
+                next.cuts = gesture.cuts.filter((cut) => cut > 0 && cut < count);
+              }
+            }
           }
         }
       }
@@ -1393,20 +2327,61 @@ export function ImageInk({
     }
     if (activePointer.current !== event.pointerId) return;
     const had = stroke.current;
+    const gapped = brushGap.current;
+    if (!had && !gapped) return;
     activePointer.current = null;
-    if (!had) return;
     event.preventDefault();
     event.stopPropagation();
     const canvas = canvasRef.current;
     if (canvas) {
       const rect = readRect(canvas);
-      if (rect.width >= 1 && rect.height >= 1) extendStroke(eventPoints(event, canvas, rect), false);
+      if (rect.width >= 1 && rect.height >= 1 && canvasBridge) {
+        paintBoardStroke(event, canvas, rect);
+        const ended = stroke.current;
+        const drawDot = Boolean(ended) && !moved.current;
+        if (drawDot && ended) strokeBetween(ended, ended, true);
+        const drew = Boolean(beforeSnap.current);
+        brushGap.current = false;
+        if (drew) finishStroke(moved.current || drawDot || gapped || Boolean(had));
+        else {
+          stroke.current = null;
+          penRaw.current = null;
+        }
+        return;
+      }
+      if (rect.width >= 1 && rect.height >= 1) {
+        brushGap.current = false;
+        const samples = eventPoints(event, canvas, rect);
+        if (!had) {
+          if (samples.length) extendStroke(samples, true);
+          finishStroke(true);
+          return;
+        }
+        if (samples.length) extendStroke(samples, false);
+        const drawDot = !moved.current;
+        if (drawDot && had) strokeBetween(had, had, true);
+        finishStroke(moved.current || drawDot);
+        return;
+      }
     }
-    const drawDot = !moved.current;
-    if (drawDot) strokeBetween(had, had, true);
-    finishStroke(moved.current || drawDot);
+    brushGap.current = false;
+    finishStroke(Boolean(had) || moved.current || gapped);
   };
   inputRef.current.cancel = () => {
+    approach.current = null;
+    penRaw.current = null;
+    if (moveDragRef.current) {
+      endMoveDrag(false);
+      return;
+    }
+    const gapped = brushGap.current;
+    brushGap.current = false;
+    if (shapeDrag.current) {
+      shapeDrag.current = null;
+      setShapeDraft(null);
+      activePointer.current = null;
+      return;
+    }
     const gesture = selectGesture.current;
     if (gesture) {
       selectGesture.current = null;
@@ -1422,8 +2397,8 @@ export function ImageInk({
       handed.current = false;
       return;
     }
-    const record = Boolean(stroke.current && moved.current);
-    if (stroke.current) finishStroke(record);
+    const record = Boolean((stroke.current && moved.current) || gapped);
+    if (stroke.current || gapped) finishStroke(record);
   };
 
   useEffect(() => {
@@ -1452,6 +2427,7 @@ export function ImageInk({
       flushRect();
     };
     const lost = (event: PointerEvent) => {
+      if (event.buttons !== 0) return;
       const id = event.pointerId;
       queueMicrotask(() => {
         if (activePointer.current === id) inputRef.current.cancel(event);
@@ -1521,6 +2497,97 @@ export function ImageInk({
         }),
       );
     };
+    const stage = canvas.closest(".canvas-stage") as HTMLElement | null;
+    const stageDown = (event: PointerEvent) => {
+      if (handNowRef.current) return;
+      const gate = gateRef.current;
+      if (!gate.board || !gate.live || !gate.armed || gate.image) return;
+      if (event.button !== 0) return;
+      if (approach.current || activePointer.current !== null) return;
+      const node = canvasRef.current;
+      if (!node) return;
+      const rect = node.getBoundingClientRect();
+      rectRef.current = rect;
+      rectAt.current = performance.now();
+      if (rect.width < 1 || rect.height < 1 || clientInside(rect, event.clientX, event.clientY)) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest("button, a, input, textarea, select, label")) return;
+      event.preventDefault();
+      if (event.currentTarget instanceof Element) {
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          /* the pointer can already be gone */
+        }
+      }
+      inputRef.current.begin(event, true);
+    };
+    const stageMove = (event: PointerEvent) => {
+      const pending = approach.current;
+      if (pending && pending.pointerId === event.pointerId) {
+        const node = canvasRef.current;
+        if (!node) return;
+        const rect = node.getBoundingClientRect();
+        rectRef.current = rect;
+        rectAt.current = performance.now();
+        if (!clientInside(rect, event.clientX, event.clientY)) return;
+        inputRef.current.begin(event, true);
+        if (activePointer.current === event.pointerId) approach.current = null;
+        return;
+      }
+      if (activePointer.current === event.pointerId && event.currentTarget instanceof Element && event.currentTarget.hasPointerCapture(event.pointerId)) {
+        inputRef.current.move(event);
+      }
+    };
+    const stageUp = (event: PointerEvent) => {
+      const pending = approach.current;
+      if (pending && pending.pointerId === event.pointerId) {
+        approach.current = null;
+        return;
+      }
+      if (activePointer.current === event.pointerId && event.currentTarget instanceof Element && event.currentTarget.hasPointerCapture(event.pointerId)) {
+        inputRef.current.up(event);
+      }
+    };
+    const stageCancel = (event: PointerEvent) => {
+      if (approach.current?.pointerId === event.pointerId) approach.current = null;
+      if (activePointer.current === event.pointerId) inputRef.current.cancel(event);
+    };
+    const follow = (event: PointerEvent) => {
+      if (!stage || !gateRef.current.board) return;
+      const node = canvasRef.current;
+      if (!node) return;
+      if (stage.hasPointerCapture(event.pointerId) || node.hasPointerCapture(event.pointerId)) return;
+      const pending = approach.current;
+      const active = activePointer.current === event.pointerId;
+      if (!pending && !active) return;
+      const rect = node.getBoundingClientRect();
+      if (rect.width >= 1 && clientInside(rect, event.clientX, event.clientY)) return;
+      if (event.type === "pointermove") {
+        if (!active) return;
+        inputRef.current.move(event);
+        return;
+      }
+      if (event.type === "pointerup") {
+        if (pending?.pointerId === event.pointerId) {
+          approach.current = null;
+          return;
+        }
+        if (active) inputRef.current.up(event);
+        return;
+      }
+      if (pending?.pointerId === event.pointerId) approach.current = null;
+      if (active) inputRef.current.cancel(event);
+    };
+    if (stage) {
+      stage.addEventListener("pointerdown", stageDown);
+      stage.addEventListener("pointermove", stageMove);
+      stage.addEventListener("pointerup", stageUp);
+      stage.addEventListener("pointercancel", stageCancel);
+      window.addEventListener("pointermove", follow, true);
+      window.addEventListener("pointerup", follow, true);
+      window.addEventListener("pointercancel", follow, true);
+    }
     canvas.addEventListener("pointerdown", down, listen);
     canvas.addEventListener("pointermove", move, listen);
     canvas.addEventListener("pointerup", up, listen);
@@ -1543,6 +2610,15 @@ export function ImageInk({
     wake();
     return () => {
       if (flushFrame) cancelAnimationFrame(flushFrame);
+      if (stage) {
+        stage.removeEventListener("pointerdown", stageDown);
+        stage.removeEventListener("pointermove", stageMove);
+        stage.removeEventListener("pointerup", stageUp);
+        stage.removeEventListener("pointercancel", stageCancel);
+        window.removeEventListener("pointermove", follow, true);
+        window.removeEventListener("pointerup", follow, true);
+        window.removeEventListener("pointercancel", follow, true);
+      }
       canvas.removeEventListener("pointerdown", down);
       canvas.removeEventListener("pointermove", move);
       canvas.removeEventListener("pointerup", up);
@@ -1566,6 +2642,10 @@ export function ImageInk({
   }, []);
 
   const lifting = lift !== null;
+  const floatUndo = Boolean(moveHolding && lift && (lift.dx !== 0 || lift.dy !== 0 || lift.scale !== 1 || lift.rotation !== 0));
+  const widthLabel = INK_WIDTHS.find((entry) => entry.id === widthId)?.label ?? "細";
+  const undoDisabled = (lifting && !floatUndo) || (canvasBridge?.history ? canvasBridge.history.blocked || (!canvasBridge.history.canUndo && !floatUndo) : !floatUndo && history.undo.length === 0);
+  const redoDisabled = lifting || (canvasBridge?.history ? canvasBridge.history.blocked || !canvasBridge.history.canRedo : history.redo.length === 0);
   const selectChrome = Boolean(live && !canvasBridge?.imageActive && (selection || draftShape || lift));
   useEffect(() => () => endLiftGesture(), []);
   useLayoutEffect(() => {
@@ -1631,6 +2711,7 @@ export function ImageInk({
   }, [liftGenNow, selection, histTick, draftShape, previewTick]);
 
   const outline = draftShape ?? (lift ? null : selection);
+  const slidingImages = tool === "move" && moveImagesRef.current;
   const bounds = selection ? selectionBounds(selection) : null;
   const popupBox = selection && lift ? transformedBounds(selection, lift) : bounds;
   const antStroke = 1.5 * uiScale;
@@ -1640,10 +2721,41 @@ export function ImageInk({
     <>
       <canvas
         ref={canvasRef}
-        className={["ink-layer", live ? "is-live" : "", shown || live ? "" : "is-off", brushLive ? "is-brush" : "", selectTool && live && !canvasBridge?.imageActive ? "is-select" : ""].filter(Boolean).join(" ")}
+        className={["ink-layer", live ? "is-live" : "", live || (shown && armed) ? "" : "is-off", brushLive ? "is-brush" : "", selectTool && live && !canvasBridge?.imageActive ? "is-select" : "", tool === "move" && live ? "is-move" : ""].filter(Boolean).join(" ")}
         style={style}
         aria-hidden={!live}
       />
+      {shapeDraft ? (
+        <svg className="ink-shape-preview" viewBox={`0 0 ${Math.max(1, pixelWidth)} ${Math.max(1, pixelHeight)}`} preserveAspectRatio="none" style={{ ...style, pointerEvents: "none" }} aria-hidden="true">
+          {shapeDraft.kind === "frame" ? (
+            <rect
+              x={Math.min(shapeDraft.x0, shapeDraft.x1)}
+              y={Math.min(shapeDraft.y0, shapeDraft.y1)}
+              width={Math.abs(shapeDraft.x1 - shapeDraft.x0)}
+              height={Math.abs(shapeDraft.y1 - shapeDraft.y0)}
+              fill="none"
+              stroke={color}
+              strokeWidth={lineWidth}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : shapeDraft.kind === "oval" && Math.abs(shapeDraft.x1 - shapeDraft.x0) >= 0.01 && Math.abs(shapeDraft.y1 - shapeDraft.y0) >= 0.01 ? (
+            <ellipse
+              cx={(shapeDraft.x0 + shapeDraft.x1) / 2}
+              cy={(shapeDraft.y0 + shapeDraft.y1) / 2}
+              rx={Math.abs(shapeDraft.x1 - shapeDraft.x0) / 2}
+              ry={Math.abs(shapeDraft.y1 - shapeDraft.y0) / 2}
+              fill="none"
+              stroke={color}
+              strokeWidth={lineWidth}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          ) : (
+            <line x1={shapeDraft.x0} y1={shapeDraft.y0} x2={shapeDraft.x1} y2={shapeDraft.y1} stroke={color} strokeWidth={lineWidth} strokeLinecap="round" strokeLinejoin="round" />
+          )}
+        </svg>
+      ) : null}
       {selectChrome ? (
         <div className="ink-select-host" style={hostStyle}>
           {lift && bounds ? (
@@ -1655,11 +2767,11 @@ export function ImageInk({
                 transform: `translate(${lift.dx * layoutRatio}px, ${lift.dy * layoutRatio}px) rotate(${lift.rotation}deg) scale(${lift.scale})`,
               }}
             />
-          ) : selection && !draftShape ? (
+          ) : selection && !draftShape && !slidingImages ? (
             <canvas ref={floatViewRef} className="ink-float" />
           ) : null}
           {outline ? (
-            <svg className="ink-ants" viewBox={`0 0 ${Math.max(1, pixelWidth)} ${Math.max(1, pixelHeight)}`} preserveAspectRatio="none">
+            <svg className={canvasBridge ? "ink-ants is-clipped" : "ink-ants"} viewBox={`0 0 ${Math.max(1, pixelWidth)} ${Math.max(1, pixelHeight)}`} preserveAspectRatio="none">
               {shapeNode(outline, "ink-ant-fill", 0)}
               {shapeNode(outline, "ink-ant ink-ant-dark", antStroke)}
               {shapeNode(outline, "ink-ant ink-ant-light", antStroke)}
@@ -1677,13 +2789,15 @@ export function ImageInk({
                 outlineOffset: `${(3 * uiScale) / Math.max(0.05, lift.scale)}px`,
                 transformOrigin: "center center",
                 transform: `translate(${lift.dx * layoutRatio}px, ${lift.dy * layoutRatio}px) rotate(${lift.rotation}deg) scale(${lift.scale})`,
+                pointerEvents: moveHolding ? "none" : "auto",
+                cursor: moveHolding ? "move" : undefined,
               }}
               onPointerDown={onLiftPointerDown}
             >
-              <button type="button" className="canvas-handle is-rotate" aria-label="回転" style={{ transform: `scale(${uiScale / Math.max(0.05, lift.scale)})` }} onPointerDown={onRotateDown}>
+              <button type="button" className="canvas-handle is-rotate" aria-label="回転" style={{ transform: `scale(${uiScale / Math.max(0.05, lift.scale)})` }} hidden={moveHolding} onPointerDown={onRotateDown}>
                 <RotateGlyph />
               </button>
-              <button type="button" className="canvas-handle is-scale" aria-label="拡大縮小" style={{ transform: `scale(${uiScale / Math.max(0.05, lift.scale)})` }} onPointerDown={onScaleDown}>
+              <button type="button" className="canvas-handle is-scale" aria-label="拡大縮小" style={{ transform: `scale(${uiScale / Math.max(0.05, lift.scale)})` }} hidden={moveHolding} onPointerDown={onScaleDown}>
                 <ScaleGlyph />
               </button>
             </div>
@@ -1707,10 +2821,14 @@ export function ImageInk({
                     キャンセル
                   </button>
                 </>
+              ) : tool === "move" ? (
+                <button type="button" onClick={dismissSelection}>
+                  キャンセル
+                </button>
               ) : (
                 <>
                   <button type="button" className="is-commit" onClick={beginLift}>
-                    移動
+                    {canvasBridge ? "移動・変形" : "移動"}
                   </button>
                   <button type="button" onClick={dismissSelection}>
                     キャンセル
@@ -1724,19 +2842,133 @@ export function ImageInk({
       {brushLive && typeof document !== "undefined"
         ? createPortal(<div ref={cursorRef} className={tool === "erase" ? "ink-brush-cursor is-erase" : "ink-brush-cursor"} aria-hidden="true" />, document.body)
         : null}
+      {live && armed && railRoot
+        ? createPortal(
+            <div className="canvas-rail-tools" role="toolbar" aria-label="描画ツール" onPointerDown={(event) => event.stopPropagation()}>
+              {canvasBridge ? (
+                <button
+                  type="button"
+                  className={canvasBridge.imageActive || slidingImages ? "is-on" : undefined}
+                  aria-pressed={canvasBridge.imageActive || slidingImages}
+                  title="画像編集"
+                  onClick={chooseImage}
+                >
+                  <CanvasToolIcon kind="image" />
+                  画像編集
+                </button>
+              ) : null}
+              <button type="button" className={!canvasBridge?.imageActive && tool === "pen" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "pen"} title="ペン" onClick={() => chooseDraw("pen")}>
+                <CanvasToolIcon kind="pen" />
+                ペン
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "erase" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "erase"} title="消しゴム" onClick={() => chooseDraw("erase")}>
+                <CanvasToolIcon kind="erase" />
+                消しゴム
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "line" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "line"} title="直線" onClick={() => chooseDraw("line")}>
+                <CanvasToolIcon kind="line" />
+                直線
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "frame" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "frame"} title="矩形" onClick={() => chooseDraw("frame")}>
+                <CanvasToolIcon kind="frame" />
+                矩形
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "oval" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "oval"} title="楕円" onClick={() => chooseDraw("oval")}>
+                <CanvasToolIcon kind="oval" />
+                楕円
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "rect" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "rect"} title="範囲選択" onClick={() => chooseDraw("rect")}>
+                <CanvasToolIcon kind="rect" />
+                範囲選択
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "lasso" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "lasso"} title="投げ縄" onClick={() => chooseDraw("lasso")}>
+                <CanvasToolIcon kind="lasso" />
+                投げ縄
+              </button>
+              <button type="button" className={tool === "move" ? "is-on" : undefined} aria-pressed={tool === "move"} title="移動" onClick={chooseMove}>
+                <CanvasToolIcon kind="move" />
+                移動
+              </button>
+              <button type="button" className={!canvasBridge?.imageActive && tool === "hand" ? "is-on" : undefined} aria-pressed={!canvasBridge?.imageActive && tool === "hand"} title="手のひら" onClick={() => chooseDraw("hand")}>
+                <CanvasToolIcon kind="hand" />
+                手のひら
+              </button>
+            </div>,
+            railRoot,
+          )
+        : null}
+      {widthPop && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={widthPopRef}
+              className="canvas-width-pop"
+              role="dialog"
+              aria-label="太さ"
+              style={{
+                left: widthPop.left,
+                top: widthPop.top,
+                visibility: widthPop.placed ? "visible" : "hidden",
+                pointerEvents: widthPop.placed ? "auto" : "none",
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+            >
+              {INK_WIDTHS.map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  className={widthId === entry.id ? "is-on" : undefined}
+                  aria-pressed={widthId === entry.id}
+                  onClick={() => {
+                    setWidthId(entry.id);
+                    setWidthPop(null);
+                  }}
+                >
+                  {entry.label}
+                </button>
+              ))}
+            </div>,
+            document.body,
+          )
+        : null}
       {live && armed && toolsRoot
         ? createPortal(
             <div className="ink-tools" role="toolbar" aria-label="ペン書き込み">
+              {railRoot ? (
+                <>
+                  <div className="ink-history-split" role="group" aria-label="履歴">
+                    <button type="button" onClick={undo} disabled={undoDisabled}>
+                      戻す
+                    </button>
+                    <button type="button" onClick={redo} disabled={redoDisabled}>
+                      やり直す
+                    </button>
+                  </div>
+                  <button
+                    ref={widthBtnRef}
+                    type="button"
+                    className={widthPop ? "ink-width-btn is-on" : "ink-width-btn"}
+                    aria-expanded={widthPop !== null}
+                    aria-haspopup="dialog"
+                    aria-label={`太さ ${widthLabel}`}
+                    title="太さ"
+                    onClick={() => {
+                      if (widthPop) setWidthPop(null);
+                      else openWidthPop();
+                    }}
+                  >
+                    <span>太さ</span>
+                    <span className="ink-width-value">{widthLabel}</span>
+                  </button>
+                </>
+              ) : (
+                <>
               <div className="ink-widths" role="group" aria-label="描画ツール">
                 {canvasBridge ? (
                   <button
                     type="button"
                     className={canvasBridge.imageActive ? "is-on" : undefined}
                     aria-pressed={canvasBridge.imageActive}
-                    onClick={() => {
-                      if (holdRef.current || liftRef.current) cancelLift();
-                      canvasBridge.onImageTool();
-                    }}
+                    onClick={chooseImage}
                   >
                     画像編集
                   </button>
@@ -1767,6 +2999,8 @@ export function ImageInk({
                   </button>
                 ))}
               </div>
+                </>
+              )}
               <div className="ink-palette-wrap" ref={paletteRef}>
                 <button
                   type="button"
@@ -1799,12 +3033,16 @@ export function ImageInk({
               <button type="button" onClick={clearAll} disabled={lifting}>
                 全消去
               </button>
-              <button type="button" onClick={undo} disabled={lifting || (canvasBridge?.history ? canvasBridge.history.blocked || !canvasBridge.history.canUndo : history.undo.length === 0)}>
+              {railRoot ? null : (
+                <>
+              <button type="button" onClick={undo} disabled={undoDisabled}>
                 アンドゥ
               </button>
-              <button type="button" onClick={redo} disabled={lifting || (canvasBridge?.history ? canvasBridge.history.blocked || !canvasBridge.history.canRedo : history.redo.length === 0)}>
+              <button type="button" onClick={redo} disabled={redoDisabled}>
                 リドゥ
               </button>
+                </>
+              )}
               <div className="ink-steady">
                 <span className="ink-steady-label">手ぶれ</span>
                 <div className="ink-widths" role="group" aria-label="手ぶれ補正">

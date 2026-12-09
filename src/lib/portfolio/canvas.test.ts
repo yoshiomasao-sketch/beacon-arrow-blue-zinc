@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  CANVAS_DEFAULT_ORIENTATION,
+  CANVAS_GALLERY_SHARE,
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   canvasSize,
   centerSplit,
+  PIXEL_GALLERY_SHARE,
   STUDIO_GALLERY_SHARE,
   containedCenter,
   fittedPlacementSize,
@@ -30,7 +33,10 @@ describe("canvas placements", () => {
   it("keeps A4 ratio when the sheet is turned sideways", () => {
     assert.deepEqual(canvasSize("portrait"), { width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
     assert.deepEqual(canvasSize("landscape"), { width: CANVAS_HEIGHT, height: CANVAS_WIDTH });
+    const fresh = canvasSize(CANVAS_DEFAULT_ORIENTATION);
+    assert.ok(fresh.width > fresh.height);
     assert.equal(parseOrientation("landscape"), "landscape");
+    assert.equal(parseOrientation("portrait"), "portrait");
     assert.equal(parseOrientation(""), "portrait");
     const turned = fittedPlacementSize(200, 100, CANVAS_HEIGHT, CANVAS_WIDTH);
     assert.equal(turned.width / turned.height, 2);
@@ -199,6 +205,8 @@ describe("canvas placements", () => {
 
   it("keeps the gallery and canvas ratio until a side hits its minimum", () => {
     assert.equal(centerSplit(1212, STUDIO_GALLERY_SHARE), 1 / 3);
+    assert.equal(centerSplit(1212, CANVAS_GALLERY_SHARE), 2 / 5);
+    assert.equal(centerSplit(1212, PIXEL_GALLERY_SHARE), 1 / 4);
     assert.equal(centerSplit(1012, 0.5), 0.5);
     assert.equal(centerSplit(1012, 0.3), 0.3);
     assert.equal(centerSplit(1012, 0.1), 220 / 1000);

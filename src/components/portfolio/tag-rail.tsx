@@ -104,6 +104,7 @@ export function TagRail({
   viewer = false,
   slide = null,
   locked = false,
+  frozen = false,
 }: {
   tags: Tag[];
   folders: TagFolder[];
@@ -125,6 +126,7 @@ export function TagRail({
   viewer?: boolean;
   slide?: { x: number; animate: boolean } | null;
   locked?: boolean;
+  frozen?: boolean;
 }) {
   const [draft, setDraft] = useState("");
   const [composer, setComposer] = useState<"tag" | "folder" | null>(null);
@@ -153,6 +155,17 @@ export function TagRail({
   };
 
   useEffect(() => {
+    if (!frozen) return;
+    setComposer(null);
+    setDraft("");
+    setEditing(null);
+    setPendingFolder(null);
+    slotKeyRef.current = "";
+    setSlot(null);
+    setDragId(null);
+  }, [frozen]);
+
+  useEffect(() => {
     if (!open) setPendingFolder(null);
   }, [open]);
 
@@ -179,7 +192,7 @@ export function TagRail({
   }, [composer]);
 
   const finishEdit = (id: string, name: string) => {
-    if (commitRef.current) return;
+    if (frozen || commitRef.current) return;
     commitRef.current = true;
     const trimmed = name.trim();
     const current = tags.find((tag) => tag.id === id)?.name ?? "";
@@ -191,6 +204,7 @@ export function TagRail({
   };
 
   const openComposer = (next: "tag" | "folder") => {
+    if (frozen) return;
     setComposer(next);
     setDraft("");
   };
@@ -201,7 +215,7 @@ export function TagRail({
   const marks = slot?.kind === "insert" ? slot.marks : [];
 
   const startDrag = (tag: Tag) => (event: ReactDragEvent<HTMLElement>) => {
-    if (viewer) {
+    if (viewer || frozen) {
       event.preventDefault();
       return;
     }
@@ -217,12 +231,12 @@ export function TagRail({
   };
 
   const allowTagDrop = (event: ReactDragEvent<HTMLElement>) => {
-    if (viewer || !eventIsTagDrag(event.dataTransfer?.types)) return;
+    if (frozen || viewer || !eventIsTagDrag(event.dataTransfer?.types)) return;
     event.preventDefault();
   };
 
   const previewTagDrop = (event: ReactDragEvent<HTMLElement>) => {
-    if (viewer || !eventIsTagDrag(event.dataTransfer?.types)) return;
+    if (frozen || viewer || !eventIsTagDrag(event.dataTransfer?.types)) return;
     event.preventDefault();
     if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
     const root = scrollRef.current;
@@ -232,7 +246,7 @@ export function TagRail({
   };
 
   const commitTagDrop = (event: ReactDragEvent<HTMLElement>) => {
-    if (!eventIsTagDrag(event.dataTransfer?.types)) return;
+    if (frozen || !eventIsTagDrag(event.dataTransfer?.types)) return;
     event.preventDefault();
     const root = scrollRef.current;
     const id = event.dataTransfer.getData(TAG_DRAG) || currentTagDrag();
@@ -284,7 +298,7 @@ export function TagRail({
         <div
           className={["tag-chip", selected.includes(tag.id) ? "is-current" : "", hidden.includes(tag.id) ? "is-hidden" : "", dragId === tag.id ? "is-dragging" : ""].filter(Boolean).join(" ")}
           style={{ background: tag.color, color: inkOn(tag.color) }}
-          draggable={!viewer}
+          draggable={!viewer && !frozen}
           onDragStart={startDrag(tag)}
           onDragEnd={() => {
             endTagDrag();
@@ -294,19 +308,19 @@ export function TagRail({
           <button
             type="button"
             className="tag-chip-main"
-            draggable={!viewer}
+            draggable={!viewer && !frozen}
             aria-pressed={selected.includes(tag.id)}
             title={selected.includes(tag.id) ? "もう一度押すと選択を外す" : "クリックで選択タグに追加"}
             onDragStart={startDrag(tag)}
             onClick={() => {
-              if (dragged.current) {
+              if (frozen || dragged.current) {
                 dragged.current = false;
                 return;
               }
               onSelect(tag.id);
             }}
             onDoubleClick={() => {
-              if (viewer) return;
+              if (viewer || frozen) return;
               commitRef.current = false;
               setEditing(tag.id);
               setEditName(tag.name);
@@ -317,14 +331,14 @@ export function TagRail({
           <button
             type="button"
             className="tag-chip-neg"
-            draggable={!viewer}
+            draggable={!viewer && !frozen}
             aria-pressed={hidden.includes(tag.id)}
             aria-label={hidden.includes(tag.id) ? `${tag.name}のネガティブを外す` : `${tag.name}をネガティブにする`}
             title={hidden.includes(tag.id) ? "もう一度押すとネガティブを外す" : "ネガティブタグにする"}
             onDragStart={startDrag(tag)}
             onClick={(event) => {
               event.stopPropagation();
-              if (dragged.current) {
+              if (frozen || dragged.current) {
                 dragged.current = false;
                 return;
               }
@@ -343,6 +357,7 @@ export function TagRail({
         className="tag-delete"
         aria-label={`${tag.name}を削除`}
         onClick={() => {
+          if (frozen) return;
           if (window.confirm(`タグ「${tag.name}」を削除しますか？画像から外れます。`)) onDelete(tag.id);
         }}
       >
@@ -355,13 +370,13 @@ export function TagRail({
 
   if (!open && !slide) {
     return (
-      <aside className={locked ? "tag-rail is-collapsed is-locked" : "tag-rail is-collapsed"} aria-label="タグ">
+      <aside className={["tag-rail is-collapsed", locked ? "is-locked" : "", frozen ? "is-frozen" : ""].filter(Boolean).join(" ")} aria-label="タグ" inert={frozen || undefined} aria-disabled={frozen || undefined}>
         <Button
           variant="quiet"
           aria-label={locked ? "拡大表示中はタグを開けません" : "タグを表示"}
-          aria-disabled={locked || undefined}
+          aria-disabled={locked || frozen || undefined}
           onClick={() => {
-            if (!locked) onToggle();
+            if (!locked && !frozen) onToggle();
           }}
         >
           {locked ? <Ban className="size-4" aria-hidden="true" /> : <PanelRightOpen className="size-4" aria-hidden="true" />}
@@ -373,16 +388,21 @@ export function TagRail({
 
   return (
     <aside
-      className="tag-rail"
+      className={frozen ? "tag-rail is-frozen" : "tag-rail"}
       style={{
         width,
         transform: slide ? `translate3d(${slide.x}px,0,0)` : undefined,
         transition: slide ? (slide.animate ? "transform 220ms ease-out" : "none") : undefined,
       }}
       aria-label="タグ"
+      inert={frozen || undefined}
+      aria-disabled={frozen || undefined}
     >
       <div className="tag-rail-head">
-        <Button variant="quiet" aria-label="タグをしまう" onClick={onToggle}>
+        <Button variant="quiet" aria-label="タグをしまう" disabled={frozen} onClick={() => {
+          if (frozen) return;
+          onToggle();
+        }}>
           <PanelRightClose className="size-4" aria-hidden="true" />
         </Button>
         <h2>タグ</h2>
@@ -422,7 +442,7 @@ export function TagRail({
         ) : (
           <div className="tag-create-actions">
             <Button variant="quiet" onClick={() => openComposer("tag")}>
-              作成
+              新規タグ作成
             </Button>
             <Button variant="quiet" onClick={() => openComposer("folder")}>
               フォルダ作成
@@ -443,7 +463,10 @@ export function TagRail({
           {folders.map((folder) => (
             <li key={folder.id} className="tag-folder-block" data-folder-id={folder.id}>
               <div className={slot?.kind === "folder" && slot.folderId === folder.id ? "tag-folder is-hot" : "tag-folder"}>
-                <button type="button" className="tag-folder-toggle" aria-expanded={folder.open} onClick={() => onToggleFolder(folder.id)}>
+                <button type="button" className="tag-folder-toggle" aria-expanded={folder.open} disabled={frozen} onClick={() => {
+                  if (frozen) return;
+                  onToggleFolder(folder.id);
+                }}>
                   <Folder className="size-4" aria-hidden="true" />
                   <span className="tag-folder-name">{folder.name}</span>
                   <span className="tag-count">{tagsIn(folder.id).length}</span>
@@ -456,6 +479,7 @@ export function TagRail({
                   aria-label={`${folder.name}を削除`}
                   aria-expanded={pendingFolder?.id === folder.id}
                   onClick={(event) => {
+                    if (frozen) return;
                     setPendingFolder({
                       id: folder.id,
                       name: folder.name,
@@ -484,6 +508,7 @@ export function TagRail({
           onConfirm={() => {
             const id = pendingFolder.id;
             setPendingFolder(null);
+            if (frozen) return;
             onDeleteFolder(id);
           }}
         />

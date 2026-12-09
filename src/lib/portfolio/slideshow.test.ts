@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { advanceDeck, clampSlideSeconds, slideshowCandidates, startDeck } from "./slideshow.ts";
+import { advanceDeck, clampPickCount, clampSlideSeconds, layoutRandomPick, pickImagePlacement, pickRandomIndexes, slideshowCandidates, startDeck } from "./slideshow.ts";
 
 describe("slideshow candidates", () => {
   it("keeps gallery order and drops video", () => {
@@ -64,6 +64,57 @@ describe("slideshow order", () => {
       second.push(cursor.deck[cursor.at] ?? -1);
     }
     assert.equal(new Set(second).size, 5);
+  });
+});
+
+describe("random pick", () => {
+  it("clamps the pick count to 1 through 5", () => {
+    assert.equal(clampPickCount(3), 3);
+    assert.equal(clampPickCount(1), 1);
+    assert.equal(clampPickCount(5), 5);
+    assert.equal(clampPickCount(0), 1);
+    assert.equal(clampPickCount(9), 3);
+    assert.equal(clampPickCount(Number.NaN), 3);
+  });
+
+  it("draws a sample without repeating an image", () => {
+    const picked = pickRandomIndexes(8, 3, mulberry(4));
+    assert.equal(picked.length, 3);
+    assert.equal(new Set(picked).size, 3);
+    for (const index of picked) assert.ok(index >= 0 && index < 8);
+    assert.deepEqual(pickRandomIndexes(2, 5, mulberry(1)).length, 2);
+    assert.deepEqual(pickRandomIndexes(0, 3), []);
+  });
+
+  it("fills the width in one row and keeps each aspect", () => {
+    const frames = layoutRandomPick([1, 1, 1], { width: 308, height: 1000 }, 4);
+    assert.equal(frames.length, 3);
+    assert.ok(Math.abs(frames[0]!.width - 100) < 0.001);
+    assert.ok(Math.abs(frames[0]!.height - 100) < 0.001);
+    assert.ok(Math.abs(frames[0]!.x) < 0.001);
+    assert.ok(Math.abs(frames[1]!.x - 104) < 0.001);
+    assert.ok(frames[0]!.y > 0);
+    assert.ok(Math.abs(frames[2]!.x + frames[2]!.width - 308) < 0.001);
+  });
+
+  it("shrinks a row that would be taller than the screen", () => {
+    const frames = layoutRandomPick([1, 2], { width: 1000, height: 100 }, 0);
+    assert.equal(frames.length, 2);
+    assert.ok(Math.abs(frames[0]!.height - 100) < 0.001);
+    assert.ok(Math.abs(frames[0]!.width - 100) < 0.001);
+    assert.ok(Math.abs(frames[1]!.width / frames[1]!.height - 2) < 0.001);
+    assert.ok(frames[0]!.x > 0);
+    assert.ok(frames[1]!.x + frames[1]!.width < 1000);
+  });
+
+  it("enlarges small pixel art on whole pixels and leaves photos filling the frame", () => {
+    const dot = pickImagePlacement({ width: 100, height: 80 }, 16, 16, true);
+    assert.equal(dot.width, 80);
+    assert.equal(dot.height, 80);
+    assert.equal(dot.x, 10);
+    assert.equal(dot.y, 0);
+    const photo = pickImagePlacement({ width: 100, height: 80 }, 1600, 900, false);
+    assert.deepEqual(photo, { x: 0, y: 0, width: 100, height: 80 });
   });
 });
 

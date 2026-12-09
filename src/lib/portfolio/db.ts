@@ -1,4 +1,7 @@
 import { descendantFolderIds, normalizeFolderView, normalizeFolders, normalizeMeta, normalizeTag, normalizeTagFolder, sortByOrder } from "./logic.ts";
+import type { ColorMatchRow } from "./color-match.ts";
+import type { ShapeFeature } from "./shape-match.ts";
+import type { ToneField } from "./tone-match.ts";
 import type { AppStorageUsage, BrowserStorageUsage, StorageSnapshot } from "./storage-usage.ts";
 import type { Folder, FolderView, ImageMeta, Tag, TagFolder } from "./types.ts";
 import type { BackupSetting, BackupView, LibraryDump, ParsedBackup } from "./backup.ts";
@@ -11,7 +14,7 @@ import { batchImageIndexes, RestoreFailure } from "./backup.ts";
  * localStorage is intentionally unused — image bodies must not go there.
  */
 
-const DB_VERSION = 6;
+const DB_VERSION = 9;
 
 /** Tab 1 keeps the original names. Tabs 2 and 3 have their own swap pairs. */
 const TAB_SLOTS = {
@@ -274,6 +277,15 @@ function upgradeLibrary(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains("imageInk")) {
     db.createObjectStore("imageInk", { keyPath: "id" });
   }
+  if (!db.objectStoreNames.contains("colorMatch")) {
+    db.createObjectStore("colorMatch", { keyPath: "id" });
+  }
+  if (!db.objectStoreNames.contains("shapeMatch")) {
+    db.createObjectStore("shapeMatch", { keyPath: "id" });
+  }
+  if (!db.objectStoreNames.contains("toneMatch")) {
+    db.createObjectStore("toneMatch", { keyPath: "id" });
+  }
 }
 
 const LIBRARY_OPEN_TIMEOUT_MS = 8000;
@@ -416,13 +428,203 @@ export function deleteImage(id: string): Promise<void> {
   return getDb().then(
     (db) =>
       new Promise((resolve, reject) => {
-        const tx = openWrite(db, ["imageMeta", "imageBlobs", "imageInk"]);
+        const stores = ["imageMeta", "imageBlobs", "imageInk"];
+        if (db.objectStoreNames.contains("colorMatch")) stores.push("colorMatch");
+        if (db.objectStoreNames.contains("shapeMatch")) stores.push("shapeMatch");
+        if (db.objectStoreNames.contains("toneMatch")) stores.push("toneMatch");
+        const tx = openWrite(db, stores);
         tx.objectStore("imageMeta").delete(id);
         tx.objectStore("imageBlobs").delete(id);
         tx.objectStore("imageInk").delete(id);
+        if (db.objectStoreNames.contains("colorMatch")) tx.objectStore("colorMatch").delete(id);
+        if (db.objectStoreNames.contains("shapeMatch")) tx.objectStore("shapeMatch").delete(id);
+        if (db.objectStoreNames.contains("toneMatch")) tx.objectStore("toneMatch").delete(id);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error ?? new Error("delete failed"));
         tx.onabort = () => reject(tx.error ?? new Error("delete aborted"));
+      }),
+  );
+}
+
+export function readColorMatches(): Promise<ColorMatchRow[]> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("colorMatch")) {
+          resolve([]);
+          return;
+        }
+        const tx = db.transaction("colorMatch", "readonly");
+        const req = tx.objectStore("colorMatch").getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ColorMatchRow[]) : []);
+        req.onerror = () => reject(req.error ?? new Error("color read failed"));
+      }),
+  );
+}
+
+export function writeColorMatch(row: ColorMatchRow): Promise<void> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("colorMatch")) {
+          reject(new Error("color store missing"));
+          return;
+        }
+        const tx = openWrite(db, "colorMatch");
+        tx.objectStore("colorMatch").put(row);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("color write failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("color write aborted"));
+      }),
+  );
+}
+
+export function deleteColorMatches(ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return Promise.resolve();
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("colorMatch")) {
+          resolve();
+          return;
+        }
+        const tx = openWrite(db, "colorMatch");
+        for (const id of ids) tx.objectStore("colorMatch").delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("color delete failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("color delete aborted"));
+      }),
+  );
+}
+
+export type ShapeMatchRow = {
+  id: string;
+  stamp: string;
+  status: "ready" | "failed";
+  feature: ShapeFeature | null;
+};
+
+export function readShapeMatches(): Promise<ShapeMatchRow[]> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("shapeMatch")) {
+          resolve([]);
+          return;
+        }
+        const tx = db.transaction("shapeMatch", "readonly");
+        const req = tx.objectStore("shapeMatch").getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ShapeMatchRow[]) : []);
+        req.onerror = () => reject(req.error ?? new Error("shape read failed"));
+      }),
+  );
+}
+
+export function readShapeMatch(id: string): Promise<ShapeMatchRow | null> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("shapeMatch")) {
+          resolve(null);
+          return;
+        }
+        const tx = db.transaction("shapeMatch", "readonly");
+        const req = tx.objectStore("shapeMatch").get(id);
+        req.onsuccess = () => resolve((req.result as ShapeMatchRow | undefined) ?? null);
+        req.onerror = () => reject(req.error ?? new Error("shape read failed"));
+      }),
+  );
+}
+
+export function writeShapeMatch(row: ShapeMatchRow): Promise<void> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("shapeMatch")) {
+          reject(new Error("shape store missing"));
+          return;
+        }
+        const tx = openWrite(db, "shapeMatch");
+        tx.objectStore("shapeMatch").put(row);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("shape write failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("shape write aborted"));
+      }),
+  );
+}
+
+export function deleteShapeMatches(ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return Promise.resolve();
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("shapeMatch")) {
+          resolve();
+          return;
+        }
+        const tx = openWrite(db, "shapeMatch");
+        for (const id of ids) tx.objectStore("shapeMatch").delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("shape delete failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("shape delete aborted"));
+      }),
+  );
+}
+
+export type ToneMatchRow = {
+  id: string;
+  stamp: string;
+  status: "ready" | "failed";
+  feature: ToneField | null;
+};
+
+export function readToneMatches(): Promise<ToneMatchRow[]> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("toneMatch")) {
+          resolve([]);
+          return;
+        }
+        const tx = db.transaction("toneMatch", "readonly");
+        const req = tx.objectStore("toneMatch").getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ToneMatchRow[]) : []);
+        req.onerror = () => reject(req.error ?? new Error("tone read failed"));
+      }),
+  );
+}
+
+export function writeToneMatch(row: ToneMatchRow): Promise<void> {
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("toneMatch")) {
+          reject(new Error("tone store missing"));
+          return;
+        }
+        const tx = openWrite(db, "toneMatch");
+        tx.objectStore("toneMatch").put(row);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("tone write failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("tone write aborted"));
+      }),
+  );
+}
+
+export function deleteToneMatches(ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return Promise.resolve();
+  return getDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        if (!db.objectStoreNames.contains("toneMatch")) {
+          resolve();
+          return;
+        }
+        const tx = openWrite(db, "toneMatch");
+        for (const id of ids) tx.objectStore("toneMatch").delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error("tone delete failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("tone delete aborted"));
       }),
   );
 }

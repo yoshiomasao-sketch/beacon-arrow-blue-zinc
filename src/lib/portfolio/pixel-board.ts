@@ -7,13 +7,13 @@
 export const PIXEL_SIZES = [32, 64, 96, 128, 160, 192, 224, 256] as const;
 export type PixelSize = (typeof PIXEL_SIZES)[number];
 
-/** Each side of a canvas. Stored documents may still be up to 512. New choices stop at 128. */
+/** Each side of a canvas. New choices stop at 256. Stored documents may still be up to 512. */
 export const PIXEL_CANVAS_MIN = 1;
 export const PIXEL_CANVAS_MAX = 512;
-export const PIXEL_CANVAS_LIMIT = 128;
+export const PIXEL_CANVAS_LIMIT = 256;
 export const PIXEL_CANVAS_STEP = 16;
 
-/** 16, 32, … 128. A current size outside that list stays visible so an existing canvas is not forced smaller. */
+/** 16, 32, … 256. A current size outside that list stays visible so an existing canvas is not forced smaller. */
 export function canvasSizeChoices(current: number): number[] {
   const options: number[] = [];
   for (let edge = PIXEL_CANVAS_STEP; edge <= PIXEL_CANVAS_LIMIT; edge += PIXEL_CANVAS_STEP) options.push(edge);
@@ -22,6 +22,23 @@ export function canvasSizeChoices(current: number): number[] {
     options.sort((a, b) => a - b);
   }
   return options;
+}
+
+/**
+ * A newly chosen canvas may use any integer width and height up to the create limit.
+ * The two sides are judged separately. An existing stored edge above the limit is not accepted here.
+ */
+export function newCanvasSize(width: number, height: number): { width: number; height: number } | null {
+  const nextW = clampCanvasEdge(width);
+  const nextH = clampCanvasEdge(height);
+  if (nextW == null || nextH == null || nextW > PIXEL_CANVAS_LIMIT || nextH > PIXEL_CANVAS_LIMIT) return null;
+  return { width: nextW, height: nextH };
+}
+
+/** Square tabs inherit a legacy preset size. Anything else, including a 512 square, starts at 64. */
+export function newTabEdge(width: number, height: number): number {
+  const edge = width === height && isPixelSize(width) ? width : 64;
+  return Math.min(edge, PIXEL_CANVAS_LIMIT);
 }
 
 export type PixelGrid = { width: number; height: number };
@@ -1203,21 +1220,22 @@ export function planReducedImage(
   buffers: readonly Uint8ClampedArray[],
   count: ReducedCount,
   tune?: ReducePlanTune,
+  samples?: readonly PaletteSample[] | null,
 ): ReducedPalette {
-  const samples = collectOpaqueSamples(buffers);
+  const colors = samples ?? collectOpaqueSamples(buffers);
   const hue = tune?.hue ?? null;
   const value = tune?.value === true && (count === 16 || count === 32);
-  if (samples.length <= count) {
-    const exact = samples.map(({ r, g, b }) => ({ r, g, b }));
+  if (colors.length <= count) {
+    const exact = colors.map(({ r, g, b }) => ({ r, g, b }));
     if (!hue) return paletteFromColors(exact, count);
-    return paletteFromColors(fillHuePalette(exact, exact, count, samples, false), count);
+    return paletteFromColors(fillHuePalette(exact, exact, count, colors, false), count);
   }
-  const family = hue ? hueFamilyMeans(samples, hue, count, value) : [];
-  const plainMeans = medianCutPalette(samples, count, value);
-  const plainUsed = usedReducedColors(samples, plainMeans, value);
+  const family = hue ? hueFamilyMeans(colors, hue, count, value) : [];
+  const plainMeans = medianCutPalette(colors, count, value);
+  const plainUsed = usedReducedColors(colors, plainMeans, value);
   if (!hue || family.length === 0) return paletteFromColors(plainUsed, count, value);
-  const usedHue = usedReducedColors(samples, family, value);
-  return paletteFromColors(fillHuePalette(usedHue, plainUsed, count, samples, value), count, value);
+  const usedHue = usedReducedColors(colors, family, value);
+  return paletteFromColors(fillHuePalette(usedHue, plainUsed, count, colors, value), count, value);
 }
 
 /** True when every opaque dot already uses one of these slots. Clear cells are ignored. */
@@ -1258,6 +1276,89 @@ export function gradeReducePixels(data: Uint8ClampedArray, brightness: number, c
 }
 
 /**
+ * Graded copies and the opaque-color tally for one reduce preview.
+ * `sources` are the untouched layer buffers, in the order the preview scans them.
+ * The same source objects, brightness, and contrast reuse both results.
+ * A new source object, even with the same bytes, builds them again.
+ */
+export type ReducePrep = {
+  sources: readonly Uint8ClampedArray[];
+  brightness: number;
+  contrast: number;
+  graded: Uint8ClampedArray[];
+  samples: PaletteSample[];
+};
+
+export function prepareReduceWork(
+  sources: readonly Uint8ClampedArray[],
+  brightness: number,
+  contrast: number,
+  cache: ReducePrep | null,
+): { prep: ReducePrep; reused: boolean; graded: boolean; collected: boolean } {
+  const bright = Math.min(100, Math.max(-100, Math.round(brightness)));
+  const tone = Math.min(100, Math.max(-100, Math.round(contrast)));
+  if (
+    cache &&
+    cache.brightness === bright &&
+    cache.contrast === tone &&
+    cache.sources.length === sources.length &&
+    cache.sources.every((buffer, index) => buffer === sources[index])
+  ) {
+    return { prep: cache, reused: true, graded: false, collected: false };
+  }
+  const gradedBuffers = sources.map((buffer) => new Uint8ClampedArray(buffer));
+  const needsGrade = bright !== 0 || tone !== 0;
+  if (needsGrade) {
+    for (const buffer of gradedBuffers) gradeReducePixels(buffer, bright, tone);
+  }
+  const prep: ReducePrep = {
+    sources,
+    brightness: bright,
+    contrast: tone,
+    graded: gradedBuffers,
+    samples: collectOpaqueSamples(gradedBuffers),
+  };
+  return { prep, reused: false, graded: needsGrade, collected: true };
+}
+
+/** Palette built from one `ReducePrep`. Count, hue, and value are part of the key. */
+export type ReducePaletteCache = {
+  prep: ReducePrep;
+  count: ReducedCount;
+  hueKey: string;
+  value: boolean;
+  palette: ReducedPalette;
+};
+
+function paletteHueKey(hue: { r: number; g: number; b: number } | null): string {
+  if (!hue) return "";
+  return `${hue.r & 255},${hue.g & 255},${hue.b & 255}`;
+}
+
+/**
+ * Reuse a median-cut palette while the graded samples, color count, hue, and value stay the same.
+ * The stored palette is never returned, so later edits cannot change the cache.
+ */
+export function prepareReducePalette(
+  prep: ReducePrep,
+  count: ReducedCount,
+  tune: ReducePlanTune | undefined,
+  cache: ReducePaletteCache | null,
+): { cache: ReducePaletteCache; reused: boolean; palette: ReducedPalette } {
+  const hue = tune?.hue ?? null;
+  const value = tune?.value === true;
+  const hueKey = paletteHueKey(hue);
+  if (cache && cache.prep === prep && cache.count === count && cache.hueKey === hueKey && cache.value === value) {
+    const palette = cloneReducedPalette(cache.palette);
+    if (palette) return { cache, reused: true, palette };
+  }
+  const built = planReducedImage(prep.graded, count, { hue, value }, prep.samples);
+  const stored = cloneReducedPalette(built) ?? built;
+  const palette = cloneReducedPalette(stored) ?? stored;
+  return { cache: { prep, count, hueKey, value, palette: stored }, reused: false, palette };
+}
+
+/**
  * Move opaque RGB onto `palette`. Alpha stays. Clear cells stay clear, even when they store an RGB.
  * A color already on the palette is not rewritten.
  */
@@ -1295,8 +1396,16 @@ function ditherMod2(value: number): number {
   return ((value % 2) + 2) % 2;
 }
 
-function ditherKeep(mix: number, strength: number): number {
-  const active = [0, 0.25, 0.5, 0.75].filter((threshold) => mix > threshold).length;
+function ditherActive(mix: number): number {
+  let active = 0;
+  if (mix > 0) active += 1;
+  if (mix > 0.25) active += 1;
+  if (mix > 0.5) active += 1;
+  if (mix > 0.75) active += 1;
+  return active;
+}
+
+function ditherKeepActive(active: number, strength: number): number {
   if (strength >= 100) return active;
   if (strength <= 0) return 0;
   return Math.floor((active * strength) / 100);
@@ -1338,6 +1447,170 @@ function ditherPartner(
  * 0 uses only the base color.
  * Clear cells, including any RGB they store, stay put. No color outside the palette is created.
  */
+const DITHER_NO_PARTNER = 0x1000000;
+
+/** Base and partner colors for one buffer. Strength is applied later and does not change these. */
+export type CheckerDitherPlan = {
+  source: Uint8ClampedArray;
+  palette: ReducedPalette;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  index: Uint32Array;
+  base: Uint32Array;
+  partner: Uint32Array;
+  active: Uint8Array;
+  bayer: Uint8Array;
+  searches: number;
+};
+
+function growUint32(buffer: Uint32Array, next: number): Uint32Array<ArrayBuffer> {
+  const grown = new Uint32Array(next);
+  grown.set(buffer);
+  return grown;
+}
+
+function growUint8(buffer: Uint8Array, next: number): Uint8Array<ArrayBuffer> {
+  const grown = new Uint8Array(next);
+  grown.set(buffer);
+  return grown;
+}
+
+function trimUint32(buffer: Uint32Array, count: number): Uint32Array<ArrayBuffer> {
+  const next = new Uint32Array(count);
+  next.set(buffer.subarray(0, count));
+  return next;
+}
+
+function trimUint8(buffer: Uint8Array, count: number): Uint8Array<ArrayBuffer> {
+  const next = new Uint8Array(count);
+  next.set(buffer.subarray(0, count));
+  return next;
+}
+
+/**
+ * Find the checker base and partner for every opaque dot that is not already a palette color.
+ * The source buffer is only read. Strength is not part of this result.
+ */
+export function planCheckerDither(
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  originX = 0,
+  originY = 0,
+): CheckerDitherPlan | null {
+  if (width < 1 || height < 1 || source.length < width * height * 4) return null;
+  const allowed = slotKeySet(palette.slots);
+  let cap = 64;
+  let count = 0;
+  let index = new Uint32Array(cap);
+  let base = new Uint32Array(cap);
+  let partner = new Uint32Array(cap);
+  let active = new Uint8Array(cap);
+  let bayer = new Uint8Array(cap);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const at = (y * width + x) * 4;
+      if ((source[at + 3] ?? 0) <= 0) continue;
+      const color = { r: source[at] ?? 0, g: source[at + 1] ?? 0, b: source[at + 2] ?? 0 };
+      if (allowed.has(rgbKey(color.r, color.g, color.b))) continue;
+      const chosen = palette.value ? nearestValueRgb(color, palette.slots) : nearestReducedRgb(color, palette.slots);
+      if (!chosen) continue;
+      const pair = ditherPartner(color, chosen, palette.slots);
+      let mixActive = 0;
+      let cell = 0;
+      if (pair) {
+        const from = srgbToLab(color).l;
+        const baseL = srgbToLab(chosen).l;
+        const partnerL = srgbToLab(pair).l;
+        const span = partnerL - baseL;
+        const mix = span === 0 ? 0 : Math.min(1, Math.max(0, (from - baseL) / span));
+        mixActive = ditherActive(mix);
+        cell = DITHER_BAYER[ditherMod2(originY + y)]?.[ditherMod2(originX + x)] ?? 0;
+      }
+      if (count === cap) {
+        cap *= 2;
+        index = growUint32(index, cap);
+        base = growUint32(base, cap);
+        partner = growUint32(partner, cap);
+        active = growUint8(active, cap);
+        bayer = growUint8(bayer, cap);
+      }
+      index[count] = at;
+      base[count] = rgbKey(chosen.r, chosen.g, chosen.b);
+      partner[count] = pair ? rgbKey(pair.r, pair.g, pair.b) : DITHER_NO_PARTNER;
+      active[count] = mixActive;
+      bayer[count] = cell;
+      count += 1;
+    }
+  }
+  return {
+    source,
+    palette,
+    width,
+    height,
+    originX,
+    originY,
+    index: trimUint32(index, count),
+    base: trimUint32(base, count),
+    partner: trimUint32(partner, count),
+    active: trimUint8(active, count),
+    bayer: trimUint8(bayer, count),
+    searches: count,
+  };
+}
+
+/** Reuse a plan while the source buffer, palette object, size, and origin stay the same. */
+export function prepareCheckerDither(
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  originX: number,
+  originY: number,
+  cache: CheckerDitherPlan | null,
+): { plan: CheckerDitherPlan | null; reused: boolean } {
+  if (
+    cache &&
+    cache.source === source &&
+    cache.palette === palette &&
+    cache.width === width &&
+    cache.height === height &&
+    cache.originX === originX &&
+    cache.originY === originY
+  ) {
+    return { plan: cache, reused: true };
+  }
+  return { plan: planCheckerDither(source, width, height, palette, originX, originY), reused: false };
+}
+
+/** Apply a stored checker plan. Only the strength threshold runs here. */
+export function applyCheckerDitherPlan(data: Uint8ClampedArray, plan: CheckerDitherPlan, strength = 100): boolean {
+  if (plan.width < 1 || plan.height < 1 || data.length < plan.width * plan.height * 4) return false;
+  const amount = Math.min(100, Math.max(0, strength));
+  let changed = false;
+  for (let entry = 0; entry < plan.searches; entry += 1) {
+    const index = plan.index[entry] ?? 0;
+    const baseKey = plan.base[entry] ?? 0;
+    let chosen = baseKey;
+    const partnerKey = plan.partner[entry] ?? DITHER_NO_PARTNER;
+    if (amount > 0 && partnerKey !== DITHER_NO_PARTNER && (plan.bayer[entry] ?? 0) + 1 <= ditherKeepActive(plan.active[entry] ?? 0, amount)) {
+      chosen = partnerKey;
+    }
+    const red = (chosen >> 16) & 255;
+    const green = (chosen >> 8) & 255;
+    const blue = chosen & 255;
+    if (data[index] === red && data[index + 1] === green && data[index + 2] === blue) continue;
+    data[index] = red;
+    data[index + 1] = green;
+    data[index + 2] = blue;
+    changed = true;
+  }
+  return changed;
+}
+
 export function applyCheckerDither(
   data: Uint8ClampedArray,
   width: number,
@@ -1347,37 +1620,9 @@ export function applyCheckerDither(
   originY = 0,
   strength = 100,
 ): boolean {
-  if (width < 1 || height < 1 || data.length < width * height * 4) return false;
-  const amount = Math.min(100, Math.max(0, strength));
-  const allowed = slotKeySet(palette.slots);
-  let changed = false;
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const index = (y * width + x) * 4;
-      if ((data[index + 3] ?? 0) <= 0) continue;
-      const source = { r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 };
-      if (allowed.has(rgbKey(source.r, source.g, source.b))) continue;
-      const base = palette.value ? nearestValueRgb(source, palette.slots) : nearestReducedRgb(source, palette.slots);
-      if (!base) continue;
-      const partner = amount > 0 ? ditherPartner(source, base, palette.slots) : null;
-      let chosen = base;
-      if (partner) {
-        const from = srgbToLab(source).l;
-        const baseL = srgbToLab(base).l;
-        const partnerL = srgbToLab(partner).l;
-        const span = partnerL - baseL;
-        const mix = span === 0 ? 0 : Math.min(1, Math.max(0, (from - baseL) / span));
-        const bayer = DITHER_BAYER[ditherMod2(originY + y)]?.[ditherMod2(originX + x)] ?? 0;
-        if (bayer + 1 <= ditherKeep(mix, amount)) chosen = partner;
-      }
-      if (data[index] === chosen.r && data[index + 1] === chosen.g && data[index + 2] === chosen.b) continue;
-      data[index] = chosen.r;
-      data[index + 1] = chosen.g;
-      data[index + 2] = chosen.b;
-      changed = true;
-    }
-  }
-  return changed;
+  const plan = planCheckerDither(data, width, height, palette, originX, originY);
+  if (!plan) return false;
+  return applyCheckerDitherPlan(data, plan, strength);
 }
 
 /** Visible color change. Softer shading stays below this and is not treated as an edge. */
@@ -1468,6 +1713,176 @@ export function applyEdgePreserve(
     data[offset + 2] = key & 255;
   }
   return true;
+}
+
+/**
+ * Edge candidates for one buffer. Strength is not part of the choice.
+ * Every pixel that reached an alternate color is stored, even if the current strength would reject it.
+ * The reduced buffer is read only while building. Later strength changes reuse the indexes and colors.
+ */
+export type EdgePreservePlan = {
+  source: Uint8ClampedArray;
+  palette: ReducedPalette;
+  dithered: boolean;
+  ditherStrength: number;
+  width: number;
+  height: number;
+  originX: number;
+  originY: number;
+  index: Uint32Array;
+  alt: Uint32Array;
+  count: number;
+};
+
+export function planEdgePreserve(
+  data: Uint8ClampedArray,
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  dithered: boolean,
+  ditherStrength: number,
+  originX = 0,
+  originY = 0,
+): EdgePreservePlan | null {
+  if (width < 1 || height < 1) return null;
+  const cells = width * height;
+  if (data.length < cells * 4 || source.length < cells * 4) return null;
+  const fit = (color: { r: number; g: number; b: number }, slot: { r: number; g: number; b: number }) =>
+    palette.value ? labAssignDistance(srgbToLab(color), srgbToLab(slot)) : rgbAssignDistance(color, slot);
+  const at = (buffer: Uint8ClampedArray, x: number, y: number) => {
+    const index = (y * width + x) * 4;
+    return { r: buffer[index] ?? 0, g: buffer[index + 1] ?? 0, b: buffer[index + 2] ?? 0, a: buffer[index + 3] ?? 0, index };
+  };
+  let cap = 64;
+  let count = 0;
+  let index = new Uint32Array(cap);
+  let alt = new Uint32Array(cap);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const pixel = at(source, x, y);
+      if (pixel.a <= 0) continue;
+      const mine = at(data, x, y);
+      const shared = { r: mine.r, g: mine.g, b: mine.b };
+      const found: { color: { r: number; g: number; b: number } | null; edge: number } = { color: null, edge: 0 };
+      const look = (nx: number, ny: number) => {
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) return;
+        const other = at(source, nx, ny);
+        if (other.a <= 0) return;
+        const edge = deltaE76(pixel, other);
+        if (edge < EDGE_DELTA_MIN || edge < found.edge) return;
+        const painted = at(data, nx, ny);
+        if (painted.r === shared.r && painted.g === shared.g && painted.b === shared.b) {
+          found.color = { r: other.r, g: other.g, b: other.b };
+          found.edge = edge;
+        }
+      };
+      look(x - 1, y);
+      look(x + 1, y);
+      look(x, y - 1);
+      look(x, y + 1);
+      const neighbor = found.color;
+      if (!neighbor) continue;
+      const myFit = fit(pixel, shared);
+      const neighborFit = fit(neighbor, shared);
+      const myKey = rgbKey(pixel.r, pixel.g, pixel.b);
+      const neighborKey = rgbKey(neighbor.r, neighbor.g, neighbor.b);
+      if (myFit < neighborFit || (myFit === neighborFit && myKey <= neighborKey)) continue;
+      let chosen: { r: number; g: number; b: number } | null = null;
+      let altFit = Number.POSITIVE_INFINITY;
+      for (const slot of palette.slots) {
+        if (!slot || (slot.r === shared.r && slot.g === shared.g && slot.b === shared.b)) continue;
+        const mineFit = fit(pixel, slot);
+        if (mineFit >= fit(neighbor, slot) || mineFit >= altFit) continue;
+        chosen = slot;
+        altFit = mineFit;
+      }
+      if (!chosen) continue;
+      if (count === cap) {
+        cap *= 2;
+        index = growUint32(index, cap);
+        alt = growUint32(alt, cap);
+      }
+      index[count] = pixel.index;
+      alt[count] = rgbKey(chosen.r, chosen.g, chosen.b);
+      count += 1;
+    }
+  }
+  return {
+    source,
+    palette,
+    dithered,
+    ditherStrength,
+    width,
+    height,
+    originX,
+    originY,
+    index: trimUint32(index, count),
+    alt: trimUint32(alt, count),
+    count,
+  };
+}
+
+/** Reuse candidates while the graded buffer, stored palette, dither settings, size, and origin stay the same. */
+export function prepareEdgePreserve(
+  data: Uint8ClampedArray,
+  source: Uint8ClampedArray,
+  width: number,
+  height: number,
+  palette: ReducedPalette,
+  dithered: boolean,
+  ditherStrength: number,
+  originX: number,
+  originY: number,
+  cache: EdgePreservePlan | null,
+): { plan: EdgePreservePlan | null; reused: boolean } {
+  if (
+    cache &&
+    cache.source === source &&
+    cache.palette === palette &&
+    cache.dithered === dithered &&
+    cache.ditherStrength === ditherStrength &&
+    cache.width === width &&
+    cache.height === height &&
+    cache.originX === originX &&
+    cache.originY === originY
+  ) {
+    return { plan: cache, reused: true };
+  }
+  return { plan: planEdgePreserve(data, source, width, height, palette, dithered, ditherStrength, originX, originY), reused: false };
+}
+
+/**
+ * Accept cached edge candidates with the same room test as `applyEdgePreserve`.
+ * The two distances are computed again from the graded source and the pre-edge pixels.
+ * Alpha is left unchanged. Strength 0 writes nothing.
+ */
+export function applyEdgePreservePlan(
+  data: Uint8ClampedArray,
+  source: Uint8ClampedArray,
+  plan: EdgePreservePlan,
+  strength: number,
+): boolean {
+  const amount = Math.min(100, Math.max(0, Math.round(strength)));
+  if (amount <= 0 || plan.width < 1 || plan.height < 1) return false;
+  const cells = plan.width * plan.height;
+  if (data.length < cells * 4 || source.length < cells * 4) return false;
+  let changed = false;
+  for (let entry = 0; entry < plan.count; entry += 1) {
+    const index = plan.index[entry] ?? 0;
+    const altKey = plan.alt[entry] ?? 0;
+    const pixel = { r: source[index] ?? 0, g: source[index + 1] ?? 0, b: source[index + 2] ?? 0 };
+    const shared = { r: data[index] ?? 0, g: data[index + 1] ?? 0, b: data[index + 2] ?? 0 };
+    const alt = { r: (altKey >> 16) & 255, g: (altKey >> 8) & 255, b: altKey & 255 };
+    const room = deltaE76(pixel, shared) + (EDGE_SLACK * amount) / 100;
+    if (deltaE76(pixel, alt) > room) continue;
+    if (data[index] === alt.r && data[index + 1] === alt.g && data[index + 2] === alt.b) continue;
+    data[index] = alt.r;
+    data[index + 1] = alt.g;
+    data[index + 2] = alt.b;
+    changed = true;
+  }
+  return changed;
 }
 
 /** Adjustments applied while an imported picture is first turned into dots. */
@@ -1889,6 +2304,96 @@ export function historyPixelDiffPrefersFull(cells: number, layerBytes: number): 
   return cells > 0 && historyPixelDiffBytes(cells) >= layerBytes;
 }
 
+/** Changed cells recorded while an edit is happening. `cells` are pixel indexes. */
+export type PixelEditLog = {
+  cells: Uint32Array;
+  before: Uint8Array;
+  after: Uint8Array;
+  count: number;
+};
+
+export function createPixelEditLog(capacity = 16): PixelEditLog {
+  const room = Math.max(1, capacity);
+  return { cells: new Uint32Array(room), before: new Uint8Array(room * 4), after: new Uint8Array(room * 4), count: 0 };
+}
+
+/** Remember one cell. Identical RGBA is ignored. The caller must not record the same index twice. */
+export function notePixelEdit(
+  log: PixelEditLog,
+  index: number,
+  beforeR: number,
+  beforeG: number,
+  beforeB: number,
+  beforeA: number,
+  afterR: number,
+  afterG: number,
+  afterB: number,
+  afterA: number,
+): void {
+  if (beforeR === afterR && beforeG === afterG && beforeB === afterB && beforeA === afterA) return;
+  let count = log.count;
+  if (count === log.cells.length) {
+    const room = Math.max(16, count * 2);
+    const cells = new Uint32Array(room);
+    const before = new Uint8Array(room * 4);
+    const after = new Uint8Array(room * 4);
+    cells.set(log.cells);
+    before.set(log.before);
+    after.set(log.after);
+    log.cells = cells;
+    log.before = before;
+    log.after = after;
+  }
+  log.cells[count] = index;
+  const at = count * 4;
+  log.before[at] = beforeR;
+  log.before[at + 1] = beforeG;
+  log.before[at + 2] = beforeB;
+  log.before[at + 3] = beforeA;
+  log.after[at] = afterR;
+  log.after[at + 1] = afterG;
+  log.after[at + 2] = afterB;
+  log.after[at + 3] = afterA;
+  log.count = count + 1;
+}
+
+/** Same packed diff as a full-buffer compare. Cells are ordered by pixel index. */
+export function historyPixelDiffFromLog(id: string, log: PixelEditLog): HistoryPixelDiff | null {
+  const count = log.count;
+  if (count < 1) return null;
+  const order = Array.from({ length: count }, (_, index) => index);
+  order.sort((a, b) => (log.cells[a] ?? 0) - (log.cells[b] ?? 0));
+  const cells = new Uint32Array(count);
+  const before = new Uint8Array(count * 4);
+  const after = new Uint8Array(count * 4);
+  for (let index = 0; index < count; index += 1) {
+    const from = order[index] ?? 0;
+    cells[index] = log.cells[from] ?? 0;
+    before.set(log.before.subarray(from * 4, from * 4 + 4), index * 4);
+    after.set(log.after.subarray(from * 4, from * 4 + 4), index * 4);
+  }
+  return { id, cells, before, after };
+}
+
+/** Write one side of a log onto `target`. A bad index writes nothing. */
+export function applyPixelEditLog(target: Uint8ClampedArray, log: PixelEditLog, side: "before" | "after"): boolean {
+  const count = log.count;
+  for (let index = 0; index < count; index += 1) {
+    const byte = (log.cells[index] ?? 0) * 4;
+    if (byte < 0 || byte + 3 >= target.length) return false;
+  }
+  const packed = side === "before" ? log.before : log.after;
+  for (let index = 0; index < count; index += 1) {
+    const byte = (log.cells[index] ?? 0) * 4;
+    const at = index * 4;
+    target[byte] = packed[at] ?? 0;
+    target[byte + 1] = packed[at + 1] ?? 0;
+    target[byte + 2] = packed[at + 2] ?? 0;
+    target[byte + 3] = packed[at + 3] ?? 0;
+  }
+  return true;
+}
+
 /** How many pixels differ. Null when the buffers cannot be compared cell by cell. */
 export function countChangedPixels(before: Uint8ClampedArray, after: Uint8ClampedArray): number | null {
   if (before.length !== after.length || (before.length & 3) !== 0) return null;
@@ -2075,7 +2580,7 @@ export function writeAlpha(data: Uint8ClampedArray, size: PixelSpan, x: number, 
 }
 
 /** Flood one exact RGBA region and change only its alpha. Cells outside `selection` are left alone. */
-export function floodAlpha(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number, alpha: number, selection: PixelSelection | null = null): number {
+export function floodAlpha(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number, alpha: number, selection: PixelSelection | null = null, log: PixelEditLog | null = null): number {
   const { width, height } = gridOf(size);
   if (x < 0 || y < 0 || x >= width || y >= height) return 0;
   if (selection && !selectionHas(selection, x, y, size)) return 0;
@@ -2083,7 +2588,7 @@ export function floodAlpha(data: Uint8ClampedArray, size: PixelSpan, x: number, 
   if (target.a <= 0) return 0;
   const next = Math.max(0, Math.min(255, Math.round(alpha)));
   if (target.a === next) return 0;
-  return floodFill(data, size, x, y, { r: target.r, g: target.g, b: target.b, a: next }, selection);
+  return floodFill(data, size, x, y, { r: target.r, g: target.g, b: target.b, a: next }, selection, log);
 }
 
 /** Colored cells become opaque. Clear cells stay clear. The source buffer is not changed. */
@@ -4175,6 +4680,65 @@ export function symmetricStampCells(
   return out;
 }
 
+export type SymmetryMirror = { x: number; y: number };
+
+/**
+ * Cells added by one new source point.
+ * `cursor.mirror` is the mirror of the previous accepted point, including a mirror that landed outside the canvas.
+ * A source the selection or the canvas rejects clears that mirror so the next accepted point does not bridge the gap.
+ * The same rules as one pass of `symmetricStampCells`. Cells already stamped earlier in the stroke may appear again.
+ */
+export function symmetryStepCells(
+  point: { x: number; y: number },
+  cursor: { mirror: SymmetryMirror | null },
+  axis: SymmetryAxis,
+  size: PixelSpan,
+  contains: ((x: number, y: number) => boolean) | null,
+): { x: number; y: number }[] {
+  const { width, height } = gridOf(size);
+  if (width < 1 || height < 1) {
+    cursor.mirror = null;
+    return [];
+  }
+  const out: { x: number; y: number }[] = [];
+  const seen = new Set<number>();
+  const add = (x: number, y: number) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    if (contains && !contains(x, y)) return;
+    const key = y * width + x;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ x, y });
+  };
+  if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height || (contains && !contains(point.x, point.y))) {
+    cursor.mirror = null;
+    return out;
+  }
+  add(point.x, point.y);
+  const mirror = reflectPixel(point.x, point.y, axis);
+  if (!mirror) {
+    cursor.mirror = null;
+    return out;
+  }
+  if (cursor.mirror) {
+    for (const step of bresenham(cursor.mirror.x, cursor.mirror.y, mirror.x, mirror.y)) add(step.x, step.y);
+  } else add(mirror.x, mirror.y);
+  cursor.mirror = { x: mirror.x, y: mirror.y };
+  return out;
+}
+
+/** Mirror left by a full stamp of `points`. Matches the cursor `symmetryStepCells` would hold after those points. */
+export function symmetryCursorAfter(
+  points: { x: number; y: number }[],
+  axis: SymmetryAxis,
+  size: PixelSpan,
+  contains: ((x: number, y: number) => boolean) | null,
+): SymmetryMirror | null {
+  const cursor: { mirror: SymmetryMirror | null } = { mirror: null };
+  for (const point of points) symmetryStepCells(point, cursor, axis, size, contains);
+  return cursor.mirror;
+}
+
 /**
  * 1px ellipse outline inscribed in the inclusive box from (x0, y0) to (x1, y1).
  * There is no separate line or rectangle brush here, so this matches a pen stroke:
@@ -4532,29 +5096,70 @@ export function applyPixelGradient(
 }
 
 /**
+ * Cells a fill or replace has to consider.
+ * With no selection this is the whole canvas. With one, it is the selection's box clipped to the canvas.
+ * The right and bottom edges are exclusive, matching `rectHas`.
+ */
+function editRaster(
+  width: number,
+  height: number,
+  selection: PixelSelection | null,
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  if (width < 1 || height < 1) return null;
+  if (!selection) return { x0: 0, y0: 0, x1: width, y1: height };
+  const box = selectionBox(selection);
+  const x0 = Math.max(0, box.x);
+  const y0 = Math.max(0, box.y);
+  const x1 = Math.min(width, box.x + box.w);
+  const y1 = Math.min(height, box.y + box.h);
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x0, y0, x1, y1 };
+}
+
+/** How many cells the fill's seen-array, or a replace scan, covers. */
+export function editScanLength(width: number, height: number, selection: PixelSelection | null = null): number {
+  const raster = editRaster(width, height, selection);
+  if (!raster) return 0;
+  return (raster.x1 - raster.x0) * (raster.y1 - raster.y0);
+}
+
+/**
  * 4-connected flood of one RGBA, including transparent.
  * A diagonal touch does not count. Cells outside `selection` are not painted or crossed.
  * Returns how many cells changed.
  */
-export function floodFill(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number, color: PixelColor, selection: PixelSelection | null = null): number {
+export function floodFill(
+  data: Uint8ClampedArray,
+  size: PixelSpan,
+  x: number,
+  y: number,
+  color: PixelColor,
+  selection: PixelSelection | null = null,
+  log: PixelEditLog | null = null,
+): number {
   const { width, height } = gridOf(size);
   if (x < 0 || y < 0 || x >= width || y >= height) return 0;
   if (selection && !selectionHas(selection, x, y, size)) return 0;
   const target = readPixel(data, size, x, y);
   if (samePixel(target, color)) return 0;
-  const seen = new Uint8Array(width * height);
+  const raster = editRaster(width, height, selection);
+  if (!raster) return 0;
+  const spanW = raster.x1 - raster.x0;
+  const seen = new Uint8Array(spanW * (raster.y1 - raster.y0));
   const stack = [x, y];
   let painted = 0;
   while (stack.length > 0) {
     const cy = stack.pop()!;
     const cx = stack.pop()!;
-    if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
-    const index = cy * width + cx;
-    if (seen[index]) continue;
-    seen[index] = 1;
+    if (cx < raster.x0 || cy < raster.y0 || cx >= raster.x1 || cy >= raster.y1) continue;
+    const seenAt = (cy - raster.y0) * spanW + (cx - raster.x0);
+    if (seen[seenAt]) continue;
+    seen[seenAt] = 1;
     if (selection && !selectionHas(selection, cx, cy, size)) continue;
     if (!samePixel(readPixel(data, size, cx, cy), target)) continue;
+    const before = readPixel(data, size, cx, cy);
     writePixel(data, size, cx, cy, color);
+    if (log) notePixelEdit(log, cy * width + cx, before.r, before.g, before.b, before.a, color.r, color.g, color.b, color.a);
     painted += 1;
     stack.push(cx - 1, cy, cx + 1, cy, cx, cy - 1, cx, cy + 1);
   }
@@ -4566,28 +5171,41 @@ export function floodFill(data: Uint8ClampedArray, size: PixelSpan, x: number, y
  * Each cell keeps the alpha it already had. A clear color removes the pixel and its alpha.
  * Cells outside `selection` are not painted or crossed.
  */
-export function floodRgb(data: Uint8ClampedArray, size: PixelSpan, x: number, y: number, color: PixelColor, selection: PixelSelection | null = null): number {
+export function floodRgb(
+  data: Uint8ClampedArray,
+  size: PixelSpan,
+  x: number,
+  y: number,
+  color: PixelColor,
+  selection: PixelSelection | null = null,
+  log: PixelEditLog | null = null,
+): number {
   const { width, height } = gridOf(size);
   if (x < 0 || y < 0 || x >= width || y >= height) return 0;
   if (selection && !selectionHas(selection, x, y, size)) return 0;
   const target = readPixel(data, size, x, y);
   if (color.a > 0 && target.r === color.r && target.g === color.g && target.b === color.b && target.a > 0) return 0;
   if (color.a <= 0 && target.a <= 0) return 0;
-  const seen = new Uint8Array(width * height);
+  const raster = editRaster(width, height, selection);
+  if (!raster) return 0;
+  const spanW = raster.x1 - raster.x0;
+  const seen = new Uint8Array(spanW * (raster.y1 - raster.y0));
   const stack = [x, y];
   let painted = 0;
   while (stack.length > 0) {
     const cy = stack.pop()!;
     const cx = stack.pop()!;
-    if (cx < 0 || cy < 0 || cx >= width || cy >= height) continue;
-    const index = cy * width + cx;
-    if (seen[index]) continue;
-    seen[index] = 1;
+    if (cx < raster.x0 || cy < raster.y0 || cx >= raster.x1 || cy >= raster.y1) continue;
+    const seenAt = (cy - raster.y0) * spanW + (cx - raster.x0);
+    if (seen[seenAt]) continue;
+    seen[seenAt] = 1;
     if (selection && !selectionHas(selection, cx, cy, size)) continue;
     const pixel = readPixel(data, size, cx, cy);
     if (!samePixel(pixel, target)) continue;
     if (color.a <= 0) writePixel(data, size, cx, cy, PIXEL_CLEAR);
     else writeRgb(data, size, cx, cy, color);
+    const after = readPixel(data, size, cx, cy);
+    if (log) notePixelEdit(log, cy * width + cx, pixel.r, pixel.g, pixel.b, pixel.a, after.r, after.g, after.b, after.a);
     painted += 1;
     stack.push(cx - 1, cy, cx + 1, cy, cx, cy - 1, cx, cy + 1);
   }
@@ -4606,6 +5224,7 @@ export function replaceRgb(
   y: number,
   color: { r: number; g: number; b: number },
   selection: PixelSelection | null,
+  log: PixelEditLog | null = null,
 ): number {
   const { width, height } = gridOf(size);
   if (width < 1 || height < 1 || x < 0 || y < 0 || x >= width || y >= height) return 0;
@@ -4616,19 +5235,23 @@ export function replaceRgb(
   const tg = data[origin + 1] ?? 0;
   const tb = data[origin + 2] ?? 0;
   if (tr === color.r && tg === color.g && tb === color.b) return 0;
+  const raster = editRaster(width, height, selection);
+  if (!raster) return 0;
   let painted = 0;
-  const count = width * height;
-  for (let index = 0; index < count; index += 1) {
-    const at = index * 4;
-    if ((data[at + 3] ?? 0) <= 0) continue;
-    if ((data[at] ?? 0) !== tr || (data[at + 1] ?? 0) !== tg || (data[at + 2] ?? 0) !== tb) continue;
-    const px = index % width;
-    const py = (index - px) / width;
-    if (selection && !selectionHas(selection, px, py, size)) continue;
-    data[at] = color.r;
-    data[at + 1] = color.g;
-    data[at + 2] = color.b;
-    painted += 1;
+  for (let py = raster.y0; py < raster.y1; py += 1) {
+    for (let px = raster.x0; px < raster.x1; px += 1) {
+      const index = py * width + px;
+      const at = index * 4;
+      if ((data[at + 3] ?? 0) <= 0) continue;
+      if ((data[at] ?? 0) !== tr || (data[at + 1] ?? 0) !== tg || (data[at + 2] ?? 0) !== tb) continue;
+      if (selection && !selectionHas(selection, px, py, size)) continue;
+      const beforeA = data[at + 3] ?? 0;
+      data[at] = color.r;
+      data[at + 1] = color.g;
+      data[at + 2] = color.b;
+      if (log) notePixelEdit(log, index, tr, tg, tb, beforeA, color.r, color.g, color.b, beforeA);
+      painted += 1;
+    }
   }
   return painted;
 }
@@ -4650,7 +5273,7 @@ export function moveTabOrder<T extends { id: string }>(tabs: readonly T[], id: s
 
 export type PixelTabFolder = { id: string; name: string; collapsed: boolean; tabIds: string[] };
 export type PixelTabSlot = { kind: "tab"; id: string } | { kind: "folder"; id: string };
-export type PixelTabDrop = { kind: "into"; folderId: string } | { kind: "before"; id: string } | { kind: "end" };
+export type PixelTabDrop = { kind: "into"; folderId: string } | { kind: "before"; id: string } | { kind: "after"; id: string } | { kind: "end" };
 
 /** `新しいフォルダ`, then `新しいフォルダ2`. Does not move any tab. */
 export function nextPixelFolderName(names: readonly string[]): string {
@@ -4770,9 +5393,16 @@ export function movePixelTab(
     order.splice(dest < 0 ? order.length : dest, 0, { kind: "folder", id: movingId });
   } else if (movingFolder) {
     order = order.filter((slot) => !(slot.kind === "folder" && slot.id === movingId));
-    const beforeId = drop.kind === "before" ? (folders.find((folder) => folder.tabIds.includes(drop.id))?.id ?? drop.id) : null;
-    const dest = beforeId ? order.findIndex((slot) => slot.id === beforeId) : -1;
-    order.splice(dest < 0 ? order.length : dest, 0, { kind: "folder", id: movingId });
+    if (drop.kind === "after") {
+      const parent = folders.find((folder) => folder.tabIds.includes(drop.id));
+      const anchor = parent?.id ?? drop.id;
+      const dest = order.findIndex((slot) => slot.id === anchor);
+      order.splice(dest < 0 ? order.length : dest + 1, 0, { kind: "folder", id: movingId });
+    } else {
+      const beforeId = drop.kind === "before" ? (folders.find((folder) => folder.tabIds.includes(drop.id))?.id ?? drop.id) : null;
+      const dest = beforeId ? order.findIndex((slot) => slot.id === beforeId) : -1;
+      order.splice(dest < 0 ? order.length : dest, 0, { kind: "folder", id: movingId });
+    }
   } else {
     order = order.filter((slot) => !(slot.kind === "tab" && slot.id === movingId));
     for (const folder of folders) folder.tabIds = folder.tabIds.filter((id) => id !== movingId);
@@ -4782,6 +5412,15 @@ export function movePixelTab(
       folder.tabIds.push(movingId);
     } else if (drop.kind === "end") {
       order.push({ kind: "tab", id: movingId });
+    } else if (drop.kind === "after") {
+      const parent = folders.find((folder) => folder.tabIds.includes(drop.id));
+      if (parent) {
+        const index = parent.tabIds.indexOf(drop.id);
+        parent.tabIds.splice(index < 0 ? parent.tabIds.length : index + 1, 0, movingId);
+      } else {
+        const dest = order.findIndex((slot) => slot.kind === "tab" && slot.id === drop.id);
+        order.splice(dest < 0 ? order.length : dest + 1, 0, { kind: "tab", id: movingId });
+      }
     } else {
       const parent = folders.find((folder) => folder.tabIds.includes(drop.id));
       if (parent) parent.tabIds.splice(parent.tabIds.indexOf(drop.id), 0, movingId);
@@ -5330,6 +5969,184 @@ export function unionPixelRect(
   const nx1 = Math.max(prev.x + prev.w, next.x + next.w);
   const ny1 = Math.max(prev.y + prev.h, next.y + next.h);
   return { x: nx0, y: ny0, w: nx1 - nx0, h: ny1 - ny0 };
+}
+
+/** Longest side of the dot-sample canvas. The main view stays at the logical size. */
+export const OVERVIEW_MAX_SIDE = 256;
+
+export type OverviewRaster = { width: number; height: number; scale: number };
+
+/**
+ * Internal size of the overview canvas.
+ * The scale never enlarges, so a canvas that already fits in 256×256 stays as it is.
+ * A wider or taller canvas keeps its aspect ratio and lands on at most 256 on both sides.
+ */
+export function overviewRasterSize(logicalWidth: number, logicalHeight: number): OverviewRaster {
+  const width = Math.max(1, Number.isFinite(logicalWidth) ? logicalWidth : 1);
+  const height = Math.max(1, Number.isFinite(logicalHeight) ? logicalHeight : 1);
+  const scale = Math.min(1, OVERVIEW_MAX_SIDE / width, OVERVIEW_MAX_SIDE / height);
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+    scale,
+  };
+}
+
+/**
+ * Overview pixels touched by a logical rectangle.
+ * One logical cell can share an overview pixel with its neighbors, so the result is the covering pixels, clipped to the buffer.
+ * Returns null when the rectangle misses the overview.
+ */
+export function overviewDirtyRect(
+  rect: PixelDirtyRect,
+  logicalWidth: number,
+  logicalHeight: number,
+  overviewWidth: number,
+  overviewHeight: number,
+): PixelDirtyRect | null {
+  if (logicalWidth < 1 || logicalHeight < 1 || overviewWidth < 1 || overviewHeight < 1) return null;
+  if (rect.w < 1 || rect.h < 1) return null;
+  const x0 = Math.max(0, Math.floor((rect.x * overviewWidth) / logicalWidth));
+  const y0 = Math.max(0, Math.floor((rect.y * overviewHeight) / logicalHeight));
+  const x1 = Math.min(overviewWidth, Math.ceil(((rect.x + rect.w) * overviewWidth) / logicalWidth));
+  const y1 = Math.min(overviewHeight, Math.ceil(((rect.y + rect.h) * overviewHeight) / logicalHeight));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/**
+ * Logical cells that must be reread to recompute an overview rectangle.
+ * The box covers every cell that maps into those overview pixels, not only the cell that was just painted.
+ */
+export function overviewSourceRect(
+  overviewRect: PixelDirtyRect,
+  logicalWidth: number,
+  logicalHeight: number,
+  overviewWidth: number,
+  overviewHeight: number,
+): PixelDirtyRect | null {
+  if (logicalWidth < 1 || logicalHeight < 1 || overviewWidth < 1 || overviewHeight < 1) return null;
+  if (overviewRect.w < 1 || overviewRect.h < 1) return null;
+  const x0 = Math.max(0, Math.floor((overviewRect.x * logicalWidth) / overviewWidth));
+  const y0 = Math.max(0, Math.floor((overviewRect.y * logicalHeight) / overviewHeight));
+  const x1 = Math.min(logicalWidth, Math.ceil(((overviewRect.x + overviewRect.w) * logicalWidth) / overviewWidth));
+  const y1 = Math.min(logicalHeight, Math.ceil(((overviewRect.y + overviewRect.h) * logicalHeight) / overviewHeight));
+  if (x1 <= x0 || y1 <= y0) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/** Logical cell copied into overview pixel `(overviewX, overviewY)`. */
+export function overviewSampleCell(
+  overviewX: number,
+  overviewY: number,
+  logicalWidth: number,
+  logicalHeight: number,
+  overviewWidth: number,
+  overviewHeight: number,
+): { x: number; y: number } | null {
+  if (logicalWidth < 1 || logicalHeight < 1 || overviewWidth < 1 || overviewHeight < 1) return null;
+  if (overviewX < 0 || overviewY < 0 || overviewX >= overviewWidth || overviewY >= overviewHeight) return null;
+  return {
+    x: Math.min(logicalWidth - 1, Math.floor(((overviewX + 0.5) * logicalWidth) / overviewWidth)),
+    y: Math.min(logicalHeight - 1, Math.floor(((overviewY + 0.5) * logicalHeight) / overviewHeight)),
+  };
+}
+
+/**
+ * Keep a sized buffer while its width and height stay the same.
+ * A different size returns a new buffer and drops the caller’s previous reference.
+ * The two canvases pass separate holders, so a shared size still stays two objects.
+ */
+export function reuseSizedBuffer<T extends { width: number; height: number }>(
+  current: T | null,
+  width: number,
+  height: number,
+  create: (width: number, height: number) => T,
+): { buffer: T; created: boolean } {
+  if (current && current.width === width && current.height === height) return { buffer: current, created: false };
+  return { buffer: create(width, height), created: true };
+}
+
+/**
+ * Write the overview picture into `target`.
+ * The target must already be the overview size. Every pixel is overwritten.
+ * A matching logical size is copied straight in. A larger picture is nearest-neighbor sampled.
+ * No intermediate RGBA buffer is allocated.
+ */
+export function writeOverviewPixels(
+  src: Uint8ClampedArray,
+  logicalWidth: number,
+  logicalHeight: number,
+  target: Uint8ClampedArray,
+): boolean {
+  if (logicalWidth < 1 || logicalHeight < 1 || src.length !== logicalWidth * logicalHeight * 4) return false;
+  const raster = overviewRasterSize(logicalWidth, logicalHeight);
+  if (target.length !== raster.width * raster.height * 4) return false;
+  if (raster.width === logicalWidth && raster.height === logicalHeight) {
+    target.set(src);
+    return true;
+  }
+  for (let oy = 0; oy < raster.height; oy += 1) {
+    for (let ox = 0; ox < raster.width; ox += 1) {
+      const sample = overviewSampleCell(ox, oy, logicalWidth, logicalHeight, raster.width, raster.height);
+      const to = (oy * raster.width + ox) * 4;
+      const from = sample ? (sample.y * logicalWidth + sample.x) * 4 : -1;
+      target[to] = from < 0 ? 0 : src[from] ?? 0;
+      target[to + 1] = from < 0 ? 0 : src[from + 1] ?? 0;
+      target[to + 2] = from < 0 ? 0 : src[from + 2] ?? 0;
+      target[to + 3] = from < 0 ? 0 : src[from + 3] ?? 0;
+    }
+  }
+  return true;
+}
+
+/**
+ * Nearest overview pixels for one rectangle.
+ * `block` is the logical RGBA of `blockRect` only. A sample that falls outside that block is left clear.
+ * The result has `overviewRect.w * overviewRect.h * 4` bytes and does not alias `block`.
+ */
+export function sampleOverviewBlock(
+  block: Uint8ClampedArray,
+  blockRect: PixelDirtyRect,
+  logicalWidth: number,
+  logicalHeight: number,
+  overviewRect: PixelDirtyRect,
+  overviewWidth: number,
+  overviewHeight: number,
+): Uint8ClampedArray | null {
+  if (logicalWidth < 1 || logicalHeight < 1 || overviewWidth < 1 || overviewHeight < 1) return null;
+  if (blockRect.w < 1 || blockRect.h < 1 || overviewRect.w < 1 || overviewRect.h < 1) return null;
+  if (block.length !== blockRect.w * blockRect.h * 4) return null;
+  const out = new Uint8ClampedArray(overviewRect.w * overviewRect.h * 4);
+  for (let oy = 0; oy < overviewRect.h; oy += 1) {
+    for (let ox = 0; ox < overviewRect.w; ox += 1) {
+      const sample = overviewSampleCell(overviewRect.x + ox, overviewRect.y + oy, logicalWidth, logicalHeight, overviewWidth, overviewHeight);
+      if (!sample) continue;
+      const sx = sample.x - blockRect.x;
+      const sy = sample.y - blockRect.y;
+      if (sx < 0 || sy < 0 || sx >= blockRect.w || sy >= blockRect.h) continue;
+      const from = (sy * blockRect.w + sx) * 4;
+      const to = (oy * overviewRect.w + ox) * 4;
+      out[to] = block[from] ?? 0;
+      out[to + 1] = block[from + 1] ?? 0;
+      out[to + 2] = block[from + 2] ?? 0;
+      out[to + 3] = block[from + 3] ?? 0;
+    }
+  }
+  return out;
+}
+
+/**
+ * Whole logical picture reduced to the overview buffer.
+ * Returns null when `src` is not exactly the logical size.
+ * A canvas that already fits is copied unchanged.
+ */
+export function scaleOverviewPixels(src: Uint8ClampedArray, logicalWidth: number, logicalHeight: number): Uint8ClampedArray | null {
+  if (logicalWidth < 1 || logicalHeight < 1 || src.length !== logicalWidth * logicalHeight * 4) return null;
+  const raster = overviewRasterSize(logicalWidth, logicalHeight);
+  const out = new Uint8ClampedArray(raster.width * raster.height * 4);
+  if (!writeOverviewPixels(src, logicalWidth, logicalHeight, out)) return null;
+  return out;
 }
 
 function copyRectRows(src: Uint8ClampedArray, canvasW: number, x0: number, y0: number, rw: number, rh: number): Uint8ClampedArray {

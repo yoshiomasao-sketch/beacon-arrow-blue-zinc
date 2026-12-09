@@ -32,6 +32,14 @@ export function storageRatio(usage: number | null, quota: number | null): number
   return usage / quota;
 }
 
+/** Shown beside the browser estimate so it is not read as this app's size or the phone's free space. */
+export const BROWSER_ESTIMATE_NOTES = [
+  "端末全体の空き容量ではありません。",
+  "同じサイトのほかのデータが含まれることがあります。",
+  "ブラウザが返す推定値で、実測ではありません。",
+  "このアプリの使用量とは集計対象が違います。",
+] as const;
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "取得できません";
   if (bytes < 1024) return `${Math.round(bytes)} B`;

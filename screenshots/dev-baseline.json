@@ -1,0 +1,40 @@
+{
+  "url": "http://127.0.0.1:8080/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "ポートフォリオΔ",
+      "hasCanvas": false,
+      "bodyTextLen": 327,
+      "bodyTextHash": "a036068654a5a33bd42408ac104c0ee87e4bd8866a577c24e41c8f7ad576899d",
+      "bodyTextPrefix": "フォルダ 作成 コピーフォルダ 貼りつけ すべての画像 0 ファイル一覧 このフォルダにファイルはありません タブ 1 2 3 ",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "ポートフォリオΔ",
+      "hasCanvas": false,
+      "bodyTextLen": 249,
+      "bodyTextHash": "3121fe0b5e24bbec02305cb97c735ea04aba76112f84a94f1b7388ae42b74f3b",
+      "bodyTextPrefix": "フォルダ 作成 コピーフォルダ 貼りつけ すべての画像 0 ファイル一覧 このフォルダにファイルはありません タブ 昇順 降順 ",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-preview.json",
+  "divergesFromBaseline": true,
+  "baselineReasons": [
+    "baseline unreadable: ENOENT"
+  ]
+}

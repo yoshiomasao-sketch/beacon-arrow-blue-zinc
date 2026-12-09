@@ -291,6 +291,19 @@ export function dominantAxis(dx: number, dy: number): "x" | "y" | null {
   return null;
 }
 
+/** Long edge, in device pixels, of a neighbor still at the fitted lightbox size. */
+export function neighborDisplayEdge(imageW: number, imageH: number, stageW: number, stageH: number, dpr: number): number {
+  const density = Math.min(3, Math.max(1, Number.isFinite(dpr) && dpr > 0 ? dpr : 1));
+  const width = Number.isFinite(stageW) && stageW > 0 ? stageW : 0;
+  const height = Number.isFinite(stageH) && stageH > 0 ? stageH : 0;
+  const budget = width - 32;
+  if (!(imageW > 0) || !(imageH > 0) || budget <= 0 || !(height > 0)) {
+    return Math.max(1, Math.ceil(Math.max(width, height, 1) * density));
+  }
+  const fit = Math.min(budget / imageW, height / imageH);
+  return Math.max(1, Math.ceil(Math.max(imageW, imageH) * fit * density));
+}
+
 /** Next image sits one stage away, so its edge is already visible at the commit distance. */
 export const SLIDE_LEAD = 0;
 

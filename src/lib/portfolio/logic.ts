@@ -699,10 +699,10 @@ export function fitColumns(preferred: number, contentPx: number, minTrack = 148,
   return Math.max(1, Math.min(pref, fit));
 }
 
-export const GALLERY_GAP_PX = 8;
+export const GALLERY_GAP_PX = 10;
 
-/** Empty space on each side of the gallery, used to start a range selection. */
-export const GALLERY_GUTTER_PX = 120;
+/** Desktop list inset on each side. Three times the previous 16px inset. */
+export const GALLERY_GUTTER_PX = 48;
 
 export type FlowItem = {
   id: string;
@@ -728,6 +728,25 @@ export function boxesInRect(boxes: readonly FlowBox[], rect: { x: number; y: num
   return boxes
     .filter((box) => box.x < right && box.x + box.w > left && box.y < bottom && box.y + box.h > top)
     .map((box) => box.id);
+}
+
+/** True when the pointer is on a classic scrollbar, outside the content box. */
+export function pointerOnScrollbar(
+  clientX: number,
+  clientY: number,
+  box: { left: number; top: number; clientWidth: number; clientHeight: number },
+): boolean {
+  if (box.clientWidth <= 0 || box.clientHeight <= 0) return false;
+  return clientX >= box.left + box.clientWidth || clientY >= box.top + box.clientHeight;
+}
+
+/** Empty band to the left of the image list, within the list's vertical span. */
+export function pointerInLeftGutter(
+  clientX: number,
+  clientY: number,
+  list: { left: number; top: number; bottom: number },
+): boolean {
+  return clientX < list.left && clientY >= list.top && clientY <= list.bottom;
 }
 
 /** Preferred row height. A square at scale 1 is about one column wide. */

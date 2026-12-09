@@ -1,0 +1,36 @@
+{
+  "url": "http://127.0.0.1:8080/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "ポートフォリオΔ",
+      "hasCanvas": false,
+      "bodyTextLen": 280,
+      "bodyTextHash": "552bc58029922b932ae2a743a18ac6a67bcb7a6be4c0724bdfb299855c6e4ee9",
+      "bodyTextPrefix": "1 2 3 シャッフル 日付順ソート 昇順 降順 拡大 縮小 透過背景 透明 白 黒 緑 のみ スライドショー キャンバス ピク",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/eye-smoke.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "ポートフォリオΔ",
+      "hasCanvas": false,
+      "bodyTextLen": 225,
+      "bodyTextHash": "a913f2fa7209263db1b6ce5e42272ef18e33d4bbd1782ae000069113f3761206",
+      "bodyTextPrefix": "シャッフル 日付順ソート 昇順 降順 拡大 縮小 透過背景 透明 白 黒 緑 のみ スライドショー バックアップ 保存 復元 詳",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/eye-smoke-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/eye-smoke.json"
+}

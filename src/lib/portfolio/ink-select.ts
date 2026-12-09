@@ -3,7 +3,7 @@ export type InkPoint = { x: number; y: number };
 
 export type InkSelection =
   | { kind: "rect"; x: number; y: number; w: number; h: number }
-  | { kind: "lasso"; points: InkPoint[] };
+  | { kind: "lasso"; points: InkPoint[]; cuts?: number[] };
 
 export type InkBounds = { x: number; y: number; w: number; h: number; cx: number; cy: number };
 
@@ -24,7 +24,9 @@ export type InkLift = {
 export function cloneSelection(selection: InkSelection | null): InkSelection | null {
   if (!selection) return null;
   if (selection.kind === "rect") return { kind: "rect", x: selection.x, y: selection.y, w: selection.w, h: selection.h };
-  return { kind: "lasso", points: selection.points.map((point) => ({ x: point.x, y: point.y })) };
+  const copy: Extract<InkSelection, { kind: "lasso" }> = { kind: "lasso", points: selection.points.map((point) => ({ x: point.x, y: point.y })) };
+  if (selection.cuts?.length) copy.cuts = selection.cuts.slice();
+  return copy;
 }
 
 /** Diagonal drag. A flat line is not a selection. */
@@ -58,7 +60,9 @@ export function lassoSelection(points: readonly InkPoint[]): InkSelection | null
 
 export function moveSelection(selection: InkSelection, dx: number, dy: number): InkSelection {
   if (selection.kind === "rect") return { kind: "rect", x: selection.x + dx, y: selection.y + dy, w: selection.w, h: selection.h };
-  return { kind: "lasso", points: selection.points.map((point) => ({ x: point.x + dx, y: point.y + dy })) };
+  const copy: Extract<InkSelection, { kind: "lasso" }> = { kind: "lasso", points: selection.points.map((point) => ({ x: point.x + dx, y: point.y + dy })) };
+  if (selection.cuts?.length) copy.cuts = selection.cuts.slice();
+  return copy;
 }
 
 export function selectionBounds(selection: InkSelection): InkBounds {
@@ -87,12 +91,29 @@ export function selectionBounds(selection: InkSelection): InkBounds {
   return { x: minX, y: minY, w, h, cx: minX + w / 2, cy: minY + h / 2 };
 }
 
+/** One lasso drag can leave the sheet and come back. Each return starts a new ring so the gap is not a straight edge. */
+export function lassoRings(selection: Extract<InkSelection, { kind: "lasso" }>): InkPoint[][] {
+  const cuts = (selection.cuts ?? []).filter((cut) => cut > 0 && cut < selection.points.length);
+  if (cuts.length === 0) return [selection.points];
+  const marks = [0, ...cuts, selection.points.length];
+  const rings: InkPoint[][] = [];
+  for (let index = 0; index < marks.length - 1; index += 1) {
+    const ring = selection.points.slice(marks[index], marks[index + 1]);
+    if (ring.length > 0) rings.push(ring);
+  }
+  return rings;
+}
 /** Even-odd, matching the mask fill. The boundary counts as inside. */
 export function pointInSelection(selection: InkSelection, x: number, y: number): boolean {
   if (selection.kind === "rect") {
     return x >= selection.x && y >= selection.y && x <= selection.x + selection.w && y <= selection.y + selection.h;
   }
-  return pointInPolygon(selection.points, x, y);
+  if (!selection.cuts?.length) return pointInPolygon(selection.points, x, y);
+  let inside = false;
+  for (const ring of lassoRings(selection)) {
+    if (pointInPolygon(ring, x, y)) inside = !inside;
+  }
+  return inside;
 }
 
 export function pointInPolygon(points: readonly InkPoint[], x: number, y: number): boolean {
@@ -126,14 +147,17 @@ export function traceSelection(ctx: CanvasRenderingContext2D, selection: InkSele
     ctx.rect(selection.x, selection.y, selection.w, selection.h);
     return;
   }
-  const first = selection.points[0];
-  if (!first) return;
-  ctx.moveTo(first.x, first.y);
-  for (let index = 1; index < selection.points.length; index += 1) {
-    const point = selection.points[index];
-    if (point) ctx.lineTo(point.x, point.y);
+  const rings = lassoRings(selection);
+  for (const ring of rings) {
+    const first = ring[0];
+    if (!first) continue;
+    ctx.moveTo(first.x, first.y);
+    for (let index = 1; index < ring.length; index += 1) {
+      const point = ring[index];
+      if (point) ctx.lineTo(point.x, point.y);
+    }
+    if (ring.length >= 3) ctx.closePath();
   }
-  ctx.closePath();
 }
 
 export function clipCanvasToSelection(target: HTMLCanvasElement, selection: InkSelection, mode: "keep" | "remove"): void {

@@ -11,6 +11,10 @@ import {
   classifyImageInput,
   exportFileName,
   fitColumns,
+  GALLERY_GAP_PX,
+  GALLERY_GUTTER_PX,
+  pointerInLeftGutter,
+  pointerOnScrollbar,
   tagInsertIndex,
   folderDropBand,
   folderOrderAfterMove,
@@ -724,6 +728,46 @@ describe("boxesInRect", () => {
     ];
     assert.deepEqual(boxesInRect(boxes, { x: 8, y: 8, w: 14, h: 4 }), ["a", "b"]);
     assert.deepEqual(boxesInRect(boxes, { x: 22, y: 4, w: -6, h: 4 }), ["b"]);
+  });
+
+  it("selects images reached from the left gutter and ignores images outside it", () => {
+    const boxes = [
+      { id: "a", x: 0, y: 0, w: 40, h: 40 },
+      { id: "b", x: 50, y: 0, w: 40, h: 40 },
+    ];
+    assert.deepEqual(boxesInRect(boxes, { x: -48, y: 8, w: 70, h: 10 }), ["a"]);
+    assert.deepEqual(boxesInRect(boxes, { x: -48, y: 8, w: 20, h: 10 }), []);
+  });
+});
+
+describe("gallery gutter hit testing", () => {
+  it("treats the scrollbar as outside the content box and the left gutter as inside the vertical span", () => {
+    const box = { left: 200, top: 40, clientWidth: 800, clientHeight: 600 };
+    assert.equal(pointerOnScrollbar(999, 100, box), false);
+    assert.equal(pointerOnScrollbar(1000, 100, box), true);
+    assert.equal(pointerOnScrollbar(400, 640, box), true);
+    assert.equal(pointerOnScrollbar(220, 80, box), false);
+    assert.equal(pointerInLeftGutter(180, 100, { left: 200, top: 40, bottom: 640 }), true);
+    assert.equal(pointerInLeftGutter(220, 100, { left: 200, top: 40, bottom: 640 }), false);
+    assert.equal(pointerInLeftGutter(180, 20, { left: 200, top: 40, bottom: 640 }), false);
+    assert.equal(GALLERY_GUTTER_PX, 48);
+    assert.equal(GALLERY_GAP_PX, 10);
+  });
+});
+
+describe("gallery gap", () => {
+  it("uses the same gap between columns and between rows", () => {
+    const laid = layoutFlow(
+      Array.from({ length: 4 }, (_, index) => ({ id: String(index), width: 100, height: 100, scale: 1 as const })),
+      { contentWidth: 420, columns: 2 },
+    );
+    const boxes = [...laid.placements].sort((a, b) => a.y - b.y || a.x - b.x);
+    assert.equal(boxes.length, 4);
+    const [a, b, c] = boxes;
+    assert.ok(a && b && c);
+    assert.ok(Math.abs(b.x - (a.x + a.w + GALLERY_GAP_PX)) < 0.05);
+    assert.ok(Math.abs(c.y - (a.y + a.h + GALLERY_GAP_PX)) < 0.05);
+    assert.ok(Math.abs(a.w - b.w) < 0.05);
   });
 });
 

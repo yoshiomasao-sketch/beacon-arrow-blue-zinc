@@ -44,6 +44,10 @@ import {
   fillRect,
   floodAlpha,
   floodRgb,
+  createPixelEditLog,
+  historyPixelDiffFromLog,
+  applyPixelEditLog,
+  editScanLength,
   hasPartialAlpha,
   clearTransparencyEdits,
   isPaletteMono,
@@ -97,6 +101,8 @@ import {
   clipAxisLine,
   symmetryGuidePath,
   symmetricStampCells,
+  symmetryStepCells,
+  symmetryCursorAfter,
   symmetryAxisOf,
   flipSelectionHorizontal,
   mirrorSelectionHorizontal,
@@ -131,6 +137,8 @@ import {
   canvasPreviewFrame,
   clampCanvasEdge,
   canvasSizeChoices,
+  newCanvasSize,
+  newTabEdge,
   PIXEL_CANVAS_LIMIT,
   resizePixelCanvas,
   shiftPixelSelection,
@@ -151,6 +159,14 @@ import {
   compositePixelLayers,
   compositePixelRect,
   unionPixelRect,
+  overviewRasterSize,
+  overviewDirtyRect,
+  overviewSourceRect,
+  overviewSampleCell,
+  sampleOverviewBlock,
+  scaleOverviewPixels,
+  reuseSizedBuffer,
+  writeOverviewPixels,
   singleOpaquePixelBuffer,
   mergeVisiblePair,
   stampLayerPixels,
@@ -179,6 +195,12 @@ import {
   applyCheckerDither,
   applyEdgePreserve,
   gradeReducePixels,
+  prepareReduceWork,
+  prepareReducePalette,
+  prepareCheckerDither,
+  applyCheckerDitherPlan,
+  prepareEdgePreserve,
+  applyEdgePreservePlan,
   opaqueFitsSlots,
   fitReducedGradient,
   constrainChangedRgb,
@@ -977,6 +999,10 @@ describe("pixel board", () => {
     const nested = movePixelTab(reorder!.folders, [{ kind: "tab", id: "b" }, { kind: "folder", id: "f2" }, { kind: "folder", id: "f1" }], "f1", { kind: "into", folderId: "f2" });
     assert.deepEqual(nested?.order.map((slot) => slot.id), ["b", "f1", "f2"]);
     assert.deepEqual(nested?.folders.find((folder) => folder.id === "f2")?.tabIds, ["a", "c"]);
+    const tail = movePixelTab(nested!.folders, nested!.order, "a", { kind: "after", id: "c" });
+    assert.deepEqual(tail?.folders.find((folder) => folder.id === "f2")?.tabIds, ["c", "a"]);
+    const middle = movePixelTab(tail!.folders, tail!.order, "a", { kind: "before", id: "c" });
+    assert.deepEqual(middle?.folders.find((folder) => folder.id === "f2")?.tabIds, ["a", "c"]);
     const kept = normalizePixelTabs(["a", "b"], [{ id: "f1", name: "  ", collapsed: true, tabIds: ["gone", "b", "b"] }], []);
     assert.equal(kept.folders[0]?.name, "新しいフォルダ");
     assert.deepEqual(kept.folders[0]?.tabIds, ["b"]);
@@ -2047,12 +2073,21 @@ describe("pixel board", () => {
     assert.equal(clampCanvasEdge(256), 256);
     assert.equal(clampCanvasEdge(512), 512);
     assert.equal(clampCanvasEdge(513), null);
-    assert.equal(PIXEL_CANVAS_LIMIT, 128);
-    assert.deepEqual(canvasSizeChoices(64), [16, 32, 48, 64, 80, 96, 112, 128]);
-    assert.equal(canvasSizeChoices(64).includes(256), false);
-    assert.equal(canvasSizeChoices(256).includes(256), true);
-    assert.equal(canvasSizeChoices(256).includes(512), false);
+    assert.equal(PIXEL_CANVAS_LIMIT, 256);
+    const steps = canvasSizeChoices(64);
+    assert.equal(steps[0], 16);
+    assert.equal(steps.at(-1), 256);
+    assert.equal(steps.length, 256 / 16);
+    assert.equal(steps.includes(144), true);
+    assert.equal(steps.includes(256), true);
+    assert.equal(steps.includes(512), false);
+    assert.equal(new Set(steps).size, steps.length);
+    const opened = canvasSizeChoices(512);
+    assert.deepEqual(opened.filter((edge) => edge === 512), [512]);
+    assert.equal(opened.includes(256), true);
+    assert.equal(opened.includes(272), false);
     assert.equal(canvasSizeChoices(20).includes(20), true);
+    assert.equal(canvasSizeChoices(20).filter((edge) => edge === 20).length, 1);
     const grown = resizePixelCanvas(canvas, oldW, oldH, 7, 2, 1, 0);
     assert.equal(grown.length, 7 * 2 * 4);
     assert.deepEqual(readPixel(grown, { width: 7, height: 2 }, 1, 0), { r: 1, g: 2, b: 3, a: 128 });
@@ -2083,6 +2118,61 @@ describe("pixel board", () => {
     const selection = shiftPixelSelection({ kind: "rect", rect: { x: 0, y: 0, w: 2, h: 1 } }, 1, 0, { width: 4, height: 2 }, { width: 7, height: 2 });
     assert.deepEqual(selection, { kind: "rect", rect: { x: 1, y: 0, w: 2, h: 1 } });
     assert.deepEqual([...canvas], before);
+  });
+
+  it("creates canvases up to 256 and still opens a stored 512 canvas", () => {
+    assert.deepEqual(newCanvasSize(128, 128), { width: 128, height: 128 });
+    assert.deepEqual(newCanvasSize(144, 144), { width: 144, height: 144 });
+    assert.deepEqual(newCanvasSize(160, 160), { width: 160, height: 160 });
+    assert.deepEqual(newCanvasSize(256, 256), { width: 256, height: 256 });
+    assert.deepEqual(newCanvasSize(256, 128), { width: 256, height: 128 });
+    assert.deepEqual(newCanvasSize(128, 256), { width: 128, height: 256 });
+    assert.equal(newCanvasSize(257, 257), null);
+    assert.equal(newCanvasSize(257, 128), null);
+    assert.equal(newCanvasSize(128, 257), null);
+    assert.equal(newCanvasSize(512, 512), null);
+    assert.equal(newCanvasSize(0, 64), null);
+    assert.equal(clampCanvasEdge(512), 512);
+    assert.equal(newTabEdge(128, 128), 128);
+    assert.equal(newTabEdge(256, 256), 256);
+    assert.equal(newTabEdge(144, 144), 64);
+    assert.equal(newTabEdge(512, 512), 64);
+    assert.equal(newTabEdge(256, 128), 64);
+    const mark = (data: Uint8ClampedArray, width: number, height: number) => {
+      writePixel(data, { width, height }, 0, 0, { r: 9, g: 8, b: 7, a: 255 });
+      writePixel(data, { width, height }, width - 1, height - 1, { r: 4, g: 5, b: 6, a: 180 });
+    };
+    const growBack = (width: number, height: number, nextW: number, nextH: number) => {
+      const source = createPixels(width, height);
+      mark(source, width, height);
+      const saved = new Uint8ClampedArray(source);
+      const grown = resizePixelCanvas(source, width, height, nextW, nextH, 1, 1);
+      const ox = canvasAnchorOffset(width, nextW, 1);
+      const oy = canvasAnchorOffset(height, nextH, 1);
+      assert.deepEqual(readPixel(grown, { width: nextW, height: nextH }, ox, oy), { r: 9, g: 8, b: 7, a: 255 });
+      assert.deepEqual(resizePixelCanvas(grown, nextW, nextH, width, height, 1, 1), saved);
+    };
+    growBack(128, 128, 144, 144);
+    growBack(128, 128, 256, 256);
+    growBack(128, 64, 256, 128);
+    const source512 = createPixels(512, 512);
+    mark(source512, 512, 512);
+    const saved512 = new Uint8ClampedArray(source512);
+    const shrunk = resizePixelCanvas(source512, 512, 512, 256, 256, 0, 0);
+    assert.equal(shrunk.length, 256 * 256 * 4);
+    assert.deepEqual(readPixel(shrunk, 256, 0, 0), { r: 9, g: 8, b: 7, a: 255 });
+    assert.deepEqual(source512, saved512);
+    const wide = createPixels(256, 128);
+    writePixel(wide, { width: 256, height: 128 }, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    const tall = createPixels(128, 256);
+    writePixel(tall, { width: 128, height: 256 }, 0, 0, { r: 0, g: 0, b: 255, a: 255 });
+    const huge = createPixels(400, 200);
+    writePixel(huge, { width: 400, height: 200 }, 0, 0, { r: 0, g: 255, b: 0, a: 255 });
+    for (const edge of [128, 144, 160, 256]) {
+      assert.equal(blitContain(wide, 256, 128, edge, edge).length, edge * edge * 4);
+      assert.equal(blitContain(tall, 128, 256, edge, edge).length, edge * edge * 4);
+      assert.equal(blitContain(huge, 400, 200, edge, edge).length, edge * edge * 4);
+    }
   });
 
   it("trims only fully clear margins and keeps semi-transparent pixels and hidden RGB", () => {
@@ -4683,5 +4773,1256 @@ describe("fill replace selection diffs", () => {
       assert.equal(historyPixelDiffPrefersFull(item.full, layer), true);
       assert.equal(historyPixelDiffPrefersFull(item.side * item.side, layer), true);
     }
+  });
+});
+
+describe("overview raster", () => {
+  const sizeOf = (width: number, height: number) => {
+    const raster = overviewRasterSize(width, height);
+    return { width: raster.width, height: raster.height };
+  };
+
+  it("keeps small canvases and caps the long side at 256", () => {
+    assert.deepEqual(sizeOf(128, 128), { width: 128, height: 128 });
+    assert.deepEqual(sizeOf(100, 50), { width: 100, height: 50 });
+    assert.deepEqual(sizeOf(256, 256), { width: 256, height: 256 });
+    assert.deepEqual(sizeOf(512, 512), { width: 256, height: 256 });
+    assert.deepEqual(sizeOf(1024, 1024), { width: 256, height: 256 });
+    assert.deepEqual(sizeOf(2048, 2048), { width: 256, height: 256 });
+    assert.deepEqual(sizeOf(256, 512), { width: 128, height: 256 });
+    assert.deepEqual(sizeOf(512, 256), { width: 256, height: 128 });
+    assert.deepEqual(sizeOf(2048, 1024), { width: 256, height: 128 });
+    assert.deepEqual(sizeOf(300, 100), { width: 256, height: 85 });
+    for (const side of [128, 256, 512, 1024, 2048]) {
+      const raster = overviewRasterSize(side, side);
+      assert.equal(raster.scale <= 1, true);
+      assert.equal(Math.max(raster.width, raster.height) <= 256, true);
+    }
+  });
+
+  it("maps one logical cell onto the overview pixels that cover it", () => {
+    assert.deepEqual(overviewDirtyRect({ x: 3, y: 4, w: 2, h: 1 }, 128, 128, 128, 128), { x: 3, y: 4, w: 2, h: 1 });
+    assert.deepEqual(overviewDirtyRect({ x: 0, y: 0, w: 1, h: 1 }, 2048, 2048, 256, 256), { x: 0, y: 0, w: 1, h: 1 });
+    assert.deepEqual(overviewDirtyRect({ x: 8, y: 0, w: 1, h: 1 }, 2048, 2048, 256, 256), { x: 1, y: 0, w: 1, h: 1 });
+    assert.deepEqual(overviewDirtyRect({ x: 7, y: 15, w: 1, h: 1 }, 2048, 2048, 256, 256), { x: 0, y: 1, w: 1, h: 1 });
+    assert.equal(overviewDirtyRect({ x: 0, y: 0, w: 0, h: 1 }, 64, 64, 64, 64), null);
+  });
+
+  it("reads the whole logical block behind an overview pixel", () => {
+    assert.deepEqual(overviewSourceRect({ x: 1, y: 0, w: 1, h: 1 }, 2048, 2048, 256, 256), { x: 8, y: 0, w: 8, h: 8 });
+    assert.deepEqual(overviewSourceRect({ x: 0, y: 0, w: 2, h: 1 }, 512, 256, 256, 128), { x: 0, y: 0, w: 4, h: 2 });
+    assert.deepEqual(overviewSourceRect({ x: 4, y: 5, w: 1, h: 2 }, 32, 32, 32, 32), { x: 4, y: 5, w: 1, h: 2 });
+    const sample = overviewSampleCell(1, 0, 2048, 2048, 256, 256);
+    assert.deepEqual(sample, { x: 12, y: 4 });
+    const block = overviewSourceRect({ x: 1, y: 0, w: 1, h: 1 }, 2048, 2048, 256, 256);
+    assert.ok(block);
+    assert.ok(sample);
+    assert.equal(sample.x >= block.x && sample.x < block.x + block.w, true);
+    assert.equal(sample.y >= block.y && sample.y < block.y + block.h, true);
+  });
+
+  it("copies a fitting canvas and samples the center of each coarser cell", () => {
+    const small = createPixels(2);
+    writePixel(small, 2, 1, 0, { r: 9, g: 8, b: 7, a: 255 });
+    const same = scaleOverviewPixels(small, 2, 2);
+    assert.ok(same);
+    assert.deepEqual(same, small);
+    assert.notEqual(same, small);
+
+    const logical = createPixels(4);
+    writePixel(logical, 4, 1, 1, { r: 20, g: 30, b: 40, a: 200 });
+    writePixel(logical, 4, 0, 0, { r: 1, g: 2, b: 3, a: 255 });
+    const scaled = sampleOverviewBlock(logical, { x: 0, y: 0, w: 4, h: 4 }, 4, 4, { x: 0, y: 0, w: 2, h: 2 }, 2, 2);
+    assert.ok(scaled);
+    assert.equal(scaled.length, 2 * 2 * 4);
+    assert.deepEqual([...scaled.subarray(0, 4)], [20, 30, 40, 200]);
+    assert.deepEqual([...scaled.subarray(4, 8)], [0, 0, 0, 0]);
+
+    const source = overviewSourceRect({ x: 0, y: 0, w: 1, h: 1 }, 4, 4, 2, 2);
+    assert.deepEqual(source, { x: 0, y: 0, w: 2, h: 2 });
+    const block = new Uint8ClampedArray(2 * 2 * 4);
+    for (let y = 0; y < 2; y += 1) block.set(logical.subarray(y * 16, y * 16 + 8), y * 8);
+    const part = sampleOverviewBlock(block, source ?? { x: 0, y: 0, w: 2, h: 2 }, 4, 4, { x: 0, y: 0, w: 1, h: 1 }, 2, 2);
+    assert.ok(part);
+    assert.deepEqual([...part], [20, 30, 40, 200]);
+    const cornerOnly = new Uint8ClampedArray(block);
+    cornerOnly.fill(0);
+    cornerOnly.set([1, 2, 3, 255], 0);
+    const missed = sampleOverviewBlock(cornerOnly, { x: 0, y: 0, w: 2, h: 2 }, 4, 4, { x: 0, y: 0, w: 1, h: 1 }, 2, 2);
+    assert.ok(missed);
+    assert.deepEqual([...missed], [0, 0, 0, 0]);
+    block[0] = 9;
+    assert.equal(part[0], 20);
+  });
+
+  it("reuses one buffer per canvas until the size changes", () => {
+    const make = () => {
+      let created = 0;
+      let current: { width: number; height: number } | null = null;
+      const paint = (width: number, height: number) => {
+        const held = reuseSizedBuffer(current, width, height, (nextW, nextH) => {
+          created += 1;
+          return { width: nextW, height: nextH };
+        });
+        current = held.buffer;
+        return held;
+      };
+      return { paint, created: () => created, current: () => current };
+    };
+    const view = make();
+    const overview = make();
+    for (const side of [128, 128, 256, 256, 512, 512, 1024, 1024, 2048, 2048]) {
+      const held = view.paint(side, side);
+      assert.equal(held.buffer.width, side);
+      assert.equal(held.buffer, view.current());
+    }
+    assert.equal(view.created(), 5);
+    assert.equal(view.paint(2048, 2048).created, false);
+    assert.equal(view.paint(2048, 1024).created, true);
+    assert.equal(view.created(), 6);
+    const firstOverview = overview.paint(256, 256);
+    assert.equal(overview.paint(256, 256).created, false);
+    assert.equal(overview.paint(256, 256).buffer, firstOverview.buffer);
+    assert.notEqual(view.paint(256, 256).buffer, overview.current());
+    assert.equal(overview.created(), 1);
+    const wide = overviewRasterSize(256, 512);
+    const tall = overview.paint(wide.width, wide.height);
+    assert.equal(tall.created, true);
+    assert.deepEqual(wide, { width: 128, height: 256, scale: 0.5 });
+    assert.equal(Math.max(overviewRasterSize(2048, 2048).width, overviewRasterSize(2048, 2048).height) <= 256, true);
+  });
+
+  it("overwrites every overview pixel without keeping the previous picture", () => {
+    const small = createPixels(8);
+    writePixel(small, 8, 1, 1, { r: 4, g: 5, b: 6, a: 255 });
+    const target = new Uint8ClampedArray(8 * 8 * 4);
+    target.fill(9);
+    assert.equal(writeOverviewPixels(small, 8, 8, target), true);
+    assert.deepEqual(target, small);
+    assert.equal(target.includes(9), false);
+
+    const logicalW = 300;
+    const logicalH = 100;
+    const src = createPixels(logicalW, logicalH);
+    writePixel(src, { width: logicalW, height: logicalH }, 1, 1, { r: 20, g: 30, b: 40, a: 200 });
+    const raster = overviewRasterSize(logicalW, logicalH);
+    assert.deepEqual({ width: raster.width, height: raster.height }, { width: 256, height: 85 });
+    const scaled = new Uint8ClampedArray(raster.width * raster.height * 4);
+    scaled.fill(7);
+    assert.equal(writeOverviewPixels(src, logicalW, logicalH, scaled), true);
+    assert.equal(scaled.includes(7), false);
+    const copied = scaleOverviewPixels(src, logicalW, logicalH);
+    assert.ok(copied);
+    assert.deepEqual(scaled, copied);
+    assert.equal(writeOverviewPixels(src, logicalW, logicalH, new Uint8ClampedArray(4)), false);
+  });
+});
+
+describe("symmetry incremental stroke", () => {
+  const axisAt = (x: number, y = 0): { x0: number; y0: number; x1: number; y1: number } => ({ x0: x, y0: y, x1: x, y1: y + 8 });
+  const insideOf = (size: number, contains: ((x: number, y: number) => boolean) | null) => (point: { x: number; y: number }) =>
+    point.x >= 0 && point.y >= 0 && point.x < size && point.y < size && (!contains || contains(point.x, point.y));
+
+  const paintOne = (data: Uint8ClampedArray, size: number, x: number, y: number, mode: "rgb" | "clear" | "alpha") => {
+    if (mode === "clear") writePixel(data, size, x, y, PIXEL_CLEAR);
+    else if (mode === "alpha") writeAlpha(data, size, x, y, 128);
+    else writeRgb(data, size, x, y, { r: 200, g: 10, b: 10 });
+  };
+
+  const replay = (
+    steps: { x: number; y: number }[],
+    options: {
+      size: number;
+      axis: { x0: number; y0: number; x1: number; y1: number };
+      contains?: ((x: number, y: number) => boolean) | null;
+      perfect?: boolean;
+      mode?: "rgb" | "clear" | "alpha";
+      seed?: Uint8ClampedArray;
+    },
+  ) => {
+    const size = options.size;
+    const contains = options.contains ?? null;
+    const perfect = options.perfect ?? false;
+    const mode = options.mode ?? "rgb";
+    const axis = options.axis;
+    const seed = options.seed ?? createPixels(size);
+    const oldPoints: { x: number; y: number }[] = [];
+    const newPoints: { x: number; y: number }[] = [];
+    const oldData = new Uint8ClampedArray(seed);
+    const fresh = new Uint8ClampedArray(seed);
+    const cursor: { mirror: { x: number; y: number } | null } = { mirror: null };
+    let cover: { x: number; y: number; w: number; h: number } | null = null;
+    let dirty: { x: number; y: number; w: number; h: number } | null = null;
+    let oldRestores = 0;
+    let newRestores = 0;
+    let oldStamps = 0;
+    let newStamps = 0;
+    let oldReflects = 0;
+    let newReflects = 0;
+    let oldLines = 0;
+    let newLines = 0;
+    const vanished: { x: number; y: number }[] = [];
+    const accepted = insideOf(size, contains);
+    const tally = (points: { x: number; y: number }[]) => {
+      let reflects = 0;
+      let lines = 0;
+      let previous: { x: number; y: number } | null = null;
+      for (const point of points) {
+        if (!accepted(point)) {
+          previous = null;
+          continue;
+        }
+        reflects += 1;
+        const mirror = reflectPixel(point.x, point.y, axis);
+        if (!mirror) {
+          previous = null;
+          continue;
+        }
+        if (previous) lines += 1;
+        previous = mirror;
+      }
+      return { reflects, lines };
+    };
+    for (const step of steps) {
+      if (perfect) notePerfectStep(oldPoints, { x: step.x, y: step.y });
+      else {
+        const prev = oldPoints[oldPoints.length - 1];
+        if (!prev || prev.x !== step.x || prev.y !== step.y) oldPoints.push({ x: step.x, y: step.y });
+      }
+      oldData.set(seed);
+      oldRestores += 1;
+      const oldWalk = tally(oldPoints);
+      oldReflects += oldWalk.reflects;
+      oldLines += oldWalk.lines;
+      const oldCells = symmetricStampCells(oldPoints, axis, size, contains);
+      oldStamps += oldCells.length;
+      for (const cell of oldCells) paintOne(oldData, size, cell.x, cell.y, mode);
+
+      let dropped: { x: number; y: number } | null = null;
+      let appended = false;
+      if (perfect) {
+        const lengthBefore = newPoints.length;
+        const beforeCells = symmetricStampCells(newPoints, axis, size, contains);
+        dropped = notePerfectStep(newPoints, { x: step.x, y: step.y });
+        appended = newPoints.length > lengthBefore;
+        if (dropped) {
+          dirty = unionPixelRect(dirty, dropped.x, dropped.y, 1, 1, size, size);
+          cover = unionPixelRect(cover, dropped.x, dropped.y, 1, 1, size, size);
+          const after = new Set(symmetricStampCells(newPoints, axis, size, contains).map((cell) => `${cell.x},${cell.y}`));
+          for (const cell of beforeCells) {
+            if (!after.has(`${cell.x},${cell.y}`)) vanished.push(cell);
+          }
+        }
+      } else {
+        const prev = newPoints[newPoints.length - 1];
+        if (!prev || prev.x !== step.x || prev.y !== step.y) {
+          newPoints.push({ x: step.x, y: step.y });
+          appended = true;
+        }
+      }
+      if (dropped) {
+        fresh.set(seed);
+        newRestores += 1;
+        if (cover) dirty = unionPixelRect(dirty, cover.x, cover.y, cover.w, cover.h, size, size);
+        const rebuilt = tally(newPoints);
+        newReflects += rebuilt.reflects * 2;
+        newLines += rebuilt.lines * 2;
+        const cells = symmetricStampCells(newPoints, axis, size, contains);
+        newStamps += cells.length;
+        for (const cell of cells) {
+          paintOne(fresh, size, cell.x, cell.y, mode);
+          cover = unionPixelRect(cover, cell.x, cell.y, 1, 1, size, size);
+          dirty = unionPixelRect(dirty, cell.x, cell.y, 1, 1, size, size);
+        }
+        cursor.mirror = symmetryCursorAfter(newPoints, axis, size, contains);
+        continue;
+      }
+      if (!appended) continue;
+      const hadMirror = cursor.mirror;
+      if (accepted(step)) {
+        newReflects += 1;
+        if (hadMirror && reflectPixel(step.x, step.y, axis)) newLines += 1;
+      }
+      const cells = symmetryStepCells(step, cursor, axis, size, contains);
+      newStamps += cells.length;
+      for (const cell of cells) {
+        paintOne(fresh, size, cell.x, cell.y, mode);
+        cover = unionPixelRect(cover, cell.x, cell.y, 1, 1, size, size);
+        dirty = unionPixelRect(dirty, cell.x, cell.y, 1, 1, size, size);
+      }
+    }
+    return { oldData, fresh, seed, oldRestores, newRestores, oldStamps, newStamps, oldReflects, newReflects, oldLines, newLines, dirty, vanished };
+  };
+
+  const covers = (rect: { x: number; y: number; w: number; h: number } | null, x: number, y: number) =>
+    rect != null && x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h;
+
+  it("keeps the same RGBA when a later stamp repeats a pixel", () => {
+    const size = 4;
+    const partial = createPixels(size);
+    writePixel(partial, size, 1, 1, { r: 1, g: 2, b: 3, a: 90 });
+    const once = new Uint8ClampedArray(partial);
+    const twice = new Uint8ClampedArray(partial);
+    writeRgb(once, size, 1, 1, { r: 200, g: 10, b: 10 });
+    writeRgb(twice, size, 1, 1, { r: 200, g: 10, b: 10 });
+    writeRgb(twice, size, 1, 1, { r: 200, g: 10, b: 10 });
+    assert.deepEqual(twice, once);
+    assert.equal(readPixel(once, size, 1, 1).a, 90);
+    const clearOnce = createPixels(size);
+    writePixel(clearOnce, size, 0, 0, { r: 8, g: 8, b: 8, a: 255 });
+    const clearTwice = new Uint8ClampedArray(clearOnce);
+    writePixel(clearOnce, size, 0, 0, PIXEL_CLEAR);
+    writePixel(clearTwice, size, 0, 0, PIXEL_CLEAR);
+    writePixel(clearTwice, size, 0, 0, PIXEL_CLEAR);
+    assert.deepEqual(clearTwice, clearOnce);
+    const alphaOnce = createPixels(size);
+    writePixel(alphaOnce, size, 2, 2, { r: 4, g: 5, b: 6, a: 255 });
+    const alphaTwice = new Uint8ClampedArray(alphaOnce);
+    assert.equal(writeAlpha(alphaOnce, size, 2, 2, 128), true);
+    assert.equal(writeAlpha(alphaTwice, size, 2, 2, 128), true);
+    assert.equal(writeAlpha(alphaTwice, size, 2, 2, 128), false);
+    assert.deepEqual(alphaTwice, alphaOnce);
+  });
+
+  it("matches a full restamp for straight, diagonal, crossing, and repeated points", () => {
+    const size = 32;
+    const axis = axisAt(15);
+    const cases = [
+      [{ x: 2, y: 4 }, { x: 3, y: 4 }, { x: 4, y: 4 }],
+      Array.from({ length: 24 }, (_, index) => ({ x: 1 + index, y: 8 })),
+      [{ x: 4, y: 4 }, { x: 6, y: 7 }, { x: 8, y: 5 }, { x: 11, y: 9 }],
+      [{ x: 2, y: 6 }, { x: 8, y: 6 }, { x: 14, y: 6 }, { x: 20, y: 6 }],
+      [{ x: 4, y: 3 }, { x: 4, y: 3 }, { x: 5, y: 4 }, { x: 5, y: 4 }],
+    ];
+    for (const steps of cases) {
+      const played = replay(steps, { size, axis });
+      assert.deepEqual(played.fresh, played.oldData);
+      assert.equal(played.newRestores, 0);
+    }
+    const edge = replay(
+      [{ x: 0, y: 0 }, { x: 0, y: 1 }, { x: 1, y: 1 }],
+      { size: 8, axis: axisAt(3) },
+    );
+    assert.deepEqual(edge.fresh, edge.oldData);
+    assert.equal(edge.newRestores, 0);
+  });
+
+  it("matches the eraser, partial alpha, and alpha edit without rebuilding the stroke", () => {
+    const size = 24;
+    const axis = axisAt(11);
+    const steps = [
+      { x: 2, y: 3 },
+      { x: 3, y: 4 },
+      { x: 4, y: 4 },
+      { x: 5, y: 5 },
+      { x: 6, y: 5 },
+    ];
+    const erasedSeed = createPixels(size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) writePixel(erasedSeed, size, x, y, { r: 20, g: 30, b: 40, a: 255 });
+    }
+    const erased = replay(steps, { size, axis, mode: "clear", seed: erasedSeed });
+    assert.deepEqual(erased.fresh, erased.oldData);
+    assert.equal(erased.newRestores, 0);
+
+    const partial = createPixels(size);
+    writePixel(partial, size, 2, 3, { r: 9, g: 8, b: 7, a: 90 });
+    const mirror = reflectPixel(2, 3, axis);
+    assert.ok(mirror);
+    writePixel(partial, size, mirror.x, mirror.y, { r: 1, g: 2, b: 3, a: 70 });
+    const kept = replay(steps, { size, axis, seed: partial });
+    assert.deepEqual(kept.fresh, kept.oldData);
+    assert.equal(readPixel(kept.fresh, size, 2, 3).a, 90);
+    assert.equal(readPixel(kept.fresh, size, mirror.x, mirror.y).a, 70);
+
+    const alphaSeed = createPixels(size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) writePixel(alphaSeed, size, x, y, { r: 4, g: 5, b: 6, a: 255 });
+    }
+    const faded = replay(steps, { size, axis, mode: "alpha", seed: alphaSeed });
+    assert.deepEqual(faded.fresh, faded.oldData);
+    assert.equal(faded.newRestores, 0);
+    assert.equal(readPixel(faded.fresh, size, 2, 3).a, 128);
+  });
+
+  it("breaks the mirror line on a rejected cell and clips the canvas edge", () => {
+    const size = 16;
+    const axis = axisAt(7);
+    const selected = replay(
+      [
+        { x: 2, y: 2 },
+        { x: 3, y: 2 },
+        { x: 4, y: 2 },
+        { x: 6, y: 2 },
+        { x: 7, y: 3 },
+      ],
+      { size, axis, contains: (x) => x !== 4 && x < 12 },
+    );
+    assert.deepEqual(selected.fresh, selected.oldData);
+    assert.equal(selected.newRestores, 0);
+    const edge = replay(
+      [
+        { x: 0, y: 1 },
+        { x: 1, y: 1 },
+        { x: 1, y: 0 },
+        { x: -1, y: 0 },
+        { x: 2, y: 0 },
+      ],
+      { size: 8, axis: axisAt(2) },
+    );
+    assert.deepEqual(edge.fresh, edge.oldData);
+  });
+
+  it("rebuilds only when pixel perfect removes a point, and clears the old mirror", () => {
+    const size = 16;
+    const axis = axisAt(7);
+    const steady = replay(
+      [
+        { x: 1, y: 1 },
+        { x: 2, y: 1 },
+        { x: 3, y: 1 },
+        { x: 4, y: 1 },
+      ],
+      { size, axis, perfect: true },
+    );
+    assert.deepEqual(steady.fresh, steady.oldData);
+    assert.equal(steady.newRestores, 0);
+    const jagged = replay(
+      [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+        { x: 1, y: 1 },
+        { x: 2, y: 1 },
+        { x: 2, y: 2 },
+        { x: 3, y: 2 },
+        { x: 4, y: 2 },
+      ],
+      { size, axis, perfect: true },
+    );
+    assert.deepEqual(jagged.fresh, jagged.oldData);
+    assert.ok(jagged.newRestores > 0);
+    const cleared = jagged.vanished.filter((cell) => readPixel(jagged.oldData, size, cell.x, cell.y).a === readPixel(jagged.seed, size, cell.x, cell.y).a && readPixel(jagged.oldData, size, cell.x, cell.y).r === readPixel(jagged.seed, size, cell.x, cell.y).r);
+    assert.ok(cleared.length > 0);
+    for (const cell of cleared) {
+      assert.deepEqual(readPixel(jagged.fresh, size, cell.x, cell.y), readPixel(jagged.seed, size, cell.x, cell.y));
+      assert.equal(covers(jagged.dirty, cell.x, cell.y), true);
+    }
+    const diff = historyPixelDiff("layer", jagged.seed, jagged.fresh);
+    assert.ok(diff);
+    const oldDiff = historyPixelDiff("layer", jagged.seed, jagged.oldData);
+    assert.ok(oldDiff);
+    assert.equal(diff.cells.length, oldDiff.cells.length);
+    const undone = new Uint8ClampedArray(jagged.fresh);
+    assert.equal(applyHistoryPixelDiff(undone, diff, "before"), true);
+    assert.deepEqual(undone, jagged.seed);
+    const redo = invertHistoryPixelDiff(diff, jagged.fresh, "after");
+    assert.ok(redo);
+    const redone = new Uint8ClampedArray(undone);
+    assert.equal(applyHistoryPixelDiff(redone, redo, "after"), true);
+    assert.deepEqual(redone, jagged.fresh);
+  });
+
+  it("does not restore the whole layer on a long plain symmetry stroke", () => {
+    const size = 96;
+    const steps = Array.from({ length: 80 }, (_, index) => ({ x: 2 + index, y: 10 }));
+    const played = replay(steps, { size, axis: axisAt(90, 0) });
+    assert.deepEqual(played.fresh, played.oldData);
+    assert.equal(played.newRestores, 0);
+    assert.equal(played.oldRestores, 80);
+    assert.equal(played.newReflects, 80);
+    assert.equal(played.newLines, 79);
+    assert.equal(played.oldReflects, (80 * 81) / 2);
+    assert.equal(played.newStamps < played.oldStamps, true);
+  });
+});
+
+describe("fill and replace edits", () => {
+  const blue = { r: 0, g: 0, b: 220, a: 255 };
+  const sameDiff = (before: Uint8ClampedArray, after: Uint8ClampedArray, log: ReturnType<typeof createPixelEditLog>) => {
+    const scanned = historyPixelDiff("layer", before, after);
+    const direct = historyPixelDiffFromLog("layer", log);
+    if (!scanned) {
+      assert.equal(direct, null);
+      assert.equal(log.count, 0);
+      return;
+    }
+    assert.ok(direct);
+    assert.deepEqual(direct.cells, scanned.cells);
+    assert.deepEqual(direct.before, scanned.before);
+    assert.deepEqual(direct.after, scanned.after);
+    const undone = new Uint8ClampedArray(after);
+    assert.equal(applyHistoryPixelDiff(undone, direct, "before"), true);
+    assert.deepEqual(undone, before);
+    const redo = invertHistoryPixelDiff(direct, after, "after");
+    assert.ok(redo);
+    const redone = new Uint8ClampedArray(undone);
+    assert.equal(applyHistoryPixelDiff(redone, redo, "after"), true);
+    assert.deepEqual(redone, after);
+  };
+
+  it("limits the seen array and the replace scan to the selection box", () => {
+    assert.equal(editScanLength(2048, 2048, null), 2048 * 2048);
+    const box = { kind: "rect" as const, rect: { x: 10, y: 20, w: 100, h: 100 } };
+    assert.equal(editScanLength(2048, 2048, box), 100 * 100);
+    assert.equal(editScanLength(2048, 2048, { kind: "rect", rect: { x: 0, y: 0, w: 2048, h: 2048 } }), 2048 * 2048);
+    const lassoMask = new Uint8Array(2048 * 2048);
+    lassoMask[30 * 2048 + 40] = 1;
+    assert.equal(editScanLength(2048, 2048, { kind: "lasso", mask: lassoMask, bounds: { x: 40, y: 30, w: 100, h: 100 } }), 100 * 100);
+  });
+
+  it("records only the flooded cells, including alpha, clear RGB, and selection holes", () => {
+    const size = 8;
+    const seed = createPixels(size);
+    writePixel(seed, size, 0, 0, { r: 1, g: 2, b: 3, a: 0 });
+    writePixel(seed, size, 1, 1, { r: 9, g: 9, b: 9, a: 0 });
+    writePixel(seed, size, 2, 0, { r: 1, g: 2, b: 3, a: 80 });
+    writePixel(seed, size, 3, 0, { r: 1, g: 2, b: 3, a: 80 });
+    writePixel(seed, size, 4, 4, { r: 4, g: 5, b: 6, a: 255 });
+    const one = new Uint8ClampedArray(seed);
+    const oneLog = createPixelEditLog();
+    assert.equal(floodRgb(one, size, 4, 4, blue, null, oneLog), 1);
+    assert.equal(oneLog.count, 1);
+    sameDiff(seed, one, oneLog);
+    assert.equal(readPixel(one, size, 4, 4).a, 255);
+
+    const partial = new Uint8ClampedArray(seed);
+    const partialLog = createPixelEditLog();
+    assert.equal(floodRgb(partial, size, 2, 0, { r: 7, g: 8, b: 9, a: 255 }, null, partialLog), 2);
+    assert.equal(readPixel(partial, size, 2, 0).a, 80);
+    assert.equal(readPixel(partial, size, 3, 0).a, 80);
+    assert.deepEqual(readPixel(partial, size, 1, 1), { r: 9, g: 9, b: 9, a: 0 });
+    sameDiff(seed, partial, partialLog);
+
+    const clear = new Uint8ClampedArray(seed);
+    const clearLog = createPixelEditLog();
+    assert.equal(floodRgb(clear, size, 4, 4, { r: 0, g: 0, b: 0, a: 0 }, null, clearLog), 1);
+    assert.deepEqual(readPixel(clear, size, 4, 4), PIXEL_CLEAR);
+    sameDiff(seed, clear, clearLog);
+    const clearMiss = createPixelEditLog();
+    assert.equal(floodRgb(new Uint8ClampedArray(seed), size, 0, 0, { r: 0, g: 0, b: 0, a: 0 }, null, clearMiss), 0);
+    assert.equal(clearMiss.count, 0);
+    const clearRegion = new Uint8ClampedArray(seed);
+    const clearRegionLog = createPixelEditLog();
+    assert.equal(floodRgb(clearRegion, size, 0, 0, blue, null, clearRegionLog), 1);
+    assert.deepEqual(readPixel(clearRegion, size, 0, 0), { r: 0, g: 0, b: 220, a: 255 });
+    assert.deepEqual(readPixel(clearRegion, size, 1, 1), { r: 9, g: 9, b: 9, a: 0 });
+    sameDiff(seed, clearRegion, clearRegionLog);
+
+    const none = createPixelEditLog();
+    assert.equal(floodRgb(new Uint8ClampedArray(one), size, 4, 4, blue, null, none), 0);
+    assert.equal(none.count, 0);
+
+    const alphaSeed = createPixels(size);
+    for (let y = 0; y < 2; y += 1) {
+      for (let x = 0; x < 2; x += 1) writePixel(alphaSeed, size, x, y, { r: 3, g: 4, b: 5, a: 200 });
+    }
+    const faded = new Uint8ClampedArray(alphaSeed);
+    const fadeLog = createPixelEditLog();
+    assert.equal(floodAlpha(faded, size, 0, 0, 64, null, fadeLog), 4);
+    assert.equal(readPixel(faded, size, 1, 1).r, 3);
+    assert.equal(readPixel(faded, size, 1, 1).a, 64);
+    sameDiff(alphaSeed, faded, fadeLog);
+
+    const mask = new Uint8Array(size * size);
+    mask[1] = 1;
+    mask[size + 1] = 1;
+    const lasso = { kind: "lasso" as const, mask, bounds: { x: 0, y: 0, w: 3, h: 2 } };
+    const blocked = createPixels(size);
+    for (let x = 0; x < 3; x += 1) writePixel(blocked, size, x, 0, { r: 8, g: 0, b: 0, a: 255 });
+    writePixel(blocked, size, 1, 1, { r: 8, g: 0, b: 0, a: 255 });
+    const clipped = new Uint8ClampedArray(blocked);
+    const clipLog = createPixelEditLog();
+    assert.equal(floodRgb(clipped, size, 1, 0, blue, lasso, clipLog), 2);
+    assert.deepEqual(readPixel(clipped, size, 0, 0), { r: 8, g: 0, b: 0, a: 255 });
+    assert.deepEqual(readPixel(clipped, size, 1, 0), blue);
+    assert.deepEqual(readPixel(clipped, size, 1, 1), blue);
+    assert.deepEqual(readPixel(clipped, size, 2, 0), { r: 8, g: 0, b: 0, a: 255 });
+    sameDiff(blocked, clipped, clipLog);
+
+    const edge = createPixels(size);
+    writePixel(edge, size, 0, 0, { r: 1, g: 0, b: 0, a: 255 });
+    writePixel(edge, size, size - 1, size - 1, { r: 1, g: 0, b: 0, a: 255 });
+    const edgeLog = createPixelEditLog();
+    assert.equal(floodRgb(edge, size, 0, 0, blue, null, edgeLog), 1);
+    assert.deepEqual(readPixel(edge, size, size - 1, size - 1), { r: 1, g: 0, b: 0, a: 255 });
+    assert.equal(edgeLog.count, 1);
+    const diagonal = createPixels(size);
+    writePixel(diagonal, size, 0, 1, { r: 5, g: 5, b: 5, a: 255 });
+    writePixel(diagonal, size, 1, 0, { r: 5, g: 5, b: 5, a: 255 });
+    const diagonalLog = createPixelEditLog();
+    assert.equal(floodRgb(diagonal, size, 0, 1, blue, null, diagonalLog), 1);
+    assert.deepEqual(readPixel(diagonal, size, 1, 0), { r: 5, g: 5, b: 5, a: 255 });
+    assert.equal(diagonalLog.count, 1);
+  });
+
+  it("records a color replace without a full-buffer copy and skips holes", () => {
+    const size = 6;
+    const seed = createPixels(size);
+    writePixel(seed, size, 0, 0, { r: 4, g: 0, b: 0, a: 255 });
+    writePixel(seed, size, 2, 1, { r: 4, g: 0, b: 0, a: 90 });
+    writePixel(seed, size, 3, 1, { r: 4, g: 0, b: 0, a: 0 });
+    writePixel(seed, size, 4, 1, { r: 1, g: 1, b: 1, a: 255 });
+    const changed = new Uint8ClampedArray(seed);
+    const log = createPixelEditLog();
+    assert.equal(replaceRgb(changed, size, 0, 0, { r: 9, g: 8, b: 7 }, null, log), 2);
+    assert.equal(readPixel(changed, size, 2, 1).a, 90);
+    assert.deepEqual(readPixel(changed, size, 3, 1), { r: 4, g: 0, b: 0, a: 0 });
+    sameDiff(seed, changed, log);
+
+    const untouched = createPixelEditLog();
+    assert.equal(replaceRgb(new Uint8ClampedArray(seed), size, 3, 1, { r: 9, g: 8, b: 7 }, null, untouched), 0);
+    assert.equal(untouched.count, 0);
+    assert.equal(replaceRgb(new Uint8ClampedArray(seed), size, 0, 0, { r: 4, g: 0, b: 0 }, null, untouched), 0);
+    assert.equal(untouched.count, 0);
+    const absent = createPixelEditLog();
+    assert.equal(replaceRgb(new Uint8ClampedArray(changed), size, 4, 1, { r: 9, g: 8, b: 7 }, { kind: "rect", rect: { x: 5, y: 5, w: 1, h: 1 } }, absent), 0);
+    assert.equal(absent.count, 0);
+
+    const mask = new Uint8Array(size * size);
+    mask[0] = 1;
+    const lasso = { kind: "lasso" as const, mask, bounds: { x: 0, y: 0, w: 3, h: 2 } };
+    const picked = new Uint8ClampedArray(seed);
+    const holeLog = createPixelEditLog();
+    assert.equal(replaceRgb(picked, size, 0, 0, { r: 9, g: 8, b: 7 }, lasso, holeLog), 1);
+    assert.deepEqual(readPixel(picked, size, 0, 0), { r: 9, g: 8, b: 7, a: 255 });
+    assert.equal(readPixel(picked, size, 2, 1).a, 90);
+    assert.equal(readPixel(picked, size, 2, 1).r, 4);
+    sameDiff(seed, picked, holeLog);
+  });
+
+  it("rebuilds a full snapshot from the edit log when the diff is no smaller than the layer", () => {
+    const size = 8;
+    const before = createPixels(size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) writePixel(before, size, x, y, { r: 1, g: 2, b: 3, a: 255 });
+    }
+    const after = new Uint8ClampedArray(before);
+    const log = createPixelEditLog();
+    assert.equal(floodRgb(after, size, 0, 0, blue, null, log), size * size);
+    assert.equal(historyPixelDiffPrefersFull(log.count, after.length), true);
+    const restored = new Uint8ClampedArray(after);
+    assert.equal(applyPixelEditLog(restored, log, "before"), true);
+    assert.deepEqual(restored, before);
+    const direct = historyPixelDiffFromLog("layer", log);
+    assert.ok(direct);
+    assert.equal(direct.cells.length, size * size);
+  });
+});
+
+describe("reduce preview preparation cache", () => {
+  type Rest = { x: number; y: number; width: number; height: number; pixels: Uint8ClampedArray };
+  type Layer = { pixels: Uint8ClampedArray; rest: Rest | null };
+  const sourcesOf = (layers: readonly Layer[]) => {
+    const buffers: Uint8ClampedArray[] = [];
+    for (const layer of layers) {
+      buffers.push(layer.pixels);
+      if (layer.rest) buffers.push(layer.rest.pixels);
+    }
+    return buffers;
+  };
+  const legacy = (
+    layers: readonly Layer[],
+    options: {
+      brightness: number;
+      contrast: number;
+      count: 4 | 8 | 16 | 32;
+      hue: { r: number; g: number; b: number } | null;
+      value: boolean;
+      dither: boolean;
+      ditherStrength: number;
+      edge: boolean;
+      edgeStrength: number;
+      width: number;
+      height: number;
+    },
+  ) => {
+    const view = layers.map((layer) => ({
+      pixels: new Uint8ClampedArray(layer.pixels),
+      rest: layer.rest ? { ...layer.rest, pixels: new Uint8ClampedArray(layer.rest.pixels) } : null,
+    }));
+    const buffers: Uint8ClampedArray[] = [];
+    for (const layer of view) {
+      buffers.push(layer.pixels);
+      if (layer.rest) buffers.push(layer.rest.pixels);
+    }
+    if (options.brightness !== 0 || options.contrast !== 0) {
+      for (const buffer of buffers) gradeReducePixels(buffer, options.brightness, options.contrast);
+    }
+    const graded = options.edge ? buffers.map((buffer) => new Uint8ClampedArray(buffer)) : [];
+    const palette = planReducedImage(buffers, options.count, { hue: options.hue, value: options.value });
+    if (options.dither) {
+      for (const layer of view) {
+        applyCheckerDither(layer.pixels, options.width, options.height, palette, 0, 0, options.ditherStrength);
+        if (layer.rest) applyCheckerDither(layer.rest.pixels, layer.rest.width, layer.rest.height, palette, layer.rest.x, layer.rest.y, options.ditherStrength);
+      }
+    } else applyReducedImage(buffers, palette);
+    if (options.edge) {
+      let at = 0;
+      for (const layer of view) {
+        const layerSource = graded[at];
+        at += 1;
+        if (layerSource) applyEdgePreserve(layer.pixels, layerSource, options.width, options.height, palette, options.edgeStrength);
+        if (!layer.rest) continue;
+        const restSource = graded[at];
+        at += 1;
+        if (restSource) applyEdgePreserve(layer.rest.pixels, restSource, layer.rest.width, layer.rest.height, palette, options.edgeStrength);
+      }
+    }
+    return view;
+  };
+  const cached = (
+    layers: readonly Layer[],
+    options: Parameters<typeof legacy>[1],
+    cache: ReturnType<typeof prepareReduceWork>["prep"] | null,
+    paletteCache: ReturnType<typeof prepareReducePalette>["cache"] | null = null,
+    ditherPlans: (ReturnType<typeof prepareCheckerDither>["plan"] | null)[] | null = null,
+    edgePlans: (ReturnType<typeof prepareEdgePreserve>["plan"] | null)[] | null = null,
+  ) => {
+    const prepared = prepareReduceWork(sourcesOf(layers), options.brightness, options.contrast, cache);
+    let at = 0;
+    const view = layers.map((layer) => {
+      const pixels = new Uint8ClampedArray(prepared.prep.graded[at] ?? new Uint8ClampedArray());
+      at += 1;
+      const rest = layer.rest
+        ? { ...layer.rest, pixels: new Uint8ClampedArray(prepared.prep.graded[at] ?? new Uint8ClampedArray()) }
+        : null;
+      if (layer.rest) at += 1;
+      return { pixels, rest };
+    });
+    const buffers: Uint8ClampedArray[] = [];
+    for (const layer of view) {
+      buffers.push(layer.pixels);
+      if (layer.rest) buffers.push(layer.rest.pixels);
+    }
+    const palettePlan = prepareReducePalette(prepared.prep, options.count, { hue: options.hue, value: options.value }, paletteCache);
+    const palette = palettePlan.palette;
+    let ditherBuilt = 0;
+    let ditherReused = 0;
+    if (options.dither) {
+      let gradedIndex = 0;
+      const paintDither = (pixels: Uint8ClampedArray, spanW: number, spanH: number, originX: number, originY: number) => {
+        const source = prepared.prep.graded[gradedIndex];
+        const previous = ditherPlans?.[gradedIndex] ?? null;
+        gradedIndex += 1;
+        if (!source) return;
+        const ready = prepareCheckerDither(source, spanW, spanH, palettePlan.cache.palette, originX, originY, previous);
+        if (ditherPlans) ditherPlans[gradedIndex - 1] = ready.plan;
+        if (ready.reused) ditherReused += 1;
+        else ditherBuilt += 1;
+        if (ready.plan) applyCheckerDitherPlan(pixels, ready.plan, options.ditherStrength);
+      };
+      for (const layer of view) {
+        paintDither(layer.pixels, options.width, options.height, 0, 0);
+        if (layer.rest) paintDither(layer.rest.pixels, layer.rest.width, layer.rest.height, layer.rest.x, layer.rest.y);
+      }
+    } else applyReducedImage(buffers, palette);
+    let edgeBuilt = 0;
+    let edgeReused = 0;
+    if (options.edge) {
+      let edgeAt = 0;
+      const paintEdge = (pixels: Uint8ClampedArray, spanW: number, spanH: number, originX: number, originY: number) => {
+        const layerSource = prepared.prep.graded[edgeAt];
+        const previous = edgePlans?.[edgeAt] ?? null;
+        edgeAt += 1;
+        if (!layerSource) return;
+        const ready = prepareEdgePreserve(
+          pixels,
+          layerSource,
+          spanW,
+          spanH,
+          palettePlan.cache.palette,
+          options.dither,
+          options.ditherStrength,
+          originX,
+          originY,
+          previous,
+        );
+        if (edgePlans) edgePlans[edgeAt - 1] = ready.plan;
+        if (ready.reused) edgeReused += 1;
+        else edgeBuilt += 1;
+        if (ready.plan) applyEdgePreservePlan(pixels, layerSource, ready.plan, options.edgeStrength);
+      };
+      for (const layer of view) {
+        paintEdge(layer.pixels, options.width, options.height, 0, 0);
+        if (layer.rest) paintEdge(layer.rest.pixels, layer.rest.width, layer.rest.height, layer.rest.x, layer.rest.y);
+      }
+    }
+    return { view, prepared, palettePlan, ditherBuilt, ditherReused, edgeBuilt, edgeReused };
+  };
+  const sameView = (left: ReturnType<typeof legacy>, right: ReturnType<typeof legacy>) => {
+    assert.equal(left.length, right.length);
+    for (let index = 0; index < left.length; index += 1) {
+      assert.deepEqual(left[index]?.pixels, right[index]?.pixels);
+      assert.deepEqual(left[index]?.rest?.pixels ?? null, right[index]?.rest?.pixels ?? null);
+    }
+  };
+
+  it("reuses the graded pixels and the color tally unless brightness, contrast, or the source changes", () => {
+    const width = 16;
+    const height = 16;
+    const front = createPixels(width, height);
+    const back = createPixels(width, height);
+    const restPixels = createPixels(4, 4);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const shade = (x * 13 + y * 7) % 220;
+        writePixel(front, { width, height }, x, y, { r: shade, g: (shade * 2) % 255, b: 40 + (x % 20), a: x === 0 && y === 0 ? 0 : x === 1 && y === 0 ? 80 : 255 });
+        if ((x + y) % 5 === 0) writePixel(back, { width, height }, x, y, { r: 240, g: y * 8, b: x * 4, a: 255 });
+      }
+    }
+    writePixel(front, { width, height }, 2, 2, { r: 9, g: 8, b: 7, a: 0 });
+    writePixel(restPixels, 4, 1, 1, { r: 12, g: 13, b: 14, a: 200 });
+    writePixel(restPixels, 4, 2, 2, { r: 12, g: 13, b: 14, a: 255 });
+    const layers: Layer[] = [
+      { pixels: front, rest: { x: 3, y: 4, width: 4, height: 4, pixels: restPixels } },
+      { pixels: back, rest: null },
+    ];
+    const base: Parameters<typeof legacy>[1] = {
+      brightness: 15,
+      contrast: -10,
+      count: 16 as const,
+      hue: { r: 255, g: 255, b: 0 },
+      value: true,
+      dither: true,
+      ditherStrength: 70,
+      edge: true,
+      edgeStrength: 80,
+      width,
+      height,
+    };
+    const originalFront = new Uint8ClampedArray(front);
+    const originalBack = new Uint8ClampedArray(back);
+    const originalRest = new Uint8ClampedArray(restPixels);
+    let cache: ReturnType<typeof prepareReduceWork>["prep"] | null = null;
+    let paletteCache: ReturnType<typeof prepareReducePalette>["cache"] | null = null;
+    let collected = 0;
+    let graded = 0;
+    let reused = 0;
+    const run = (options: typeof base) => {
+      const next = cached(layers, options, cache, paletteCache);
+      cache = next.prepared.prep;
+      paletteCache = next.palettePlan.cache;
+      if (next.prepared.collected) collected += 1;
+      if (next.prepared.graded) graded += 1;
+      if (next.prepared.reused) reused += 1;
+      sameView(legacy(layers, options), next.view);
+      return next;
+    };
+    const first = run(base);
+    assert.equal(collected, 1);
+    assert.equal(graded, 1);
+    assert.equal(reused, 0);
+    const gradedSnapshot = first.prepared.prep.graded.map((buffer) => new Uint8ClampedArray(buffer));
+    run({ ...base, count: 8 });
+    run({ ...base, hue: { r: 255, g: 0, b: 0 } });
+    run({ ...base, hue: null, value: false, count: 32 });
+    run({ ...base, dither: false, ditherStrength: 10 });
+    run({ ...base, ditherStrength: 20, edgeStrength: 30 });
+    run({ ...base, edge: false, edgeStrength: 100 });
+    assert.equal(collected, 1);
+    assert.equal(graded, 1);
+    assert.equal(reused, 6);
+    assert.deepEqual(first.prepared.prep.graded, gradedSnapshot);
+    assert.deepEqual(front, originalFront);
+    assert.deepEqual(back, originalBack);
+    assert.deepEqual(restPixels, originalRest);
+
+    const brighter = run({ ...base, brightness: 40 });
+    assert.equal(collected, 2);
+    assert.equal(graded, 2);
+    assert.equal(brighter.prepared.reused, false);
+    run({ ...base, brightness: 40, contrast: 25 });
+    assert.equal(collected, 3);
+    assert.equal(graded, 3);
+
+    const replaced = front.slice();
+    const freshLayers: Layer[] = [{ pixels: replaced, rest: layers[0]?.rest ?? null }, { pixels: back, rest: null }];
+    const reopened = cached(freshLayers, { ...base, brightness: 40, contrast: 25 }, null);
+    assert.equal(reopened.prepared.reused, false);
+    sameView(legacy(freshLayers, { ...base, brightness: 40, contrast: 25 }), reopened.view);
+
+    const plain = createPixels(4, 4);
+    writePixel(plain, 4, 0, 0, { r: 10, g: 20, b: 30, a: 255 });
+    writePixel(plain, 4, 1, 0, { r: 10, g: 20, b: 30, a: 80 });
+    writePixel(plain, 4, 2, 0, { r: 10, g: 20, b: 30, a: 0 });
+    const zero = prepareReduceWork([plain], 0, 0, null);
+    assert.equal(zero.graded, false);
+    assert.equal(zero.collected, true);
+    assert.deepEqual(zero.prep.graded[0], plain);
+    assert.equal(zero.prep.samples.length, 1);
+    assert.equal(zero.prep.samples[0]?.w, 2);
+    const again = prepareReduceWork([plain], 0, 0, zero.prep);
+    assert.equal(again.reused, true);
+    assert.equal(again.graded, false);
+    assert.equal(again.collected, false);
+  });
+
+  it("reuses the palette unless the color count, hue, value, or graded samples change", () => {
+    const width = 8;
+    const height = 8;
+    const front = createPixels(width, height);
+    const back = createPixels(width, height);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        writePixel(front, { width, height }, x, y, { r: x * 20, g: y * 18, b: (x + y) * 9, a: x === 0 && y === 0 ? 0 : 255 });
+        if (x < 3) writePixel(back, { width, height }, x, y, { r: 255 - y * 20, g: 30, b: 200, a: x === 1 ? 90 : 255 });
+      }
+    }
+    const layers: Layer[] = [{ pixels: front, rest: null }, { pixels: back, rest: null }];
+    const base: Parameters<typeof legacy>[1] = {
+      brightness: 10,
+      contrast: 5,
+      count: 16,
+      hue: { r: 255, g: 255, b: 0 },
+      value: true,
+      dither: false,
+      ditherStrength: 100,
+      edge: false,
+      edgeStrength: 100,
+      width,
+      height,
+    };
+    let prep: ReturnType<typeof prepareReduceWork>["prep"] | null = null;
+    let paletteCache: ReturnType<typeof prepareReducePalette>["cache"] | null = null;
+    let paletteBuilds = 0;
+    let paletteReuse = 0;
+    const run = (options: typeof base) => {
+      const next = cached(layers, options, prep, paletteCache);
+      prep = next.prepared.prep;
+      paletteCache = next.palettePlan.cache;
+      if (next.palettePlan.reused) paletteReuse += 1;
+      else paletteBuilds += 1;
+      sameView(legacy(layers, options), next.view);
+      const direct = planReducedImage(next.prepared.prep.graded, options.count, { hue: options.hue, value: options.value }, next.prepared.prep.samples);
+      assert.deepEqual(next.palettePlan.palette.slots, direct.slots);
+      assert.equal(next.palettePlan.palette.value ?? false, direct.value ?? false);
+      return next;
+    };
+    const first = run(base);
+    assert.equal(paletteBuilds, 1);
+    assert.equal(paletteReuse, 0);
+    const stored = first.palettePlan.cache.palette;
+    const returned = first.palettePlan.palette;
+    const slotIndex = returned.slots.findIndex((slot) => slot != null);
+    assert.ok(slotIndex >= 0);
+    const returnedSlot = returned.slots[slotIndex];
+    const storedSlot = stored.slots[slotIndex];
+    assert.ok(returnedSlot && storedSlot);
+    returnedSlot.r = (returnedSlot.r + 1) & 255;
+    assert.notEqual(storedSlot.r, returnedSlot.r);
+    run({ ...base, dither: true, ditherStrength: 40 });
+    run({ ...base, dither: true, ditherStrength: 80 });
+    run({ ...base, dither: false });
+    run({ ...base, edge: true, edgeStrength: 25 });
+    run({ ...base, edge: true, edgeStrength: 90 });
+    run({ ...base, edge: false, hue: { r: 255, g: 255, b: 0 } });
+    assert.equal(paletteBuilds, 1);
+    assert.equal(paletteReuse, 6);
+    assert.equal(first.prepared.prep, prep);
+
+    run({ ...base, count: 8 });
+    run({ ...base, count: 4, value: true });
+    run({ ...base, count: 4, value: false });
+    run({ ...base, count: 32, value: true, hue: { r: 255, g: 0, b: 0 } });
+    run({ ...base, count: 32, value: false, hue: null });
+    assert.equal(paletteBuilds, 6);
+    assert.equal(first.prepared.prep, prep);
+
+    const shifted = run({ ...base, brightness: 0, contrast: 0 });
+    assert.equal(shifted.prepared.reused, false);
+    assert.equal(shifted.palettePlan.reused, false);
+    assert.equal(paletteBuilds, 7);
+    const dropped = cached(layers, { ...base, brightness: 0, contrast: 0 }, shifted.prepared.prep, null);
+    assert.equal(dropped.prepared.reused, true);
+    assert.equal(dropped.palettePlan.reused, false);
+    sameView(legacy(layers, { ...base, brightness: 0, contrast: 0 }), dropped.view);
+  });
+
+  it("reuses dither partners when only the strength or the edge setting changes", () => {
+    const width = 8;
+    const height = 8;
+    const front = createPixels(width, height);
+    const back = createPixels(width, height);
+    const restPixels = createPixels(3, 3);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const alpha = x === 0 && y === 0 ? 0 : x === 1 && y === 1 ? 70 : 255;
+        writePixel(front, { width, height }, x, y, { r: 20 + x * 25, g: 30 + y * 20, b: 40 + (x + y) * 8, a: alpha });
+        if (y < 4) writePixel(back, { width, height }, x, y, { r: 180, g: x * 10, b: 255 - y * 20, a: 255 });
+      }
+    }
+    writePixel(restPixels, 3, 1, 1, { r: 90, g: 140, b: 200, a: 160 });
+    const layers: Layer[] = [
+      { pixels: front, rest: { x: 1, y: 2, width: 3, height: 3, pixels: restPixels } },
+      { pixels: back, rest: null },
+    ];
+    const base: Parameters<typeof legacy>[1] = {
+      brightness: 12,
+      contrast: -8,
+      count: 16,
+      hue: { r: 255, g: 128, b: 0 },
+      value: true,
+      dither: true,
+      ditherStrength: 100,
+      edge: true,
+      edgeStrength: 60,
+      width,
+      height,
+    };
+    let prep: ReturnType<typeof prepareReduceWork>["prep"] | null = null;
+    let paletteCache: ReturnType<typeof prepareReducePalette>["cache"] | null = null;
+    const ditherPlans: (ReturnType<typeof prepareCheckerDither>["plan"] | null)[] = [];
+    let searches = 0;
+    const run = (options: typeof base) => {
+      const next = cached(layers, options, prep, paletteCache, ditherPlans);
+      prep = next.prepared.prep;
+      paletteCache = next.palettePlan.cache;
+      if (next.ditherBuilt > 0) {
+        searches = ditherPlans.reduce((sum, plan) => sum + (plan?.searches ?? 0), 0);
+      }
+      sameView(legacy(layers, options), next.view);
+      return next;
+    };
+    const first = run(base);
+    assert.equal(first.ditherBuilt, 3);
+    assert.equal(first.ditherReused, 0);
+    assert.ok(searches > 0);
+    const again = run({ ...base, ditherStrength: 0 });
+    assert.equal(again.ditherBuilt, 0);
+    assert.equal(again.ditherReused, 3);
+    for (const strength of [1, 25, 50, 70, 99, 100]) {
+      const next = run({ ...base, ditherStrength: strength, edge: false, edgeStrength: 10 });
+      assert.equal(next.ditherBuilt, 0);
+      assert.equal(next.ditherReused, 3);
+    }
+    const edged = run({ ...base, ditherStrength: 40, edge: true, edgeStrength: 100 });
+    assert.equal(edged.ditherBuilt, 0);
+    assert.equal(edged.ditherReused, 3);
+    const off = run({ ...base, dither: false, edge: true, edgeStrength: 20 });
+    assert.equal(off.ditherBuilt, 0);
+    assert.equal(off.ditherReused, 0);
+    const backOn = run({ ...base, dither: true, ditherStrength: 15, edge: false });
+    assert.equal(backOn.ditherBuilt, 0);
+    assert.equal(backOn.ditherReused, 3);
+    for (const count of [4, 8, 32] as const) {
+      const next = run({ ...base, count, value: count === 32, hue: count === 4 ? null : { r: 0, g: 0, b: 255 }, ditherStrength: 80 });
+      assert.equal(next.ditherBuilt, 3);
+      assert.equal(next.ditherReused, 0);
+    }
+  });
+
+  it("matches applyEdgePreserve from cached candidates", () => {
+    const chip = (r: number, g: number, b: number) => ({ r, g, b });
+    const makePalette = (slots: ({ r: number; g: number; b: number } | null)[]) => ({
+      count: 4 as const,
+      slots,
+      generated: slots.map((slot) => (slot ? { ...slot } : null)),
+    });
+    const fill = (width: number, height: number, color: { r: number; g: number; b: number; a: number }) => {
+      const data = createPixels(width, height);
+      const span = { width, height };
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) writePixel(data, span, x, y, color);
+      }
+      return data;
+    };
+    const compare = (
+      source: Uint8ClampedArray,
+      reduced: Uint8ClampedArray,
+      width: number,
+      height: number,
+      palette: Parameters<typeof applyEdgePreserve>[4],
+      strengths: readonly number[],
+    ) => {
+      let plan: ReturnType<typeof prepareEdgePreserve>["plan"] = null;
+      let built = 0;
+      let reused = 0;
+      for (const strength of strengths) {
+        const direct = new Uint8ClampedArray(reduced);
+        applyEdgePreserve(direct, source, width, height, palette, strength);
+        const ready = prepareEdgePreserve(new Uint8ClampedArray(reduced), source, width, height, palette, false, 0, 0, 0, plan);
+        if (ready.reused) reused += 1;
+        else built += 1;
+        plan = ready.plan;
+        const through = new Uint8ClampedArray(reduced);
+        if (ready.plan) applyEdgePreservePlan(through, source, ready.plan, strength);
+        assert.deepEqual(through, direct);
+        if (strength <= 0) assert.deepEqual(through, reduced);
+      }
+      return { built, reused, count: plan?.count ?? 0 };
+    };
+    const shared = chip(0, 0, 0);
+    const palette = makePalette([shared, chip(100, 40, 0), chip(100, 0, 40), chip(255, 255, 255)]);
+    const strengths = [0, 1, 25, 50, 75, 100];
+    const horizontal = fill(3, 1, { r: 0, g: 0, b: 0, a: 255 });
+    const horizontalSource = new Uint8ClampedArray(horizontal);
+    writePixel(horizontalSource, 3, 0, 0, { r: 100, g: 0, b: 0, a: 255 });
+    writePixel(horizontalSource, 3, 1, 0, { r: 10, g: 0, b: 0, a: 255 });
+    writePixel(horizontalSource, 3, 2, 0, { r: 100, g: 0, b: 0, a: 0 });
+    writePixel(horizontal, 3, 0, 0, { r: 0, g: 0, b: 0, a: 255 });
+    const across = compare(horizontalSource, horizontal, 3, 1, palette, strengths);
+    assert.equal(across.built, 1);
+    assert.equal(across.reused, strengths.length - 1);
+    assert.ok(across.count > 0);
+    assert.equal(horizontalSource[2 * 4 + 3], 0);
+
+    const verticalSource = fill(1, 3, { r: 0, g: 0, b: 0, a: 255 });
+    const vertical = fill(1, 3, { r: 0, g: 0, b: 0, a: 255 });
+    const column = { width: 1, height: 3 };
+    writePixel(verticalSource, column, 0, 0, { r: 0, g: 0, b: 0, a: 255 });
+    writePixel(verticalSource, column, 0, 1, { r: 255, g: 255, b: 255, a: 180 });
+    writePixel(vertical, column, 0, 1, { r: 0, g: 0, b: 0, a: 180 });
+    writePixel(verticalSource, column, 0, 2, { r: 0, g: 0, b: 0, a: 255 });
+    const down = compare(verticalSource, vertical, 1, 3, palette, strengths);
+    assert.equal(vertical[1 * 4 + 3], 180);
+    const kept = new Uint8ClampedArray(vertical);
+    applyEdgePreserve(kept, verticalSource, 1, 3, palette, 100);
+    assert.equal(kept[1 * 4 + 3], 180);
+    assert.ok(down.count >= 0);
+
+    const diagonalSource = fill(2, 2, { r: 0, g: 0, b: 0, a: 0 });
+    const diagonal = fill(2, 2, { r: 0, g: 0, b: 0, a: 0 });
+    writePixel(diagonalSource, 2, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(diagonalSource, 2, 1, 1, { r: 0, g: 0, b: 255, a: 255 });
+    writePixel(diagonal, 2, 0, 0, { r: 0, g: 0, b: 0, a: 255 });
+    writePixel(diagonal, 2, 1, 1, { r: 0, g: 0, b: 0, a: 255 });
+    const slant = compare(diagonalSource, diagonal, 2, 2, palette, [100]);
+    assert.equal(slant.count, 0);
+
+    const nearSource = fill(2, 1, { r: 100, g: 100, b: 100, a: 255 });
+    const near = fill(2, 1, { r: 100, g: 100, b: 100, a: 255 });
+    writePixel(nearSource, 2, 1, 0, { r: 101, g: 100, b: 100, a: 255 });
+    assert.equal(compare(nearSource, near, 2, 1, palette, [100]).count, 0);
+
+    const tied = fill(3, 1, { r: 0, g: 0, b: 0, a: 255 });
+    const tiedSource = new Uint8ClampedArray(tied);
+    writePixel(tiedSource, 3, 0, 0, { r: 255, g: 0, b: 0, a: 255 });
+    writePixel(tiedSource, 3, 1, 0, { r: 20, g: 0, b: 0, a: 255 });
+    writePixel(tiedSource, 3, 2, 0, { r: 255, g: 0, b: 0, a: 255 });
+    compare(tiedSource, tied, 3, 1, palette, [100]);
+
+    const swapped = makePalette([shared, chip(100, 0, 40), chip(100, 40, 0), chip(255, 255, 255)]);
+    compare(horizontalSource, horizontal, 3, 1, swapped, [100]);
+
+    let seed = 0x123456;
+    const roll = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed & 255;
+    };
+    const randomSource = createPixels(12, 12);
+    for (let index = 0; index < randomSource.length; index += 4) {
+      randomSource[index] = roll();
+      randomSource[index + 1] = roll();
+      randomSource[index + 2] = roll();
+      const alphaByte = roll();
+      randomSource[index + 3] = alphaByte < 30 ? 0 : alphaByte < 60 ? 90 : 255;
+    }
+    for (const count of [4, 8, 16, 32] as const) {
+      for (const value of [false, true]) {
+        for (const hue of [null, { r: 255, g: 255, b: 0 }]) {
+          const samples = planReducedImage([randomSource], count, { hue, value });
+          const reduced = new Uint8ClampedArray(randomSource);
+          applyReducedImage([reduced], samples);
+          compare(randomSource, reduced, 12, 12, { count: 4, slots: samples.slots.slice(0, 4), generated: samples.generated.slice(0, 4) }, [1, 100]);
+          compare(randomSource, reduced, 12, 12, samples, [50]);
+        }
+      }
+    }
+
+    const width = 8;
+    const height = 8;
+    const front = createPixels(width, height);
+    const back = createPixels(width, height);
+    const restPixels = createPixels(3, 3);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        writePixel(front, { width, height }, x, y, { r: x * 30, g: y * 20, b: 40, a: x === 0 ? 0 : 255 });
+        writePixel(back, { width, height }, x, y, { r: 255 - x * 20, g: 10, b: y * 25, a: 200 });
+      }
+    }
+    writePixel(restPixels, 3, 0, 1, { r: 20, g: 200, b: 20, a: 255 });
+    writePixel(restPixels, 3, 1, 1, { r: 200, g: 20, b: 20, a: 255 });
+    const layers: Layer[] = [
+      { pixels: front, rest: { x: 2, y: 1, width: 3, height: 3, pixels: restPixels } },
+      { pixels: back, rest: null },
+    ];
+    const base: Parameters<typeof legacy>[1] = {
+      brightness: 0,
+      contrast: 0,
+      count: 16,
+      hue: null,
+      value: false,
+      dither: false,
+      ditherStrength: 0,
+      edge: true,
+      edgeStrength: 100,
+      width,
+      height,
+    };
+    let prep: ReturnType<typeof prepareReduceWork>["prep"] | null = null;
+    let paletteCache: ReturnType<typeof prepareReducePalette>["cache"] | null = null;
+    const ditherPlans: (ReturnType<typeof prepareCheckerDither>["plan"] | null)[] = [];
+    const edgePlans: (ReturnType<typeof prepareEdgePreserve>["plan"] | null)[] = [];
+    const first = cached(layers, base, prep, paletteCache, ditherPlans, edgePlans);
+    prep = first.prepared.prep;
+    paletteCache = first.palettePlan.cache;
+    sameView(legacy(layers, base), first.view);
+    assert.equal(first.edgeBuilt, 3);
+    assert.equal(first.edgeReused, 0);
+    for (const edgeStrength of [1, 25, 50, 75]) {
+      const next = cached(layers, { ...base, edgeStrength }, prep, paletteCache, ditherPlans, edgePlans);
+      prep = next.prepared.prep;
+      paletteCache = next.palettePlan.cache;
+      sameView(legacy(layers, { ...base, edgeStrength }), next.view);
+      assert.equal(next.edgeBuilt, 0);
+      assert.equal(next.edgeReused, 3);
+    }
+    const quiet = cached(layers, { ...base, edge: false, edgeStrength: 0 }, prep, paletteCache, ditherPlans, edgePlans);
+    sameView(legacy(layers, { ...base, edge: false, edgeStrength: 0 }), quiet.view);
+    assert.equal(quiet.edgeBuilt, 0);
+    const restored = cached(layers, { ...base, edgeStrength: 25 }, prep, paletteCache, ditherPlans, edgePlans);
+    prep = restored.prepared.prep;
+    paletteCache = restored.palettePlan.cache;
+    sameView(legacy(layers, { ...base, edgeStrength: 25 }), restored.view);
+    assert.equal(restored.edgeReused, 3);
+    for (const ditherStrength of [0, 50, 100]) {
+      const next = cached(layers, { ...base, dither: true, ditherStrength, edgeStrength: 80 }, prep, paletteCache, ditherPlans, edgePlans);
+      prep = next.prepared.prep;
+      paletteCache = next.palettePlan.cache;
+      sameView(legacy(layers, { ...base, dither: true, ditherStrength, edgeStrength: 80 }), next.view);
+      assert.equal(next.edgeBuilt, 3);
+      assert.equal(next.edgeReused, 0);
+    }
+    const recolored = cached(layers, { ...base, count: 8, hue: { r: 0, g: 0, b: 255 }, value: false, dither: true, ditherStrength: 100 }, prep, paletteCache, ditherPlans, edgePlans);
+    prep = recolored.prepared.prep;
+    paletteCache = recolored.palettePlan.cache;
+    sameView(legacy(layers, { ...base, count: 8, hue: { r: 0, g: 0, b: 255 }, value: false, dither: true, ditherStrength: 100 }), recolored.view);
+    assert.equal(recolored.edgeBuilt, 3);
+    const replaced = layers.map((layer) => ({
+      pixels: new Uint8ClampedArray(layer.pixels),
+      rest: layer.rest ? { ...layer.rest, pixels: new Uint8ClampedArray(layer.rest.pixels) } : null,
+    }));
+    const reopened = cached(replaced, base, null, null, [], []);
+    sameView(legacy(replaced, base), reopened.view);
+    assert.equal(reopened.edgeBuilt, 3);
+    assert.equal(reopened.edgeReused, 0);
+
+    const imported = createPixels(6, 4);
+    for (let y = 0; y < 4; y += 1) {
+      for (let x = 0; x < 6; x += 1) writePixel(imported, 6, x, y, { r: x * 40, g: y * 60, b: 30, a: 255 });
+    }
+    const tune = { brightness: 10, contrast: -15, value: true, edge: true, edgeStrength: 75 };
+    const dots = composeImportedDots(imported, 6, 4, 5, 3, tune);
+    const graded = new Uint8ClampedArray(imported);
+    gradeReducePixels(graded, 10, -15);
+    const manual = blitContain(graded, 6, 4, 5, 3);
+    const before = new Uint8ClampedArray(manual);
+    const importedPalette = planReducedImage([manual], 32, { value: true });
+    applyReducedImage([manual], importedPalette);
+    applyEdgePreserve(manual, before, 5, 3, importedPalette, 75);
+    assert.deepEqual(dots, manual);
+    const reducedOnly = new Uint8ClampedArray(before);
+    applyReducedImage([reducedOnly], importedPalette);
+    assert.deepEqual(composeImportedDots(imported, 6, 4, 5, 3, { ...tune, edge: false, edgeStrength: 0 }), reducedOnly);
   });
 });

@@ -1,15 +1,19 @@
-import { ClipboardPaste, Crop, FileDown, Heart, ImagePlus, Play, Shuffle } from "lucide-react";
+import { ClipboardPaste, FileDown, Heart, ImagePlus, Play, Shuffle } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { BackupActions, type BackupController } from "@/components/portfolio/backup-actions";
+import { DropboxDownloadDock } from "@/components/portfolio/dropbox-download-dock";
 import { CanvasBoard } from "@/components/portfolio/canvas-board";
 import { PixelBoard } from "@/components/portfolio/pixel-board";
 import { SpriteBoard } from "@/components/portfolio/sprite-board";
-import { captureErrorMessage, captureScreenFrame, SnipOverlay } from "@/components/portfolio/capture-dialog";
 import { FolderRail } from "@/components/portfolio/folder-rail";
 import { ImageCard } from "@/components/portfolio/image-card";
+import { HoverTip } from "@/components/portfolio/hover-tip";
+import { ColorMatchPanel } from "@/components/portfolio/color-match-panel";
+import { ShapeVerifyPanel } from "@/components/portfolio/shape-verify-panel";
 import { LanSyncDialog } from "@/components/portfolio/lan-sync-dialog";
 import { Lightbox } from "@/components/portfolio/lightbox";
 import { PdfPreview } from "@/components/portfolio/pdf-preview";
+import { copyPdfLayoutSheet } from "@/lib/portfolio/selection-sheet";
 import { Slideshow } from "@/components/portfolio/slideshow";
 import { QrLinkDialog } from "@/components/portfolio/qr-link-dialog";
 import { SpotConfirm } from "@/components/portfolio/spot-confirm";
@@ -26,8 +30,10 @@ import { applyStillTilt, freshStillWatch } from "@/lib/portfolio/sensor-still";
 import { beginPermissionAsk, onMotion, onOrientation, sensorPermits, sensorWatchHot, setWantedSensors, wantedSensors, watchSensorPermits, watchWantedSensors, type SensorPermit } from "@/lib/portfolio/sensor-hub";
 import { armGalleryShuffle, clearGalleryMotion, finishGalleryShake, galleryDecay, galleryImpulse, gallerySensorHeld, holdGallerySensor, markCardsOnScreen, paintGalleryShake, paintGalleryTilt, releaseGallerySensor, SHUFFLE_FADE_MS, SHUFFLE_ROW_MS, SHUFFLE_SLIDE_MS, shuffleEnterRows, shuffleEnterShift } from "@/lib/portfolio/sensor-gallery";
 import { Button } from "@/components/ui/button";
-import { centerSplit, STUDIO_GALLERY_SHARE } from "@/lib/portfolio/canvas";
+import { CANVAS_GALLERY_SHARE, centerSplit, PIXEL_GALLERY_SHARE, STUDIO_GALLERY_SHARE } from "@/lib/portfolio/canvas";
 import { selectedLibraryTab, activeLibraryTab, type LibraryTab } from "@/lib/portfolio/db";
+import { syncColorIndex } from "@/lib/portfolio/color-index";
+import { colorSnapDrift, galleryFromColorRanks, type ColorRank, type ColorViewSnap } from "@/lib/portfolio/color-match";
 import { dragScrollSpeed, dragScrollStep } from "@/lib/portfolio/drag-scroll";
 import { RETURN_MS, returnPoint } from "@/lib/portfolio/drag-return";
 import { isBackupFileName } from "@/lib/portfolio/backup";
@@ -44,11 +50,14 @@ import {
   fitColumns,
   folderPath,
   GALLERY_GAP_PX,
+  GALLERY_GUTTER_PX,
   imageFolderChoices,
   layoutFlow,
   insertionAt,
   orderFromInsertion,
   passesTagFilter,
+  pointerInLeftGutter,
+  pointerOnScrollbar,
   readingSequence,
   shuffleIds,
   addedDateOrder,
@@ -459,6 +468,8 @@ function LibraryTabButtons({
   );
 }
 
+const SHOW_SHAPE_VERIFY = false;
+
 export function PortfolioScreen() {
   const phase = usePortfolio((state) => state.phase);
   const items = usePortfolio((state) => state.items);
@@ -522,6 +533,11 @@ export function PortfolioScreen() {
   const [contentPx, setContentPx] = useState(0);
   const [selected, setSelected] = useState<string[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [colorQuery, setColorQuery] = useState<string | null>(null);
+  const [shapeVerifyOpen, setShapeVerifyOpen] = useState(false);
+  const [colorView, setColorView] = useState<{ queryId: string; ranks: ColorRank[]; snap: ColorViewSnap } | null>(null);
+  const colorViewRef = useRef(colorView);
+  colorViewRef.current = colorView;
   const [tiltBox, setTiltBox] = useState<{ left: number; top: number } | null>(null);
   const [tiltRun, setTiltRun] = useState(false);
   const [shakeRun, setShakeRun] = useState(false);
@@ -542,7 +558,6 @@ export function PortfolioScreen() {
   const [syncOpen, setSyncOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [qrBoot, setQrBoot] = useState<string | null>(null);
-  const [snipUrl, setSnipUrl] = useState<string | null>(null);
   const [pasteNote, setPasteNote] = useState<string | null>(null);
   const [prompt, setPrompt] = useState<TagPrompt | null>(null);
   const [fileDrag, setFileDrag] = useState(false);
@@ -619,11 +634,14 @@ export function PortfolioScreen() {
   useLayoutEffect(() => {
     const node = toolStackRef.current;
     if (!node) return;
+    let lock = false;
     const apply = () => {
+      if (!node || lock) return;
       if (window.matchMedia("(max-width: 899px)").matches || studioOn) {
         node.style.removeProperty("--tool-fit");
         return;
       }
+      lock = true;
       node.style.setProperty("--tool-fit", "1");
       let fit = 1;
       for (const row of node.querySelectorAll<HTMLElement>(":scope > .tool-row")) {
@@ -631,13 +649,17 @@ export function PortfolioScreen() {
         const need = row.scrollWidth;
         if (have > 0 && need > have + 1) fit = Math.min(fit, have / need);
       }
-      node.style.setProperty("--tool-fit", fit < 0.995 ? String(Math.max(0.78, Math.round(fit * 1000) / 1000)) : "1");
+      const next = fit < 0.995 ? String(Math.max(0.78, Math.round(fit * 1000) / 1000)) : "1";
+      node.style.setProperty("--tool-fit", next);
+      requestAnimationFrame(() => {
+        lock = false;
+      });
     };
     apply();
     const observer = new ResizeObserver(apply);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [compact, studioOn, gifMotion, columns, direction, favoritesOnly, phase]);
+  }, [compact, studioOn, columns, direction, favoritesOnly, phase]);
   const folderShown = compact ? phonePane === "folder" : desktopRailOpen(studioOn, canvasFolderOpen, folderOpen);
   const tagShown = compact ? phonePane === "tag" : desktopRailOpen(studioOn, canvasTagOpen, tagOpen);
   const folderW = widthDrag?.kind === "folder" ? widthDrag.width : folderWidth;
@@ -998,6 +1020,78 @@ export function PortfolioScreen() {
     () => shownGallery(galleryInput),
     [items, folders, folderId, hiddenFolderIds, favoritesOnly, activeTagIds, hiddenTagIds, tagMatch, direction],
   );
+
+  useEffect(() => {
+    if (phase !== "ready") return;
+    syncColorIndex(items);
+  }, [phase, items]);
+
+  useEffect(() => {
+    if (colorQuery && !items.some((item) => item.id === colorQuery)) setColorQuery(null);
+    if (colorView && !items.some((item) => item.id === colorView.queryId)) exitColorSearch();
+  }, [items, colorQuery, colorView]);
+  const colorItem = colorQuery ? (items.find((item) => item.id === colorQuery) ?? null) : null;
+  const galleryItems = useMemo(
+    () => (colorView ? galleryFromColorRanks(items, colorView.ranks, colorView.queryId) : visible),
+    [colorView, items, visible],
+  );
+  const colorScores = useMemo(() => {
+    const scores = new Map<string, number>();
+    if (!colorView) return scores;
+    for (const rank of colorView.ranks) scores.set(rank.id, rank.score);
+    return scores;
+  }, [colorView]);
+  const exitColorSearch = () => {
+    const snap = colorViewRef.current?.snap ?? null;
+    setColorView(null);
+    setColorQuery(null);
+    setSelected([]);
+    if (!snap) return;
+    const current = getPortfolioState();
+    const drift = colorSnapDrift(
+      {
+        folderId: current.folderId,
+        direction: current.direction,
+        favoritesOnly: current.favoritesOnly,
+        activeTagIds: current.activeTagIds,
+        hiddenTagIds: current.hiddenTagIds,
+        tagMatch: current.tagMatch,
+        hiddenFolderIds: current.hiddenFolderIds,
+      },
+      snap,
+    );
+    if (drift.length === 0) return;
+    void (async () => {
+      if (drift.includes("folder")) await selectFolder(snap.folderId);
+      if (drift.includes("direction")) await setDirection(snap.direction);
+      if (drift.includes("favorites")) await saveFavoritesOnly(snap.favoritesOnly);
+      if (drift.includes("tagMatch")) await setTagMatch(snap.tagMatch);
+      if (drift.includes("activeTags") || drift.includes("hiddenTags")) {
+        const live = getPortfolioState();
+        for (const id of live.activeTagIds) {
+          if (!snap.activeTagIds.includes(id)) await removeFilterTag(id, "active");
+        }
+        for (const id of snap.activeTagIds) {
+          if (!getPortfolioState().activeTagIds.includes(id)) await placeFilterTag(id, "active");
+        }
+        for (const id of getPortfolioState().hiddenTagIds) {
+          if (!snap.hiddenTagIds.includes(id)) await removeFilterTag(id, "hidden");
+        }
+        for (const id of snap.hiddenTagIds) {
+          if (!getPortfolioState().hiddenTagIds.includes(id)) await placeFilterTag(id, "hidden");
+        }
+      }
+      if (drift.includes("hiddenFolders")) {
+        const hidden = new Set(getPortfolioState().hiddenFolderIds);
+        for (const id of snap.hiddenFolderIds) {
+          if (!hidden.has(id)) await toggleFolderHidden(id);
+        }
+        for (const id of [...getPortfolioState().hiddenFolderIds]) {
+          if (!snap.hiddenFolderIds.includes(id)) await toggleFolderHidden(id);
+        }
+      }
+    })();
+  };
 
   useEffect(() => {
     if (phase !== "ready" || !favoritesOnly || hasFavorite || clearingFavorite.current) return;
@@ -1394,10 +1488,10 @@ export function PortfolioScreen() {
   const fitted = fitColumns(columns, contentPx, 148, GALLERY_GAP_PX);
   const flow = useMemo(
     () => layoutFlow(
-      visible.map((item) => ({ id: item.id, width: item.width, height: item.height, scale: item.scale })),
+      galleryItems.map((item) => ({ id: item.id, width: item.width, height: item.height, scale: item.scale })),
       { contentWidth: contentPx, columns: fitted, gap: GALLERY_GAP_PX, lastRow: "match" },
     ),
-    [visible, contentPx, fitted],
+    [galleryItems, contentPx, fitted],
   );
   const placements = flow.placements;
   placementsRef.current = placements;
@@ -1503,7 +1597,7 @@ export function PortfolioScreen() {
     }, SHUFFLE_FADE_MS);
   };
   beginShuffleRef.current = () => {
-    if (phase !== "ready" || visible.length < 2 || shuffleLock.current) return;
+    if (phase !== "ready" || colorViewRef.current || visible.length < 2 || shuffleLock.current) return;
     const shuffled = shuffleIds(visible.map((item) => item.id));
     const stored = direction === "desc" ? shuffled.slice().reverse() : shuffled;
     playListSwapRef.current(shuffled, () => {
@@ -1558,9 +1652,11 @@ export function PortfolioScreen() {
   const showOrigin = folderId === ALL_FOLDERS || currentFolder?.isParent === true;
   const readingIds = placements.length
     ? [...placements].sort((a, b) => a.y - b.y || a.x - b.x).map((box) => box.id)
-    : visible.map((item) => item.id);
+    : galleryItems.map((item) => item.id);
+  const listedById = new Map(galleryItems.map((item) => [item.id, item]));
   const openItem = openId
-    ? (visible.find((item) => item.id === openId) ??
+    ? (listedById.get(openId) ??
+      visible.find((item) => item.id === openId) ??
       scopedItems.find((item) => item.id === openId && favoritesOnly && !item.favorite && passesTagFilter(item.tagIds, activeTagIds, hiddenTagIds, tagMatch)) ??
       null)
     : null;
@@ -1871,7 +1967,7 @@ export function PortfolioScreen() {
   };
 
   const toggleCanvasMode = () => {
-    resetStudioChrome();
+    resetStudioChrome(CANVAS_GALLERY_SHARE);
     if (pixelMode || spriteMode) {
       setPixelMode(false);
       setSpriteMode(false);
@@ -1882,7 +1978,7 @@ export function PortfolioScreen() {
   };
 
   const togglePixelMode = () => {
-    resetStudioChrome(STUDIO_GALLERY_SHARE);
+    resetStudioChrome(PIXEL_GALLERY_SHARE);
     if ((canvasMode || spriteMode) && !pixelMode) {
       setCanvasMode(false);
       setSpriteMode(false);
@@ -2097,6 +2193,11 @@ export function PortfolioScreen() {
         return;
       }
       showFolder(null);
+      if (colorViewRef.current) {
+        dropRef.current = { folder: null, index: null };
+        showMarks([]);
+        return;
+      }
       const flowNode = flowRef.current;
       if (!flowNode) return;
       const rect = flowNode.getBoundingClientRect();
@@ -2282,6 +2383,10 @@ export function PortfolioScreen() {
         return;
       }
       if (index !== null) {
+        if (colorViewRef.current) {
+          settle("spring");
+          return;
+        }
         const order = orderFromInsertion(placementsRef.current, group, id, index, directionRef.current === "desc");
         if (!order) {
           settle("spring");
@@ -2355,32 +2460,23 @@ export function PortfolioScreen() {
     dragCleanup.current = abort;
   };
 
-  const onGalleryPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (compact || viewerLocked() || event.button !== 0) return;
-    const target = event.target as Element | null;
-    if (target?.closest(".shot-card, button, a, input, textarea, select, label, .library-head, .canvas-pane, .canvas-split-handle, .gallery-viewer-host")) return;
+  const beginMarquee = (clientX: number, clientY: number) => {
     const flowNode = flowRef.current;
     const scroller = scrollRef.current;
     if (!flowNode || !scroller) return;
-    if (target === scroller) {
-      const bounds = scroller.getBoundingClientRect();
-      const barX = scroller.offsetWidth - scroller.clientWidth;
-      const barY = scroller.offsetHeight - scroller.clientHeight;
-      if ((barX > 0 && event.clientX >= bounds.right - barX) || (barY > 0 && event.clientY >= bounds.bottom - barY)) return;
-    }
-    const point = (clientX: number, clientY: number) => {
+    const point = (x: number, y: number) => {
       const rect = flowNode.getBoundingClientRect();
-      return { x: clientX - rect.left, y: clientY - rect.top };
+      return { x: x - rect.left, y: y - rect.top };
     };
-    const origin = point(event.clientX, event.clientY);
+    const origin = point(clientX, clientY);
     const drag = {
       x0: origin.x,
       y0: origin.y,
       x1: origin.x,
       y1: origin.y,
       base: selectedRef.current,
-      clientX: event.clientX,
-      clientY: event.clientY,
+      clientX,
+      clientY,
     };
     let moved = false;
     const paint = () => {
@@ -2393,9 +2489,10 @@ export function PortfolioScreen() {
       const next = [...drag.base];
       for (const id of hits) if (!next.includes(id)) next.push(id);
       setSelected(next);
+      const flowRect = flowNode.getBoundingClientRect();
       setMarquee({
-        x: Math.min(drag.x0, drag.x1),
-        y: Math.min(drag.y0, drag.y1),
+        x: flowRect.left + Math.min(drag.x0, drag.x1),
+        y: flowRect.top + Math.min(drag.y0, drag.y1),
         w: Math.abs(drag.x1 - drag.x0),
         h: Math.abs(drag.y1 - drag.y0),
       });
@@ -2438,6 +2535,38 @@ export function PortfolioScreen() {
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
     window.addEventListener("pointercancel", end);
+  };
+
+  const onGalleryPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (compact || viewerLocked() || event.button !== 0) return;
+    const target = event.target as Element | null;
+    if (target?.closest(".shot-card, button, a, input, textarea, select, label, .library-head, .canvas-pane, .canvas-split-handle, .gallery-viewer-host")) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const bounds = scroller.getBoundingClientRect();
+    if (
+      pointerOnScrollbar(event.clientX, event.clientY, {
+        left: bounds.left,
+        top: bounds.top,
+        clientWidth: scroller.clientWidth,
+        clientHeight: scroller.clientHeight,
+      })
+    ) {
+      return;
+    }
+    beginMarquee(event.clientX, event.clientY);
+  };
+
+  const onLeftGutterPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (compact || studioOn || viewerLocked() || event.button !== 0) return;
+    const target = event.target as Element | null;
+    const main = event.currentTarget.querySelector(":scope > .library-main");
+    if (!(main instanceof HTMLElement)) return;
+    if (target && main.contains(target)) return;
+    if (target?.closest(".folder-rail, .tag-rail, .folder-split, .tag-split, .phone-scrim, button, a, input, textarea, select, label")) return;
+    const bounds = main.getBoundingClientRect();
+    if (!pointerInLeftGutter(event.clientX, event.clientY, { left: bounds.left, top: bounds.top, bottom: bounds.bottom })) return;
+    beginMarquee(event.clientX, event.clientY);
   };
 
   const cancelPaste = () => {
@@ -2519,28 +2648,12 @@ export function PortfolioScreen() {
     }
   };
 
-  const capture = async () => {
-    if (compact || viewerLocked()) return;
-    try {
-      const blob = await captureScreenFrame();
-      setSnipUrl((current) => {
-        if (current) URL.revokeObjectURL(current);
-        return URL.createObjectURL(blob);
-      });
-    } catch (error) {
-      notify(captureErrorMessage(error));
-    }
-  };
-
-  const closeSnip = () => {
-    setSnipUrl((current) => {
-      if (current) URL.revokeObjectURL(current);
-      return null;
-    });
-  };
-
   const confirmPrompt = () => {
     if (!prompt) return;
+    if (prompt.kind !== "image" && colorViewRef.current) {
+      setPrompt(null);
+      return;
+    }
     if (prompt.kind === "image") {
       const ids = selected.includes(prompt.imageId) && selected.length > 1 ? selected : [prompt.imageId];
       void unassignTagFromImages(ids, prompt.id);
@@ -2787,7 +2900,7 @@ export function PortfolioScreen() {
     }
     const file = backups[0];
     if (!file || !backupRef.current) {
-      notify("復元画面を開けませんでした。「バックアップから復元」から同じファイルを選んでください。データは変更していません。");
+      notify("復元画面を開けませんでした。「復元」から同じファイルを選んでください。データは変更していません。");
       return;
     }
     backupRef.current.inspectFile(file);
@@ -2835,43 +2948,58 @@ export function PortfolioScreen() {
 
   if (phase === "unavailable") {
     return (
-      <div className="library-shell">
-        <div className="library-main">
-          <div className="error-well grid place-items-center px-6 text-center">
-            <div className="grid max-w-md gap-3">
-              {compact ? null : tabButtons}
-              <p className="text-lg">保存機能を使えません</p>
-              <p className="text-sm text-ink-muted">{bootError}</p>
-              <Button onClick={() => void retryBootstrap()}>もう一度開く</Button>
+      <>
+        <div className="library-shell">
+          <div className="library-main">
+            <div className="error-well grid place-items-center px-6 text-center">
+              <div className="grid max-w-md gap-3">
+                {compact ? null : tabButtons}
+                <p className="text-lg">保存機能を使えません</p>
+                <p className="text-sm text-ink-muted">{bootError}</p>
+                <Button onClick={() => void retryBootstrap()}>もう一度開く</Button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
+        <DropboxDownloadDock />
+      </>
     );
   }
 
   const dockTags = pixelOn || spriteOn;
+  const tagsFrozen = colorView !== null;
   const tagBoard = (
-    <div className={dockTags ? "tag-board is-gallery" : "tag-board"}>
+    <div className={[dockTags ? "tag-board is-gallery" : "tag-board is-inline", tagsFrozen ? "is-frozen" : ""].filter(Boolean).join(" ")} inert={tagsFrozen || undefined} aria-disabled={tagsFrozen || undefined}>
       <TagFilterPane
         side="active"
         title="選択タグ"
         ids={activeTagIds}
         tagById={tagById}
         viewer={compact}
+        frozen={tagsFrozen}
         match={tagMatch}
-        onMatch={(next) => swapFilters({ tagMatch: next }, () => setTagMatch(next))}
-        onPlace={(id) =>
+        onMatch={(next) => {
+          if (tagsFrozen) return;
+          swapFilters({ tagMatch: next }, () => setTagMatch(next));
+        }}
+        onPlace={(id) => {
+          if (tagsFrozen) return;
           swapFilters(
             {
               activeTagIds: activeTagIds.includes(id) ? activeTagIds : [...activeTagIds, id],
               hiddenTagIds: hiddenTagIds.filter((entry) => entry !== id),
             },
             () => placeFilterTag(id, "active"),
-          )
-        }
-        onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "active", ...popAt(rect) })}
-        onClear={(rect) => setPrompt({ kind: "clear", side: "active", ...popAt(rect) })}
+          );
+        }}
+        onPrompt={(id, rect) => {
+          if (tagsFrozen) return;
+          setPrompt({ kind: "filter", id, side: "active", ...popAt(rect) });
+        }}
+        onClear={(rect) => {
+          if (tagsFrozen) return;
+          setPrompt({ kind: "clear", side: "active", ...popAt(rect) });
+        }}
       />
       <TagFilterPane
         side="hidden"
@@ -2879,17 +3007,25 @@ export function PortfolioScreen() {
         ids={hiddenTagIds}
         tagById={tagById}
         viewer={compact}
-        onPlace={(id) =>
+        frozen={tagsFrozen}
+        onPlace={(id) => {
+          if (tagsFrozen) return;
           swapFilters(
             {
               hiddenTagIds: hiddenTagIds.includes(id) ? hiddenTagIds : [...hiddenTagIds, id],
               activeTagIds: activeTagIds.filter((entry) => entry !== id),
             },
             () => placeFilterTag(id, "hidden"),
-          )
-        }
-        onPrompt={(id, rect) => setPrompt({ kind: "filter", id, side: "hidden", ...popAt(rect) })}
-        onClear={(rect) => setPrompt({ kind: "clear", side: "hidden", ...popAt(rect) })}
+          );
+        }}
+        onPrompt={(id, rect) => {
+          if (tagsFrozen) return;
+          setPrompt({ kind: "filter", id, side: "hidden", ...popAt(rect) });
+        }}
+        onClear={(rect) => {
+          if (tagsFrozen) return;
+          setPrompt({ kind: "clear", side: "hidden", ...popAt(rect) });
+        }}
       />
     </div>
   );
@@ -2900,6 +3036,7 @@ export function PortfolioScreen() {
       style={{
         ["--folder-width" as string]: `${folderW}px`,
         ["--tag-width" as string]: `${tagW}px`,
+        ["--gallery-gutter" as string]: `${GALLERY_GUTTER_PX}px`,
         ...(!compact && !folderShown ? { ["--folder-lane" as string]: "var(--rail-collapsed)" } : {}),
         ...(!compact && !tagShown ? { ["--tag-lane" as string]: "var(--rail-collapsed)" } : {}),
       }}
@@ -2919,18 +3056,41 @@ export function PortfolioScreen() {
                 scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
               }}
             >
+              {compact ? null : tabButtons}
+              {pixelOn ? null : (
+              <Button
+                variant="quiet"
+                className="aux-btn"
+                disabled={phase !== "ready" || colorView !== null || visible.length < 2}
+                onClick={() => beginShuffleRef.current()}
+              >
+                <Shuffle className="size-4" aria-hidden="true" />
+                シャッフル
+              </Button>
+              )}
+              <Button
+                variant="quiet"
+                className="aux-btn"
+                disabled={phase !== "ready" || colorView !== null || visible.length < 2}
+                onClick={() => {
+                  const sorted = addedDateOrder(visible);
+                  const stored = direction === "desc" ? sorted.slice().reverse() : sorted;
+                  playListSwapRef.current(sorted, () => {
+                    setVisibleOrder(stored, compact);
+                    void commitImageOrder(compact);
+                  }, compact);
+                }}
+              >
+                日付順ソート
+              </Button>
               {compact ? null : (
-                <div className="tool-cluster">
-                  <span className="tool-label">タブ</span>
-                  {tabButtons}
-                  <div className="seg" role="group" aria-label="並び順">
-                    <button type="button" className={direction === "asc" ? "is-on" : undefined} aria-pressed={direction === "asc"} disabled={phase !== "ready"} onClick={() => swapFilters({ direction: "asc" }, () => setDirection("asc"))}>
-                      昇順
-                    </button>
-                    <button type="button" className={direction === "desc" ? "is-on" : undefined} aria-pressed={direction === "desc"} disabled={phase !== "ready"} onClick={() => swapFilters({ direction: "desc" }, () => setDirection("desc"))}>
-                      降順
-                    </button>
-                  </div>
+                <div className="seg" role="group" aria-label="並び順">
+                  <button type="button" className={direction === "asc" ? "is-on" : undefined} aria-pressed={direction === "asc"} disabled={phase !== "ready" || colorView !== null} onClick={() => swapFilters({ direction: "asc" }, () => setDirection("asc"))}>
+                    昇順
+                  </button>
+                  <button type="button" className={direction === "desc" ? "is-on" : undefined} aria-pressed={direction === "desc"} disabled={phase !== "ready" || colorView !== null} onClick={() => swapFilters({ direction: "desc" }, () => setDirection("desc"))}>
+                    降順
+                  </button>
                 </div>
               )}
               {compact ? null : (
@@ -2943,28 +3103,61 @@ export function PortfolioScreen() {
                   </button>
                 </div>
               )}
-              <Button variant="quiet" aria-pressed={favoritesOnly} disabled={!hasFavorite} onClick={() => swapFilters({ favoritesOnly: !favoritesOnly }, () => saveFavoritesOnly(!favoritesOnly))}>
-                <Heart className="size-4" aria-hidden="true" fill={favoritesOnly ? "currentColor" : "none"} />
-                お気に入りのみ
-              </Button>
-              <div className="tool-cluster import-cluster phone-shelved">
-                <Button className="import-btn" disabled={phase !== "ready"} onClick={() => void paste()}>
-                  <ClipboardPaste className="size-4" aria-hidden="true" />
-                  クリップボードから貼りつけ
-                </Button>
-                <Button className="import-btn" disabled={phase !== "ready"} onClick={() => void capture()}>
-                  <Crop className="size-4" aria-hidden="true" />
-                  画面から取り込む
-                </Button>
-                <Button className="import-btn" disabled={phase !== "ready"} onClick={() => fileRef.current?.click()}>
-                  <ImagePlus className="size-4" aria-hidden="true" />
-                  画像を取り込む
-                </Button>
+              <div className={`plate-split is-${galleryPlate}`}>
+                <span className="plate-split-label">透過背景</span>
+                <select
+                  className="plate-split-menu"
+                  aria-label="透過背景"
+                  value={galleryPlate}
+                  disabled={phase !== "ready"}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    if (next === "clear" || next === "white" || next === "black" || next === "green") void saveGalleryPlate(next);
+                  }}
+                >
+                  <option value="clear">透明</option>
+                  <option value="white">白</option>
+                  <option value="black">黒</option>
+                  <option value="green">緑</option>
+                </select>
               </div>
-              <Button variant="quiet" className="phone-shelved" disabled={phase !== "ready" || visible.length === 0} onClick={() => setPdfOpen(true)}>
-                <FileDown className="size-4" aria-hidden="true" />
-                現在の表示をPDF化
+              <Button variant="quiet" className={favoritesOnly ? "aux-btn fav-only is-on" : "aux-btn fav-only"} aria-label="お気に入りのみ" aria-pressed={favoritesOnly} disabled={!hasFavorite} onClick={() => swapFilters({ favoritesOnly: !favoritesOnly }, () => saveFavoritesOnly(!favoritesOnly))}>
+                <Heart className="size-4" aria-hidden="true" fill={favoritesOnly ? "currentColor" : "none"} />のみ
               </Button>
+              <span ref={slideshowAnchorRef} className="slideshow-anchor" hidden={pixelOn}>
+              <Button
+                variant="quiet"
+                className="aux-btn"
+                disabled={phase !== "ready"}
+                onClick={() => {
+                  if (slideshowCandidates(galleryItems).length === 0) {
+                    notify("表示中の画像がないため、スライドショーを開始できません。");
+                    return;
+                  }
+                  setSlideshowOpen(true);
+                }}
+              >
+                <Play className="size-4" aria-hidden="true" />
+                スライドショー
+              </Button>
+              </span>
+              <div className="mode-switch phone-shelved" role="group" aria-label="モード">
+                <HoverTip text="画像を自由に配置しペンツールで編集できる">
+                  <button type="button" className={canvasOn ? "is-on" : undefined} aria-pressed={canvasOn} disabled={phase !== "ready"} onClick={toggleCanvasMode}>
+                    キャンバス
+                  </button>
+                </HoverTip>
+                <HoverTip text="画像を取り込みドット絵を編集できる">
+                  <button type="button" className={pixelOn ? "is-on" : undefined} aria-pressed={pixelOn} disabled={phase !== "ready"} onClick={togglePixelMode}>
+                    ピクセル
+                  </button>
+                </HoverTip>
+                <HoverTip text="画像を並べてアニメを作れる">
+                  <button type="button" className={spriteOn ? "is-on" : undefined} aria-pressed={spriteOn} disabled={phase !== "ready"} onClick={toggleSpriteMode}>
+                    スプライト
+                  </button>
+                </HoverTip>
+              </div>
             </div>
             <div className="tool-row tool-row-sub">
               {compact ? (
@@ -2994,121 +3187,26 @@ export function PortfolioScreen() {
                 ) : null}
               </span>
               ) : null}
-              {compact ? null : (
-                <button type="button" className={cssFx ? "aux-btn css-fx-switch is-on" : "aux-btn css-fx-switch"} role="switch" aria-checked={cssFx} onClick={() => void saveCssFx(!cssFx)}>
-                  CSS演出
-                </button>
-              )}
               <BackupActions ref={backupRef} disabled={phase !== "ready"} viewer={compact} tab={activeLibraryTab()} />
-              <div className={`plate-split is-${galleryPlate}`}>
-                <span className="plate-split-label">透過背景</span>
-                <select
-                  className="plate-split-menu"
-                  aria-label="透過背景"
-                  value={galleryPlate}
-                  disabled={phase !== "ready"}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    if (next === "clear" || next === "white" || next === "black" || next === "green") void saveGalleryPlate(next);
-                  }}
-                >
-                  <option value="clear">透明</option>
-                  <option value="white">白</option>
-                  <option value="black">黒</option>
-                  <option value="green">緑</option>
-                </select>
-              </div>
-              {pixelOn ? null : (
-              <Button
-                variant="quiet"
-                className="aux-btn phone-shelved"
-                data-spot-trigger=""
-                disabled={phase !== "ready" || resetting}
-                onClick={(event) => setResetAsk(event.currentTarget.getBoundingClientRect())}
-              >
-                現在のタブを初期化
-              </Button>
-              )}
-              {resetAsk ? (
-                <SpotConfirm
-                  anchor={resetAsk}
-                  side="below"
-                  title="現在のタブを初期化"
-                  body={`現在選択中のタブ（タブ${activeLibraryTab()}）のライブラリデータをすべて削除し、初期状態に戻します。この操作は元に戻せません。実行しますか？`}
-                  confirmLabel="初期化"
-                  busy={resetting}
-                  onCancel={() => {
-                    if (!resetting) setResetAsk(null);
-                  }}
-                  onConfirm={() => {
-                    if (resetting) return;
-                    setResetting(true);
-                    setSelected([]);
-                    setOpenId(null);
-                    setPrompt(null);
-                    setPdfOpen(false);
-                    setSlideshowOpen(false);
-                    void resetCurrentLibrary().finally(() => {
-                      setResetting(false);
-                      setResetAsk(null);
-                    });
-                  }}
-                />
+              {SHOW_SHAPE_VERIFY ? (
+                <button type="button" className="aux-btn" disabled={phase !== "ready"} onClick={() => setShapeVerifyOpen(true)}>
+                  類似検索の検証
+                </button>
               ) : null}
-              <Button variant="quiet" className="aux-btn" onClick={() => setStorageOpen(true)}>
+              <Button className="import-btn phone-shelved" disabled={phase !== "ready"} onClick={() => void paste()}>
+                <ClipboardPaste className="size-4" aria-hidden="true" />
+                クリップボードから貼りつけ
+              </Button>
+              <Button className="import-btn phone-shelved" disabled={phase !== "ready"} onClick={() => fileRef.current?.click()}>
+                <ImagePlus className="size-4" aria-hidden="true" />
+                画像を取り込む
+              </Button>
+              <Button variant="quiet" className="phone-shelved" disabled={phase !== "ready" || galleryItems.length === 0} onClick={() => setPdfOpen(true)}>
+                <FileDown className="size-4" aria-hidden="true" />
+                表示状態をPDF化
+              </Button>
+              <Button variant="quiet" className="aux-btn detail-entry" onClick={() => setStorageOpen(true)}>
                 詳細
-              </Button>
-              <span ref={slideshowAnchorRef} className="slideshow-anchor" hidden={pixelOn}>
-              <Button
-                variant="quiet"
-                className="aux-btn"
-                disabled={phase !== "ready"}
-                onClick={() => {
-                  if (slideshowCandidates(visible).length === 0) {
-                    notify("表示中の画像がないため、スライドショーを開始できません。");
-                    return;
-                  }
-                  setSlideshowOpen(true);
-                }}
-              >
-                <Play className="size-4" aria-hidden="true" />
-                スライドショー
-              </Button>
-              </span>
-              {pixelOn ? null : (
-              <Button
-                variant="quiet"
-                className="aux-btn"
-                disabled={phase !== "ready" || visible.length < 2}
-                onClick={() => beginShuffleRef.current()}
-              >
-                <Shuffle className="size-4" aria-hidden="true" />
-                シャッフル
-              </Button>
-              )}
-              <Button
-                variant="quiet"
-                className="aux-btn"
-                disabled={phase !== "ready" || visible.length < 2}
-                onClick={() => {
-                  const sorted = addedDateOrder(visible);
-                  const stored = direction === "desc" ? sorted.slice().reverse() : sorted;
-                  playListSwapRef.current(sorted, () => {
-                    setVisibleOrder(stored, compact);
-                    void commitImageOrder(compact);
-                  }, compact);
-                }}
-              >
-                日付順でソート
-              </Button>
-              <Button
-                variant="quiet"
-                className="aux-btn"
-                disabled={phase !== "ready"}
-                aria-pressed={gifMotion}
-                onClick={() => setGifMotion((current) => !current)}
-              >
-                {gifMotion ? "サムネイルgif▶️" : "サムネイルgif⏸️"}
               </Button>
               <Button variant="quiet" className="tool-shelved" onClick={() => setSyncOpen(true)}>
                 同期
@@ -3124,6 +3222,7 @@ export function PortfolioScreen() {
                 ) : null}
                 {pixelOn ? (
                   <span className="pixel-folder-add">
+                    <HoverTip text="現在表示中の一覧に画像として保存する">
                     <Button
                       variant="quiet"
                       className="aux-btn"
@@ -3132,6 +3231,7 @@ export function PortfolioScreen() {
                     >
                       フォルダに追加
                     </Button>
+                    </HoverTip>
                     <select
                       className="pixel-export-scale"
                       aria-label="拡大倍率"
@@ -3151,9 +3251,11 @@ export function PortfolioScreen() {
                   </span>
                 ) : null}
                 {pixelOn ? (
+                  <HoverTip text="外部フォルダ等に保存する">
                   <Button variant="quiet" className="aux-btn" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-save"))}>
                     保存
                   </Button>
+                  </HoverTip>
                 ) : null}
                 {canvasOn ? (
                   <Button variant="quiet" className="aux-btn" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-canvas-copy"))}>
@@ -3161,31 +3263,27 @@ export function PortfolioScreen() {
                   </Button>
                 ) : null}
                 {pixelOn ? (
+                  <HoverTip text="ドット絵をクリップボードにコピーする">
                   <Button variant="quiet" className="aux-btn" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-copy"))}>
                     コピー
                   </Button>
+                  </HoverTip>
                 ) : null}
                 {pixelOn ? (
                   <div className="project-split" role="group" aria-label="プロジェクト">
+                    <span className="project-split-label">プロジェクト</span>
+                    <HoverTip text="現在のキャンバスをレイヤー情報を維持したまま保存する">
                     <button type="button" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-save"))}>
-                      プロジェクト保存
+                      保存
                     </button>
+                    </HoverTip>
+                    <HoverTip text="保存したプロジェクトを新規キャンバスで追加する">
                     <button type="button" disabled={phase !== "ready"} onClick={() => window.dispatchEvent(new CustomEvent("komacho-pixel-project-open"))}>
-                      プロジェクト読み込み
+                      復元
                     </button>
+                    </HoverTip>
                   </div>
                 ) : null}
-                <div className="mode-switch" role="group" aria-label="モード">
-                  <button type="button" className={canvasOn ? "is-on" : undefined} aria-pressed={canvasOn} disabled={phase !== "ready"} onClick={toggleCanvasMode}>
-                    キャンバス
-                  </button>
-                  <button type="button" className={pixelOn ? "is-on" : undefined} aria-pressed={pixelOn} disabled={phase !== "ready"} onClick={togglePixelMode}>
-                    ピクセル
-                  </button>
-                  <button type="button" className={spriteOn ? "is-on" : undefined} aria-pressed={spriteOn} disabled={phase !== "ready"} onClick={toggleSpriteMode}>
-                    スプライト
-                  </button>
-                </div>
                 {canvasOn ? (
                   <Button
                     variant="quiet"
@@ -3210,7 +3308,7 @@ export function PortfolioScreen() {
           ) : null}
           {dockTags ? null : tagBoard}
         </header>
-      <div className="library-stage">
+      <div className="library-stage" onPointerDown={onLeftGutterPointerDown}>
       {compact && (phonePane || edgeSlide) ? (
         <button
           type="button"
@@ -3262,23 +3360,31 @@ export function PortfolioScreen() {
       {folderShown && !compact ? (
         <div className="folder-split" role="separator" aria-orientation="vertical" aria-label="フォルダ欄の幅" onPointerDown={(event) => beginWidth("folder", event)} />
       ) : null}
-      <div className={studioOn ? "library-main is-canvas" : "library-main"} ref={studioOn ? undefined : scrollRef} onPointerDown={onGalleryPointerDown}>
+      <div className={["library-main", studioOn ? "is-canvas" : "", !studioOn && colorView ? "is-color-search" : ""].filter(Boolean).join(" ")} ref={!studioOn && !colorView ? scrollRef : undefined} onPointerDown={onGalleryPointerDown}>
         <div className={studioOn ? (markerStudio ? "canvas-split is-marker-studio" : "canvas-split") : "gallery-only"} ref={splitRef} style={splitStyle}>
           <div className="gallery-frame">
           {dockTags ? tagBoard : null}
-          <div className="canvas-gallery" ref={studioOn ? scrollRef : undefined}>
+          {colorView ? (
+            <div className="color-match-bar">
+              <span>{`類似画像検索中　基準：${items.find((item) => item.id === colorView.queryId)?.name ?? "画像"}`}</span>
+              <button type="button" onClick={exitColorSearch}>
+                検索を終了
+              </button>
+            </div>
+          ) : null}
+          <div className="canvas-gallery" ref={studioOn || colorView ? scrollRef : undefined}>
         <main className="gallery-pad">
-          <p className="mb-2 text-sm text-ink-muted">{phase === "ready" ? statusLabel(visible.length, importing) : "ライブラリを開いています"}</p>
+          <p className="mb-2 text-sm text-ink-muted">{phase === "ready" ? (colorView ? `類似画像 ${Math.max(0, galleryItems.length - (galleryItems.some((item) => item.id === colorView.queryId) ? 1 : 0))}件` : statusLabel(visible.length, importing)) : "ライブラリを開いています"}</p>
           {phase !== "ready" ? (
             <div className="empty-well grid place-items-center text-ink-muted">ライブラリを開いています</div>
           ) : (
             <div
               ref={flowRef}
               className="gallery-flow"
-              style={visible.length === 0 ? undefined : { height: flow.height }}
+              style={galleryItems.length === 0 ? undefined : { height: flow.height }}
             >
-              {visible.length === 0 ? <div className="empty-well grid place-items-center text-ink-muted">{emptyCopy()}</div> : null}
-              {visible.map((item) => (
+              {galleryItems.length === 0 ? <div className="empty-well grid place-items-center text-ink-muted">{colorView ? "似ている画像はまだありません。" : emptyCopy()}</div> : null}
+              {galleryItems.map((item) => (
                 <ImageCard
                   key={item.id}
                   item={item}
@@ -3297,6 +3403,17 @@ export function PortfolioScreen() {
                   selected={selected.includes(item.id)}
                   bulk={selected.length > 1}
                   onToggleSelect={(id) => setSelected((current) => (current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id]))}
+                  onCopySelection={() => {
+                    const picked = new Set(selected);
+                    const chosen = galleryItems.filter((entry) => picked.has(entry.id) && entry.mime.startsWith("image/"));
+                    const seen = new Set(chosen.map((entry) => entry.id));
+                    for (const id of selected) {
+                      if (seen.has(id)) continue;
+                      const entry = items.find((image) => image.id === id);
+                      if (entry && entry.mime.startsWith("image/")) chosen.push(entry);
+                    }
+                    void copyPdfLayoutSheet(chosen, columns);
+                  }}
                   onFavorite={(id) => {
                     if (selected.includes(id) && selected.length > 1) void favoriteImages(selected);
                     else void toggleFavorite(id);
@@ -3305,6 +3422,9 @@ export function PortfolioScreen() {
                     if (selected.includes(id) && selected.length > 1) void removeImages(selected);
                     else void removeImage(id);
                   }}
+                  onSimilar={setColorQuery}
+                  likeness={colorView && item.id !== colorView.queryId ? (colorScores.get(item.id) ?? null) : null}
+                  reference={colorView?.queryId === item.id}
                   onMemo={(id, memo) => void setImageMemo(id, memo)}
                   onAssignTag={(imageId, tagId) => {
                     const ids = selected.includes(imageId) && selected.length > 1 ? selected : [imageId];
@@ -3316,13 +3436,37 @@ export function PortfolioScreen() {
                   plate={galleryPlate}
                 />
               ))}
-              {marquee && marquee.w + marquee.h > 0 ? (
-                <div className="select-rect" style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />
-              ) : null}
             </div>
           )}
         </main>
           </div>
+          <ShapeVerifyPanel open={shapeVerifyOpen} items={items} onClose={() => setShapeVerifyOpen(false)} />
+          {colorItem ? (
+            <ColorMatchPanel
+              query={colorItem}
+              pool={visible}
+              tags={listedTags}
+              onClose={() => setColorQuery(null)}
+              onApply={(ranks) => {
+                const state = getPortfolioState();
+                setColorView({
+                  queryId: colorItem.id,
+                  ranks,
+                  snap: {
+                    folderId: state.folderId,
+                    direction: state.direction,
+                    favoritesOnly: state.favoritesOnly,
+                    activeTagIds: [...state.activeTagIds],
+                    hiddenTagIds: [...state.hiddenTagIds],
+                    tagMatch: state.tagMatch,
+                    hiddenFolderIds: [...state.hiddenFolderIds],
+                  },
+                });
+                setColorQuery(null);
+                setSelected([]);
+              }}
+            />
+          ) : null}
           <div ref={setViewerHost} className="gallery-viewer-host" />
           </div>
           {studioOn ? (
@@ -3354,8 +3498,13 @@ export function PortfolioScreen() {
         open={tagShown}
         slide={compact ? edgeSlide?.tag ?? null : null}
         width={tagW}
-        onToggle={toggleTag}
+        frozen={tagsFrozen}
+        onToggle={() => {
+          if (tagsFrozen) return;
+          toggleTag();
+        }}
         onSelect={(id) => {
+          if (tagsFrozen) return;
           const turningOff = activeTagIds.includes(id);
           swapFilters(
             {
@@ -3366,6 +3515,7 @@ export function PortfolioScreen() {
           );
         }}
         onHide={(id) => {
+          if (tagsFrozen) return;
           const turningOff = hiddenTagIds.includes(id);
           swapFilters(
             {
@@ -3375,16 +3525,40 @@ export function PortfolioScreen() {
             () => hideTag(id),
           );
         }}
-        onCreate={(name) => void createTag(name)}
-        onCreateFolder={(name) => void createTagFolder(name)}
-        onToggleFolder={(id) => void toggleTagFolder(id)}
-        onPlaceTag={(tagId, folderId, beforeId) => void placeTag(tagId, folderId, beforeId)}
-        onDeleteFolder={(id) => void deleteTagFolder(id)}
-        onRename={renameTag}
-        onDelete={(id) => void removeTag(id)}
+        onCreate={(name) => {
+          if (tagsFrozen) return;
+          void createTag(name);
+        }}
+        onCreateFolder={(name) => {
+          if (tagsFrozen) return;
+          void createTagFolder(name);
+        }}
+        onToggleFolder={(id) => {
+          if (tagsFrozen) return;
+          void toggleTagFolder(id);
+        }}
+        onPlaceTag={(tagId, folderId, beforeId) => {
+          if (tagsFrozen) return;
+          void placeTag(tagId, folderId, beforeId);
+        }}
+        onDeleteFolder={(id) => {
+          if (tagsFrozen) return;
+          void deleteTagFolder(id);
+        }}
+        onRename={async (id, name) => {
+          if (tagsFrozen) return false;
+          return renameTag(id, name);
+        }}
+        onDelete={(id) => {
+          if (tagsFrozen) return;
+          void removeTag(id);
+        }}
         viewer={compact}
         locked={false}
       />
+      {marquee && marquee.w + marquee.h > 0 ? (
+        <div className="select-rect" style={{ position: "fixed", left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }} />
+      ) : null}
       </div>
       <input
         ref={fileRef}
@@ -3457,9 +3631,10 @@ export function PortfolioScreen() {
         item={openItem}
         index={openIndex}
         total={Math.max(readingIds.length, openItem ? 1 : 0)}
-        prev={openItem && openIndex >= 0 && readingIds.length > 1 ? (visible.find((entry) => entry.id === readingIds[(openIndex - 1 + readingIds.length) % readingIds.length]) ?? null) : null}
-        next={openItem && openIndex >= 0 && readingIds.length > 1 ? (visible.find((entry) => entry.id === readingIds[(openIndex + 1) % readingIds.length]) ?? null) : null}
+        prev={openItem && openIndex >= 0 && readingIds.length > 1 ? (listedById.get(readingIds[(openIndex - 1 + readingIds.length) % readingIds.length]) ?? null) : null}
+        next={openItem && openIndex >= 0 && readingIds.length > 1 ? (listedById.get(readingIds[(openIndex + 1) % readingIds.length]) ?? null) : null}
         onClose={() => setOpenId(null)}
+        onSimilar={setColorQuery}
         onToggleFavorite={(id) => void toggleFavorite(id, { fromLightbox: true })}
         tags={openItem ? listedTags.filter((tag) => openItem.tagIds.includes(tag.id)) : []}
         launchInk={inkLaunch}
@@ -3477,9 +3652,44 @@ export function PortfolioScreen() {
           if (next) setOpenId(next);
         }}
       />
-      <PdfPreview open={pdfOpen} items={visible} columns={columns} onOpenChange={setPdfOpen} />
-      <Slideshow open={slideshowOpen} items={visible} onOpenChange={setSlideshowOpen} dock={studioOn} container={studioOn ? viewerHost : null} anchor={slideshowAnchorRef.current} onPlay={studioOn ? () => setOpenId(null) : undefined} />
-      <StorageDialog open={storageOpen} onOpenChange={setStorageOpen} />
+      <PdfPreview open={pdfOpen} items={galleryItems} columns={columns} onOpenChange={setPdfOpen} note={colorView ? "いま一覧の先頭にある基準画像と、その後の類似画像を出力します。" : undefined} />
+      <Slideshow open={slideshowOpen} items={galleryItems} onOpenChange={setSlideshowOpen} dock={studioOn} container={studioOn ? viewerHost : null} anchor={slideshowAnchorRef.current} onPlay={studioOn ? () => setOpenId(null) : undefined} />
+      <StorageDialog
+        open={storageOpen}
+        onOpenChange={setStorageOpen}
+        cssFx={cssFx}
+        onToggleCssFx={() => void saveCssFx(!cssFx)}
+        gifMotion={gifMotion}
+        onToggleGifMotion={() => setGifMotion((current) => !current)}
+        resetDisabled={phase !== "ready" || resetting}
+        onAskReset={(rect) => setResetAsk(rect)}
+      />
+      {resetAsk ? (
+        <SpotConfirm
+          anchor={resetAsk}
+          side="below"
+          title="現在のタブを初期化"
+          body={`現在選択中のタブ（タブ${activeLibraryTab()}）のライブラリデータをすべて削除し、初期状態に戻します。この操作は元に戻せません。実行しますか？`}
+          confirmLabel="初期化"
+          busy={resetting}
+          onCancel={() => {
+            if (!resetting) setResetAsk(null);
+          }}
+          onConfirm={() => {
+            if (resetting) return;
+            setResetting(true);
+            setSelected([]);
+            setOpenId(null);
+            setPrompt(null);
+            setPdfOpen(false);
+            setSlideshowOpen(false);
+            void resetCurrentLibrary().finally(() => {
+              setResetting(false);
+              setResetAsk(null);
+            });
+          }}
+        />
+      ) : null}
       <LanSyncDialog open={syncOpen} onOpenChange={setSyncOpen} />
       <QrLinkDialog
         open={qrOpen}
@@ -3489,18 +3699,6 @@ export function PortfolioScreen() {
           if (!next) setQrBoot(null);
         }}
       />
-      {snipUrl ? (
-        <SnipOverlay
-          url={snipUrl}
-          busy={false}
-          onCancel={closeSnip}
-          onCrop={(blob) => {
-            closeSnip();
-            const file = new File([blob], `capture-${Date.now()}.png`, { type: "image/png" });
-            void addFiles([file], "capture");
-          }}
-        />
-      ) : null}
       {dragPreview ? (
         <div key={dragFloatKey} ref={previewRef} className="drag-preview" style={{ width: dragPreview.w, height: dragPreview.h }} data-drag-float="" aria-hidden="true">
           <div className="drag-frame shot-frame">
@@ -3552,6 +3750,7 @@ export function PortfolioScreen() {
           </div>
         </div>
       ))}
+      <DropboxDownloadDock />
     </div>
   );
 }
@@ -3563,6 +3762,7 @@ function TagFilterPane({
   tagById,
   viewer,
   match = "all",
+  frozen = false,
   onMatch,
   onPlace,
   onPrompt,
@@ -3574,6 +3774,7 @@ function TagFilterPane({
   tagById: Map<string, { id: string; name: string; color: string }>;
   viewer: boolean;
   match?: "all" | "any";
+  frozen?: boolean;
   onMatch?: (match: "all" | "any") => void;
   onPlace: (id: string) => void;
   onPrompt: (id: string, rect: DOMRect) => void;
@@ -3588,7 +3789,7 @@ function TagFilterPane({
     <section
       className={hot ? "tag-pane is-hot" : "tag-pane"}
       onDragOver={(event) => {
-        if (!eventIsTagDrag(event.dataTransfer.types)) return;
+        if (frozen || !eventIsTagDrag(event.dataTransfer.types)) return;
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
         setHot(true);
@@ -3598,7 +3799,7 @@ function TagFilterPane({
         setHot(false);
       }}
       onDrop={(event) => {
-        if (!eventIsTagDrag(event.dataTransfer.types)) return;
+        if (frozen || !eventIsTagDrag(event.dataTransfer.types)) return;
         const id = event.dataTransfer.getData(TAG_DRAG) || currentTagDrag();
         event.preventDefault();
         setHot(false);
@@ -3614,17 +3815,22 @@ function TagFilterPane({
               className="tag-banner-action is-current"
               aria-pressed={match === "any"}
               aria-label={match === "any" ? "いずれか一致。すべて一致に切り替え" : "すべて一致。いずれか一致に切り替え"}
+              disabled={frozen}
               onPointerDown={(event) => event.stopPropagation()}
               onClick={(event) => {
                 event.stopPropagation();
+                if (frozen) return;
                 onMatch?.(match === "any" ? "all" : "any");
               }}
             >
               {match === "any" ? "いずれか一致" : "すべて一致"}
             </button>
           ) : null}
-          <button type="button" className="tag-banner-action" disabled={chips.length === 0} onClick={(event) => onClear(event.currentTarget.getBoundingClientRect())}>
-            すべて外す
+          <button type="button" className="tag-banner-action" disabled={frozen || chips.length === 0} onClick={(event) => {
+            if (frozen) return;
+            onClear(event.currentTarget.getBoundingClientRect());
+          }}>
+            リセット
           </button>
         </div>
       </div>
@@ -3636,9 +3842,9 @@ function TagFilterPane({
             type="button"
             className={side === "hidden" ? "tag-banner-chip is-negative" : "tag-banner-chip"}
             style={{ background: tag.color }}
-            draggable={!viewer}
+            draggable={!viewer && !frozen}
             onDragStart={(event) => {
-              if (viewer) {
+              if (viewer || frozen) {
                 event.preventDefault();
                 return;
               }
@@ -3651,6 +3857,7 @@ function TagFilterPane({
             onDragEnd={() => endTagDrag()}
             onDoubleClick={(event) => {
               event.preventDefault();
+              if (frozen) return;
               onPrompt(tag.id, event.currentTarget.getBoundingClientRect());
             }}
           >

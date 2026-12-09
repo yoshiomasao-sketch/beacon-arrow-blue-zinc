@@ -7,8 +7,12 @@ export const CANVAS_ORIENTATION_KEY = "canvasOrientation";
 export const CANVAS_PLACE_RATIO = 0.46;
 export const CANVAS_ZOOM_MIN = 0.4;
 export const CANVAS_ZOOM_MAX = 6;
-/** Gallery share of the pixel and sprite center. 1 : 2 with the editor. */
+/** Gallery share of the canvas center. 2 : 3 with the sheet. */
+export const CANVAS_GALLERY_SHARE = 2 / 5;
+/** Gallery share of the sprite center. 1 : 2 with the editor. */
 export const STUDIO_GALLERY_SHARE = 1 / 3;
+/** Gallery share of the pixel center. 1 : 3 with the editor. */
+export const PIXEL_GALLERY_SHARE = 1 / 4;
 
 /** Gallery's share of the center lane. The splitter is not part of the share. */
 export function centerSplit(width: number, ratio: number, splitter = 12, minGallery = 220, minCanvas = 280): number {
@@ -41,6 +45,9 @@ export type CanvasPlacement = {
 };
 
 export type CanvasOrientation = "portrait" | "landscape";
+
+/** New sheets start sideways. A stored orientation is never replaced by this. */
+export const CANVAS_DEFAULT_ORIENTATION: CanvasOrientation = "landscape";
 
 export function canvasSize(orientation: CanvasOrientation): { width: number; height: number } {
   return orientation === "landscape" ? { width: CANVAS_HEIGHT, height: CANVAS_WIDTH } : { width: CANVAS_WIDTH, height: CANVAS_HEIGHT };
@@ -91,6 +98,31 @@ export function clampCenter(x: number, y: number, sheetW = CANVAS_WIDTH, sheetH 
   return {
     x: Math.min(sheetW, Math.max(0, x)),
     y: Math.min(sheetH, Math.max(0, y)),
+  };
+}
+
+/** One delta for every item, shrunk so each center stays on the sheet. Relative positions stay put. */
+export function clampSharedDelta(
+  items: readonly { x: number; y: number }[],
+  dx: number,
+  dy: number,
+  sheetW = CANVAS_WIDTH,
+  sheetH = CANVAS_HEIGHT,
+): { dx: number; dy: number } {
+  if (items.length === 0) return { dx: 0, dy: 0 };
+  let loX = -Infinity;
+  let hiX = Infinity;
+  let loY = -Infinity;
+  let hiY = Infinity;
+  for (const item of items) {
+    loX = Math.max(loX, -item.x);
+    hiX = Math.min(hiX, sheetW - item.x);
+    loY = Math.max(loY, -item.y);
+    hiY = Math.min(hiY, sheetH - item.y);
+  }
+  return {
+    dx: loX <= hiX ? Math.min(hiX, Math.max(loX, dx)) : dx,
+    dy: loY <= hiY ? Math.min(hiY, Math.max(loY, dy)) : dy,
   };
 }
 

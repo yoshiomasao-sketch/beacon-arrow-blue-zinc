@@ -6,12 +6,14 @@ import { activeDot, dotView } from "@/lib/portfolio/dot-filter";
 import { dotRecipe, paintDotCanvas, recipeIsPlain, recipeKey } from "@/lib/portfolio/dot-recipe";
 import {
   CANVAS_BOARD_ID,
+  CANVAS_DEFAULT_ORIENTATION,
   CANVAS_FLAT_PREFIX,
   CANVAS_ORIENTATION_KEY,
   CANVAS_PLACEMENTS_KEY,
   canvasFlatId,
   canvasSize,
   clampCenter,
+  clampSharedDelta,
   containedCenter,
   fittedPlacementSize,
   parseOrientation,
@@ -230,7 +232,13 @@ const GRAB_HAND =
 
 export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta[]; libraryEpoch: number; ready: boolean }) {
   const [stage, setStage] = useState<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const bindStage = (node: HTMLDivElement | null) => {
+    stageRef.current = node;
+    setStage(node);
+  };
   const [dock, setDock] = useState<HTMLDivElement | null>(null);
+  const [rail, setRail] = useState<HTMLDivElement | null>(null);
   const [world, setWorld] = useState<HTMLDivElement | null>(null);
   const [frame, setFrame] = useState({ width: 0, height: 0 });
   const [placements, setPlacements] = useState<CanvasPlacement[]>([]);
@@ -238,7 +246,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
   const [imageTool, setImageTool] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [orientReady, setOrientReady] = useState(false);
-  const [orientation, setOrientation] = useState<CanvasOrientation>("portrait");
+  const [orientation, setOrientation] = useState<CanvasOrientation>(CANVAS_DEFAULT_ORIENTATION);
   const [flipAsk, setFlipAsk] = useState(false);
   const [gesturing, setGesturing] = useState(false);
   const [chromeShift, setChromeShift] = useState({ rotate: { x: 0, y: 0 }, scale: { x: 0, y: 0 }, actions: { x: 0, y: 0 } });
@@ -256,20 +264,74 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
   const [missing, setMissing] = useState<Record<string, boolean>>({});
   const [baking, setBaking] = useState<Record<string, true>>({});
   const [lens, setLens] = useState({ zoom: 1, x: 0, y: 0 });
+  const [handOn, setHandOn] = useState(false);
+  const [handDragging, setHandDragging] = useState(false);
+  const handRef = useRef(false);
+  const handDrag = useRef<{ id: number; x: number; y: number; ox: number; oy: number; zoom: number } | null>(null);
+  const lensRef = useRef(lens);
   const [histTick, setHistTick] = useState(0);
   const placementsRef = useRef(placements);
+  const slideOriginRef = useRef<CanvasPlacement[] | null>(null);
   const draftRef = useRef(draft);
   const imagesRef = useRef(images);
   const loadedRef = useRef(false);
   const imageToolRef = useRef(false);
-  const orientationRef = useRef<CanvasOrientation>("portrait");
-  const sheetRef = useRef(canvasSize("portrait"));
+  const orientationRef = useRef<CanvasOrientation>(CANVAS_DEFAULT_ORIENTATION);
+  const sheetRef = useRef(canvasSize(CANVAS_DEFAULT_ORIENTATION));
   const worldRef = useRef<HTMLDivElement | null>(null);
   const flipLock = useRef(false);
   const exportLock = useRef(false);
   const stopGesture = useRef<(() => void) | null>(null);
   const confirmRef = useRef<() => void>(() => undefined);
-  const lensRef = useRef(lens);
+  const onHand = useCallback((active: boolean) => {
+    handRef.current = active;
+    setHandOn((current) => (current === active ? current : active));
+  }, []);
+
+  const startHandPan = useCallback((event: PointerEvent) => {
+    const penTip = event.pointerType === "pen" && event.button < 0 && (event.buttons & 1) === 1;
+    if ((event.button !== 0 && !penTip) || !handRef.current || handDrag.current) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest("input, textarea, select, [role='dialog']")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const origin = lensRef.current;
+    const pointerId = event.pointerId;
+    handDrag.current = { id: pointerId, x: event.clientX, y: event.clientY, ox: origin.x, oy: origin.y, zoom: origin.zoom };
+    setHandDragging(true);
+    document.documentElement.classList.add("is-canvas-grabbing");
+    const host = stageRef.current;
+    if (host) {
+      try {
+        host.setPointerCapture(pointerId);
+      } catch {
+        /* window listeners still follow the drag */
+      }
+    }
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const drag = handDrag.current;
+      if (!drag) return;
+      const next = { zoom: drag.zoom, x: drag.ox + (ev.clientX - drag.x), y: drag.oy + (ev.clientY - drag.y) };
+      lensRef.current = next;
+      setLens(next);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
+      if (handDrag.current?.id === pointerId) handDrag.current = null;
+      setHandDragging(false);
+      document.documentElement.classList.remove("is-canvas-grabbing");
+    };
+    const end = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      stop();
+    };
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", end, true);
+    window.addEventListener("pointercancel", end, true);
+  }, []);
   const viewRef = useRef<HTMLDivElement | null>(null);
   const bakingIds = useRef(new Set<string>());
   const epochRef = useRef(libraryEpoch);
@@ -518,7 +580,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
     setLoaded(false);
     setDraft(null);
     draftRef.current = null;
-    void Promise.all([readKvString(CANVAS_PLACEMENTS_KEY, ""), readKvString(CANVAS_ORIENTATION_KEY, "portrait")]).then(async ([raw, orientRaw]) => {
+    void Promise.all([readKvString(CANVAS_PLACEMENTS_KEY, ""), readKvString(CANVAS_ORIENTATION_KEY, CANVAS_DEFAULT_ORIENTATION)]).then(async ([raw, orientRaw]) => {
       if (cancel) return;
       const list = parsePlacements(raw);
       const nextOrientation = parseOrientation(orientRaw);
@@ -829,6 +891,90 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
     const dropped = noteBoardStep(boardHistory, { kind: "ink", before });
     dropUnreferencedFlats(flatPlacementIds(dropped), liveFlatIds(placementsRef.current, draftRef.current, bakingIds.current));
     setHistTick((tick) => tick + 1);
+  };
+
+  const clearPlacedImages = () => {
+    if (!loadedRef.current) return;
+    stopGesture.current?.();
+    setGesturing(false);
+    closeOpacityUi();
+    const editing = draftRef.current;
+    const visible = editing ? raisePlacement(placementsRef.current, editing.placement, editing.fresh) : placementsRef.current;
+    draftRef.current = null;
+    setDraft(null);
+    if (visible.length === 0) return;
+    const next: CanvasPlacement[] = [];
+    const dropped = noteBoardStep(boardHistory, { kind: "placements", before: clonePlacementSnaps(visible) });
+    placementsRef.current = next;
+    dropUnreferencedFlats(flatPlacementIds(dropped), liveFlatIds(next, null, bakingIds.current));
+    setPlacements(next);
+    setHistTick((tick) => tick + 1);
+    void savePlacements(next);
+  };
+
+  const placedList = (): CanvasPlacement[] => {
+    const editing = draftRef.current;
+    return editing ? raisePlacement(placementsRef.current, editing.placement, editing.fresh) : placementsRef.current.slice();
+  };
+
+  const slideImages = {
+    centers: () =>
+      placedList().map((item) => ({
+        id: item.id,
+        x: item.x,
+        y: item.y,
+        width: item.width,
+        height: heightOf(item),
+        rotation: item.rotation,
+      })),
+    preview: (dx: number, dy: number, ids: readonly string[] | null) => {
+      if (!slideOriginRef.current) {
+        slideOriginRef.current = clonePlacementSnaps(placedList());
+        if (draftRef.current) {
+          draftRef.current = null;
+          setDraft(null);
+          setGesturing(false);
+        }
+      }
+      const origin = slideOriginRef.current;
+      const chosen = ids ? new Set(ids) : null;
+      const moving = origin.filter((item) => !chosen || chosen.has(item.id));
+      const { width, height } = sheetRef.current;
+      const applied = clampSharedDelta(moving, dx, dy, width, height);
+      const next = origin.map((item) => {
+        if (chosen && !chosen.has(item.id)) return { ...item };
+        return { ...item, x: item.x + applied.dx, y: item.y + applied.dy };
+      });
+      placementsRef.current = next;
+      setPlacements(next);
+      return applied;
+    },
+    commit: () => {
+      const origin = slideOriginRef.current;
+      slideOriginRef.current = null;
+      if (!origin) return false;
+      const current = placementsRef.current;
+      const changed = origin.some((item) => {
+        const now = current.find((placement) => placement.id === item.id);
+        return !now || now.x !== item.x || now.y !== item.y;
+      });
+      if (!changed) return false;
+      const dropped = noteBoardStep(boardHistory, { kind: "placements", before: clonePlacementSnaps(origin) });
+      dropUnreferencedFlats(flatPlacementIds(dropped), liveFlatIds(current, null, bakingIds.current));
+      setHistTick((tick) => tick + 1);
+      void savePlacements(current);
+      return true;
+    },
+    cancel: () => {
+      const origin = slideOriginRef.current;
+      if (!origin) return;
+      slideOriginRef.current = null;
+      const next = clonePlacementSnaps(origin);
+      placementsRef.current = next;
+      draftRef.current = null;
+      setDraft(null);
+      setPlacements(next);
+    },
   };
 
   const renderSheetPng = (): Promise<Blob | null> => {
@@ -1196,7 +1342,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
           pointerEvents: imageTool ? "auto" : "none",
         }}
         onPointerDown={(event) => {
-          if (!imageToolRef.current || event.button !== 0) return;
+          if (!imageToolRef.current || handRef.current || event.button !== 0) return;
           const target = event.target as Element | null;
           if (target?.closest(".canvas-handle")) return;
           event.preventDefault();
@@ -1240,11 +1386,22 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
     : null;
 
   return (
-    <section className={imageTool ? "canvas-pane is-image-tool" : "canvas-pane"} aria-label="キャンバス" onPointerDown={(event) => event.stopPropagation()}>
+    <section
+      className={["canvas-pane", imageTool ? "is-image-tool" : "", handOn ? "is-view-hand" : "", handDragging ? "is-view-panning" : ""].filter(Boolean).join(" ")}
+      aria-label="キャンバス"
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div ref={setRail} className="canvas-rail" />
       <div
         className="canvas-stage"
-        ref={setStage}
-        onPointerDown={panFromMiddle}
+        ref={bindStage}
+        onPointerDown={(event) => {
+          if (event.button === 1) {
+            panFromMiddle(event);
+            return;
+          }
+          if (handRef.current) startHandPan(event.nativeEvent);
+        }}
         onMouseDown={(event) => {
           if (event.button === 1) event.preventDefault();
         }}
@@ -1276,6 +1433,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
                 live
                 shown
                 toolsRoot={dock}
+                railRoot={rail}
                 canvasBridge={{
                   imageActive: imageTool,
                   onImageTool: () => setImageTool(true),
@@ -1293,7 +1451,13 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
                     undo: undoBoard,
                     redo: redoBoard,
                     noteInk: noteBoardInk,
+                    topUndo: () => boardHistory.undo.at(-1)?.kind ?? null,
+                    topRedo: () => boardHistory.redo.at(-1)?.kind ?? null,
                   },
+                  clearImages: clearPlacedImages,
+                  onHand,
+                  panPointer: startHandPan,
+                  slideImages,
                 }}
                 style={{ inset: 0, width: "100%", height: "100%", pointerEvents: imageTool ? "none" : "auto" }}
               />
@@ -1315,6 +1479,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
                       aria-label="回転"
                       style={{ transform: `translate(${rotateNudge.x}px, ${rotateNudge.y}px) scale(${chrome})` }}
                       onPointerDown={(event) => {
+                        if (handRef.current) return;
                         if (event.button !== 0) return;
                         event.preventDefault();
                         event.stopPropagation();
@@ -1341,6 +1506,7 @@ export function CanvasBoard({ images, libraryEpoch, ready }: { images: ImageMeta
                       aria-label="拡大縮小"
                       style={{ transform: `translate(${scaleNudge.x}px, ${scaleNudge.y}px) scale(${chrome})` }}
                       onPointerDown={(event) => {
+                        if (handRef.current) return;
                         if (event.button !== 0) return;
                         event.preventDefault();
                         event.stopPropagation();

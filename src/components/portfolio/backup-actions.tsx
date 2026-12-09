@@ -1,10 +1,24 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { forwardRef, useImperativeHandle, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { HoverTip } from "@/components/portfolio/hover-tip";
 import { backupFileName, buildBackup, readBackup, BackupError, RestoreFailure, type BackupSummary, type ParsedBackup } from "@/lib/portfolio/backup";
+import {
+  DROPBOX_CHOOSER_OPTIONS,
+  currentDropboxChooser,
+  describeChooserFiles,
+  dropboxUserMessage,
+  isDropboxScriptLoading,
+  loadDropboxChooser,
+  readDropboxAppKey,
+} from "@/lib/portfolio/dropbox-chooser";
+import { beginDropboxAnalysis, dropboxRestoreBlocked, failDropboxTransfer, finishDropboxTransfer, getDropboxTransfer, noteDropboxAnalysis, startDropboxTransfer, subscribeDropboxTransfer } from "@/lib/portfolio/dropbox-download";
+import { releaseRestoreFile, sweepIdleRestoreFile } from "@/lib/portfolio/dropbox-opfs";
 import { readLibraryDump, restoreLibrary, type LibraryTab, type RestoreProgress } from "@/lib/portfolio/db";
 import { storageErrorMessage } from "@/lib/portfolio/logic";
 import { formatBytes } from "@/lib/portfolio/storage-usage";
+import { notify } from "@/lib/portfolio/store";
+import { readRestoreTrace, writeRestoreTrace } from "@/lib/portfolio/restore-trace";
 
 type Job =
   | { mode: "work"; title: string; status: string }
@@ -110,12 +124,31 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
   const jobRef = useRef<Job | null>(null);
   const [sharing, setSharing] = useState(false);
   const [job, setJobState] = useState<Job | null>(null);
+  const [transfer, setTransfer] = useState(getDropboxTransfer());
   const busy = job?.mode === "work";
+  const restoreLocked = disabled || busy || transfer.phase === "downloading" || transfer.phase === "assembling" || transfer.phase === "downloaded" || transfer.phase === "analyzing";
 
   const setJob = (next: Job | null) => {
     jobRef.current = next;
     setJobState(next);
   };
+
+  useEffect(() => {
+    const key = readDropboxAppKey();
+    if (!key) return;
+    void loadDropboxChooser(key).catch(() => {});
+  }, []);
+
+  useEffect(() => subscribeDropboxTransfer(() => setTransfer(getDropboxTransfer())), []);
+  useEffect(() => {
+    void sweepIdleRestoreFile();
+    const trace = readRestoreTrace();
+    const last = trace?.steps.at(-1);
+    if (!last || last.stage === "確認表示") return;
+    const previous = trace && trace.steps.length > 1 ? trace.steps[trace.steps.length - 2] : null;
+    const before = previous ? `その前は「${previous.stage}」です。` : "";
+    notify(`前回のDropbox復元は「${last.stage}」まで記録されています。${before}再読み込みでも残るため、強制終了とは断定できません。`);
+  }, []);
 
   const setSharingFlag = (value: boolean) => {
     sharingRef.current = value;
@@ -269,18 +302,51 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
     }
   };
 
-  const inspect = async (file: File | undefined) => {
-    if (!file || sharingRef.current || jobRef.current?.mode === "work" || jobRef.current?.mode === "confirm") return;
+  const inspect = async (file: Blob | undefined, source?: "dropbox") => {
+    if (!file || sharingRef.current || jobRef.current?.mode === "work" || jobRef.current?.mode === "confirm") {
+      if (source === "dropbox") {
+        writeRestoreTrace("エラー", null, null);
+        failDropboxTransfer("ファイルの受付", "復元を開始できませんでした。もう一度「Dropboxから復元」で選び直してください。\n現在のデータは変更していません。");
+        void releaseRestoreFile();
+      }
+      return;
+    }
+    if (source !== "dropbox" && dropboxRestoreBlocked()) return;
     let stage = "ファイルの受付";
-    setJob({ mode: "work", title: "復元", status: `ファイルを開いています\n${formatBytes(file.size)}` });
+    let sawManifest = false;
+    let sawManifestDone = false;
+    let sawVerify = false;
+    if (source !== "dropbox") setJob({ mode: "work", title: "復元", status: `ファイルを開いています\n${formatBytes(file.size)}` });
     try {
       const parsed = await readBackup(file, (progress) => {
         stage = progress.stage === "header" ? "ファイルの受付" : progress.stage === "manifest" ? "目録の読み込み" : "データの検証";
-        setJob({ mode: "work", title: "復元", status: readStatus(progress.stage, progress.done, progress.total, file.size) });
+        const status = readStatus(progress.stage, progress.done, progress.total, file.size);
+        if (source === "dropbox") {
+          noteDropboxAnalysis(status);
+          if (progress.stage === "manifest" && !sawManifest) {
+            sawManifest = true;
+            writeRestoreTrace("目録開始", file.size, file.size);
+          }
+          if (progress.stage === "verify" && !sawManifestDone) {
+            sawManifestDone = true;
+            writeRestoreTrace("目録完了", file.size, file.size);
+          }
+          if (progress.stage === "verify" && progress.total > 0 && progress.done === progress.total && !sawVerify) {
+            sawVerify = true;
+            writeRestoreTrace("検証完了", file.size, file.size);
+          }
+        } else setJob({ mode: "work", title: "復元", status });
       });
+      if (source === "dropbox") writeRestoreTrace("解析完了", file.size, file.size);
       setJob({ mode: "confirm", parsed });
     } catch (error) {
       const detail = reason(error, "バックアップを読めませんでした。");
+      if (source === "dropbox") {
+        writeRestoreTrace("エラー", file.size, file.size);
+        failDropboxTransfer(stage, `${detail}\n現在のデータは変更していません。\nもう一度「Dropboxから復元」で選び直せます。`);
+        void releaseRestoreFile();
+        return;
+      }
       setJob({
         mode: "error",
         message: `${detail}\n段階: ${stage}\nファイル ${formatBytes(file.size)}\n現在のデータは変更していません。`,
@@ -291,11 +357,75 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
 
   const inspectRef = useRef(inspect);
   inspectRef.current = inspect;
+  useEffect(() => {
+    if (transfer.phase !== "downloaded") return;
+    if (job || sharing) return;
+    const timer = window.setTimeout(() => {
+      if (jobRef.current?.mode === "work" || jobRef.current?.mode === "confirm" || sharingRef.current) return;
+      if (getDropboxTransfer().phase !== "downloaded") return;
+      const opened = beginDropboxAnalysis();
+      if (!opened) return;
+      void inspectRef.current(opened.file, "dropbox");
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [transfer, job, sharing]);
+  useLayoutEffect(() => {
+    if (job?.mode !== "confirm") return;
+    const current = getDropboxTransfer();
+    if (current.phase !== "analyzing") return;
+    writeRestoreTrace("確認表示", current.received, current.total);
+    finishDropboxTransfer();
+  }, [job]);
   useImperativeHandle(ref, () => ({
     inspectFile(file: File) {
       void inspectRef.current(file);
     },
   }));
+
+  const openDropboxChooser = () => {
+    if (disabled || busy || sharingRef.current || dropboxRestoreBlocked()) return;
+    if (jobRef.current?.mode === "work" || jobRef.current?.mode === "confirm") return;
+    const key = readDropboxAppKey();
+    if (!key) {
+      setJob({ mode: "error", canDownload: false, message: dropboxUserMessage("missing-key") });
+      return;
+    }
+    const api = currentDropboxChooser();
+    if (!api) {
+      if (isDropboxScriptLoading()) {
+        setJob({ mode: "error", canDownload: false, message: dropboxUserMessage("loading") });
+        return;
+      }
+      void loadDropboxChooser(key).catch(() => {});
+      setJob({ mode: "error", canDownload: false, message: dropboxUserMessage("load") });
+      return;
+    }
+    if (typeof api.isBrowserSupported === "function" && !api.isBrowserSupported()) {
+      setJob({ mode: "error", canDownload: false, message: dropboxUserMessage("unsupported") });
+      return;
+    }
+    try {
+      api.choose({
+        ...DROPBOX_CHOOSER_OPTIONS,
+        success: (files) => {
+          void acceptDropboxSelection(files);
+        },
+        cancel: () => {},
+      });
+    } catch {
+      setJob({ mode: "error", canDownload: false, message: dropboxUserMessage("open") });
+    }
+  };
+
+  const acceptDropboxSelection = (files: unknown) => {
+    if (sharingRef.current || jobRef.current?.mode === "work" || jobRef.current?.mode === "confirm" || dropboxRestoreBlocked()) return;
+    const picked = describeChooserFiles(files);
+    if (!picked.ok) {
+      setJob({ mode: "error", canDownload: false, message: dropboxUserMessage(picked.code) });
+      return;
+    }
+    startDropboxTransfer(picked.file);
+  };
 
   const restore = async (parsed: ParsedBackup) => {
     const started = performance.now();
@@ -304,7 +434,9 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
       await restoreLibrary(parsed, (progress) => {
         setJob({ mode: "work", title: "復元", status: saveStatus(progress) });
       });
+      await releaseRestoreFile();
     } catch (error) {
+      await releaseRestoreFile();
       setJob({ mode: "error", message: reason(error, "復元に失敗しました。現在のデータは変更していません。"), canDownload: false });
       return;
     }
@@ -323,20 +455,39 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
 
   return (
     <>
-      {viewer ? null : (
-        <Button variant="quiet" className="aux-btn" disabled={disabled || busy || sharing} onClick={() => void download()}>
-          バックアップを保存
-        </Button>
+      {viewer ? (
+        <HoverTip text="kmbファイルを読み込みタブ状態を復元する">
+          <Button variant="quiet" className="aux-btn" disabled={restoreLocked} aria-label="バックアップから復元" onClick={() => inputRef.current?.click()}>
+            復元
+          </Button>
+        </HoverTip>
+      ) : (
+        <div className="backup-split" role="group" aria-label="バックアップ">
+          <span className="backup-split-label">バックアップ</span>
+          <HoverTip text="タブ全体の状態をkmbファイルで保存する">
+            <Button variant="quiet" className="aux-btn" disabled={disabled || busy || sharing} aria-label="バックアップを保存" onClick={() => void download()}>
+              保存
+            </Button>
+          </HoverTip>
+          <HoverTip text="kmbファイルを読み込みタブ状態を復元する">
+            <Button variant="quiet" className="aux-btn" disabled={restoreLocked} aria-label="バックアップから復元" onClick={() => inputRef.current?.click()}>
+              復元
+            </Button>
+          </HoverTip>
+        </div>
       )}
-      <Button variant="quiet" className="aux-btn" disabled={disabled || busy} onClick={() => inputRef.current?.click()}>
-        {viewer ? "復元" : "バックアップから復元"}
-      </Button>
+      <HoverTip text="Dropboxに保存したkmbファイルを選んで復元する">
+        <Button variant="quiet" className="aux-btn" disabled={restoreLocked} aria-label="Dropboxから復元" onClick={openDropboxChooser}>
+          Dropboxから復元
+        </Button>
+      </HoverTip>
       <input
         ref={inputRef}
         type="file"
         accept=".kmb,application/octet-stream"
         className="sr-only"
         aria-label="バックアップファイル"
+        disabled={restoreLocked}
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
@@ -349,7 +500,9 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
         onOpenChange={(open) => {
           if (open || busy || sharingRef.current) return;
           if (fileRef.current) return;
+          const confirming = jobRef.current?.mode === "confirm";
           setJob(null);
+          if (confirming) void releaseRestoreFile();
         }}
       >
         <Dialog.Portal>
@@ -401,7 +554,10 @@ export const BackupActions = forwardRef<BackupController, { disabled: boolean; v
             <div className="flex justify-end gap-2 border-t border-line px-4 py-3">
               {job?.mode === "confirm" ? (
                 <>
-                  <Button variant="quiet" onClick={() => setJob(null)}>
+                  <Button variant="quiet" onClick={() => {
+                    setJob(null);
+                    void releaseRestoreFile();
+                  }}>
                     キャンセル
                   </Button>
                   <Button onClick={() => void restore(job.parsed)}>置き換える</Button>

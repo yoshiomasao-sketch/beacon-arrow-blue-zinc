@@ -37,7 +37,9 @@ import {
   canvasPreviewFrame,
   canvasSizeChoices,
   clampCanvasEdge,
-  PIXEL_CANVAS_LIMIT,
+  newCanvasSize,
+  newTabEdge,
+  PIXEL_CANVAS_MIN,
   clampZoom,
   clearPixels,
   clearSelection,
@@ -60,6 +62,12 @@ import {
   compositePixelLayers,
   compositePixelRect,
   unionPixelRect,
+  overviewRasterSize,
+  overviewDirtyRect,
+  overviewSourceRect,
+  sampleOverviewBlock,
+  reuseSizedBuffer,
+  writeOverviewPixels,
   singleOpaquePixelBuffer,
   createPixels,
   cropPixelCanvas,
@@ -79,6 +87,10 @@ import {
   fitPixelZoom,
   floodAlpha,
   floodRgb,
+  createPixelEditLog,
+  historyPixelDiffFromLog,
+  applyPixelEditLog,
+  type PixelEditLog,
   hasPartialAlpha,
   isPixelSize,
   inkKey,
@@ -140,11 +152,17 @@ import {
   cloneReducedPalette,
   nearestReducedRgb,
   parseReducedPalette,
-  planReducedImage,
+  prepareReduceWork,
+  prepareReducePalette,
+  type ReducePrep,
+  type ReducePaletteCache,
   applyReducedImage,
-  applyCheckerDither,
-  applyEdgePreserve,
-  gradeReducePixels,
+  prepareCheckerDither,
+  applyCheckerDitherPlan,
+  applyEdgePreservePlan,
+  prepareEdgePreserve,
+  type CheckerDitherPlan,
+  type EdgePreservePlan,
   composeImportedDots,
   type ImportDotTune,
   trimStampPixels,
@@ -183,6 +201,8 @@ import {
   notePerfectStep,
   symmetryGuidePath,
   symmetricStampCells,
+  symmetryStepCells,
+  symmetryCursorAfter,
   symmetryAxisOf,
   placeSlice,
   previewAlpha,
@@ -226,6 +246,7 @@ import {
 } from "@/lib/portfolio/pixel-board";
 import { clonePickMarker, readLayerPicks, readPickBasis, syncPixelPicks, type PixelPickBasis } from "@/lib/portfolio/pixel-picks";
 import { DotPickOverlay, type DotPickTool } from "@/components/portfolio/dot-pick-overlay";
+import { HoverTip } from "@/components/portfolio/hover-tip";
 import { PixelMotionArrows } from "@/components/portfolio/dot-pick-arrows";
 import {
   PICK_BRUSH_MAX,
@@ -265,7 +286,7 @@ import { composeSheet, integerPixelFit, sliceFrame, splitPlan } from "@/lib/port
 import { notify, addPixelScaled, addPixelDots, addMarkerGif, getPortfolioState } from "@/lib/portfolio/store";
 import { TAG_DRAG } from "@/lib/portfolio/types";
 
-type PixelTool = "pen" | "eraser" | "fill" | "grad" | "line" | "ellipse" | "ellipseFill" | "rect" | "rectFill" | "symmetry" | "dropper" | "replace" | "select" | "move" | "paste" | "warp" | "stamp";
+type PixelTool = "pen" | "eraser" | "fill" | "grad" | "line" | "ellipse" | "ellipseFill" | "rect" | "rectFill" | "symmetry" | "dropper" | "replace" | "select" | "move" | "hand" | "paste" | "warp" | "stamp";
 type WarpHandle = "nw" | "ne" | "se" | "sw" | "n" | "e" | "s" | "w" | "move" | "rotate";
 
 type WarpPeer = { id: string; base: Uint8ClampedArray; image: boolean; clip: PixelClip; ox: number; oy: number };
@@ -490,7 +511,7 @@ function readCanvasEdge(text: string): number | null {
 /** View shared by every tab, and kept when pixel mode is closed and opened again. */
 const pixelView = { zoom: null as number | null, panX: 0, panY: 0, dock: null as number | null };
 /** Layer list width. Kept when pixel mode is closed and opened again. */
-let pixelLayerWidth = 272;
+let pixelLayerWidth = 216;
 /** Pen color and eyedropper history. Shared across tabs, and kept when pixel mode closes. */
 const pixelInk = { color: PIXEL_DEFAULT_INDEX as ColorPick, drops: [] as ColorPick[] };
 let pixelInkLoaded = false;
@@ -1485,7 +1506,7 @@ function Honeycomb({ label, cells, clearHex = false, clearOn = false, onClear }:
             points={points(spot.x, spot.y)}
             fill="none"
             stroke="#fff"
-            strokeWidth="1.5"
+            strokeWidth="0.75"
             vectorEffect="non-scaling-stroke"
             strokeLinejoin="miter"
             strokeMiterlimit="2"
@@ -1498,7 +1519,7 @@ function Honeycomb({ label, cells, clearHex = false, clearOn = false, onClear }:
           points={points(clearSpot.x, clearSpot.y)}
           fill="none"
           stroke="#fff"
-          strokeWidth="1.5"
+          strokeWidth="0.75"
           vectorEffect="non-scaling-stroke"
           strokeLinejoin="miter"
           strokeMiterlimit="2"
@@ -1536,10 +1557,20 @@ function Honeycomb({ label, cells, clearHex = false, clearOn = false, onClear }:
   );
 }
 
+function PixelFoldMark({ folded }: { folded: boolean }) {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path d={folded ? "M3 6.2 8 11.2 13 6.2" : "M3 9.8 8 4.8 13 9.8"} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) => void } = {}) {
   const viewRef = useRef<HTMLCanvasElement>(null);
   const outlinePreviewRef = useRef<HTMLCanvasElement>(null);
   const overviewRef = useRef<HTMLCanvasElement>(null);
+  const viewFrameRef = useRef<ImageData | null>(null);
+  const overviewFrameRef = useRef<ImageData | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const selectMenuRef = useRef<HTMLDivElement>(null);
   const floatMenuRef = useRef<HTMLDivElement>(null);
@@ -1561,6 +1592,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const spanRef = useRef<PixelGrid>({ width: 64, height: 64 });
   const readyRef = useRef(false);
   const toolRef = useRef<PixelTool>("pen");
+  const handHoldRef = useRef(false);
   const colorRef = useRef<ColorPick>(pixelInk.color);
   const drawingRef = useRef(false);
   const penApproachRef = useRef<{ pointer: number; started: boolean; blocked: boolean } | null>(null);
@@ -1578,6 +1610,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const lastRef = useRef<{ x: number; y: number } | null>(null);
   const strokePoints = useRef<{ x: number; y: number }[]>([]);
   const strokeBefore = useRef<Uint8ClampedArray | null>(null);
+  const symmetryCursorRef = useRef<{ x: number; y: number } | null>(null);
+  const strokeCoverRef = useRef<PixelDirtyRect | null>(null);
   const strokeInkRef = useRef<PixelColor | null>(null);
   const askRef = useRef<PixelAsk | null>(null);
   const libraryStageRef = useRef<string | null>(null);
@@ -1593,6 +1627,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const reducedOnRef = useRef(false);
   const reducePreviewRef = useRef<ReducePreview | null>(null);
   const reduceDialogRef = useRef<ReducePreview | null>(null);
+  const reducePrepRef = useRef<ReducePrep | null>(null);
+  const reducePaletteRef = useRef<ReducePaletteCache | null>(null);
+  const reduceDitherRef = useRef<{ palette: ReducedPalette; plans: (CheckerDitherPlan | null)[] } | null>(null);
+  const reduceEdgeRef = useRef<{ palette: ReducedPalette; dithered: boolean; ditherStrength: number; plans: (EdgePreservePlan | null)[] } | null>(null);
   const reduceDialogCanvas = useRef<HTMLCanvasElement | null>(null);
   const reduceHueOnRef = useRef(false);
   const reduceHueKeyRef = useRef(REDUCE_HUE_DEFAULT ? reduceHueKey(REDUCE_HUE_DEFAULT) : "");
@@ -1610,6 +1648,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const panDrag = useRef<{ id: number; x: number; y: number; panX: number; panY: number } | null>(null);
+  const panWatch = useRef<(() => void) | null>(null);
   const [size, setSize] = useState(64);
   const [height, setHeight] = useState(64);
   const [canvasSize, setCanvasSize] = useState<CanvasLive | null>(null);
@@ -1651,6 +1690,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const [trim, setTrim] = useState<TrimLive | null>(null);
   const [ready, setReady] = useState(false);
   const [tool, setTool] = useState<PixelTool>("pen");
+  const [handHold, setHandHold] = useState(false);
   const [stamps, setStamps] = useState<PixelStamp[]>([]);
   const [stampId, setStampId] = useState<string | null>(null);
   const [stampEdit, setStampEdit] = useState<{ id: string; text: string } | null>(null);
@@ -1835,6 +1875,65 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const projectFileRef = useRef<HTMLInputElement>(null);
   askRef.current = ask;
   toolRef.current = tool;
+  handHoldRef.current = handHold;
+  useEffect(() => {
+    const typing = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return false;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+      if (target instanceof HTMLElement && target.isContentEditable) return true;
+      return Boolean(target.closest("[aria-modal='true'], [role='dialog'], [role='textbox']"));
+    };
+    const modeButton = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || typing(event)) return false;
+      const label = (target.textContent || "").replace(/\s+/g, "");
+      return label === "キャンバス" || label === "ピクセル" || label === "スプライト";
+    };
+    const release = () => {
+      if (!handHoldRef.current) return;
+      handHoldRef.current = false;
+      setHandHold(false);
+    };
+    const onDown = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (modeButton(event)) event.preventDefault();
+      if (event.repeat) {
+        if (handHoldRef.current || modeButton(event)) event.preventDefault();
+        return;
+      }
+      if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (typing(event)) return;
+      if (document.querySelector("[aria-modal='true']")) return;
+      event.preventDefault();
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && active.closest(".pixel-toolrail")) active.blur();
+      if (handHoldRef.current) return;
+      handHoldRef.current = true;
+      setHandHold(true);
+    };
+    const onUp = (event: KeyboardEvent) => {
+      if (event.code !== "Space" && event.key !== " ") return;
+      if (modeButton(event)) event.preventDefault();
+      if (!handHoldRef.current) return;
+      event.preventDefault();
+      release();
+    };
+    const onHide = () => {
+      if (document.hidden) release();
+    };
+    window.addEventListener("keydown", onDown, true);
+    window.addEventListener("keyup", onUp, true);
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("keydown", onDown, true);
+      window.removeEventListener("keyup", onUp, true);
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", onHide);
+      handHoldRef.current = false;
+    };
+  }, []);
   colorRef.current = colorId;
   pixelInk.color = colorId;
   pixelInk.drops = drops;
@@ -2427,6 +2526,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     }
     if (reducePreviewRef.current) {
       reducePreviewRef.current = null;
+      reducePrepRef.current = null;
+      reducePaletteRef.current = null;
+      reduceDitherRef.current = null;
+      reduceEdgeRef.current = null;
       setReducePreview(null);
       setReduceConfirm(null);
     }
@@ -2602,6 +2705,29 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     }
   };
 
+  const undoKeyRef = useRef(undoPixels);
+  const redoKeyRef = useRef(redoPixels);
+  undoKeyRef.current = undoPixels;
+  redoKeyRef.current = redoPixels;
+  useEffect(() => {
+    const editingText = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return false;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+      if (target instanceof HTMLElement && target.isContentEditable) return true;
+      return Boolean(target.closest("input, textarea, select, [contenteditable='true'], [role='textbox']"));
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!event.ctrlKey || event.metaKey || event.altKey || event.code !== "KeyZ") return;
+      if (editingText(event.target)) return;
+      event.preventDefault();
+      if (event.shiftKey) redoKeyRef.current();
+      else undoKeyRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const syncSheet = () => {
     const ids = tabsRef.current.map((tab) => tab.id);
     const layout = normalizePixelTabs(ids, foldersRef.current, orderRef.current);
@@ -2722,6 +2848,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     setReduceMenu(null);
     setReduceConfirm(null);
     reducePreviewRef.current = null;
+    reducePrepRef.current = null;
+    reducePaletteRef.current = null;
+    reduceDitherRef.current = null;
+    reduceEdgeRef.current = null;
     setReducePreview(null);
     setAlphaEdit(false);
     alphaEditRef.current = false;
@@ -2737,20 +2867,29 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     setRev((value) => value + 1);
   };
 
-  const paintOverview = (pixels: Uint8ClampedArray, viewW: number, viewH: number, prepared?: ImageData) => {
+  const paintOverview = (pixels: Uint8ClampedArray, viewW: number, viewH: number) => {
     const node = overviewRef.current;
     if (!node || viewW < 1 || viewH < 1 || pixels.length !== viewW * viewH * 4) return;
-    if (node.width !== viewW) node.width = viewW;
-    if (node.height !== viewH) node.height = viewH;
+    const raster = overviewRasterSize(viewW, viewH);
     const ctx = node.getContext("2d");
     if (!ctx) return;
+    const held = reuseSizedBuffer(overviewFrameRef.current, raster.width, raster.height, (width, height) => ctx.createImageData(width, height));
+    if (!writeOverviewPixels(pixels, viewW, viewH, held.buffer.data)) return;
+    overviewFrameRef.current = held.buffer;
+    if (node.width !== raster.width) node.width = raster.width;
+    if (node.height !== raster.height) node.height = raster.height;
     ctx.imageSmoothingEnabled = false;
-    const image = prepared && prepared.width === viewW && prepared.height === viewH && prepared.data.length === pixels.length ? prepared : ctx.createImageData(viewW, viewH);
-    if (image !== prepared) image.data.set(pixels);
-    ctx.putImageData(image, 0, 0);
-    const fit = integerPixelFit(256, 256, viewW, viewH);
+    ctx.putImageData(held.buffer, 0, 0);
+    const fit = integerPixelFit(192, 192, viewW, viewH);
     node.style.width = `${fit.width}px`;
     node.style.height = `${fit.height}px`;
+  };
+
+  const putView = (ctx: CanvasRenderingContext2D, pixels: Uint8ClampedArray, viewW: number, viewH: number) => {
+    const held = reuseSizedBuffer(viewFrameRef.current, viewW, viewH, (width, height) => ctx.createImageData(width, height));
+    held.buffer.data.set(pixels);
+    viewFrameRef.current = held.buffer;
+    ctx.putImageData(held.buffer, 0, 0);
   };
 
   const paint = () => {
@@ -2781,10 +2920,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
         const row = Math.min(stack.length - from, canvasNow.width * 4);
         if (row > 0) shown.set(stack.subarray(from, from + row), ((preview.oldY + y) * viewW + preview.oldX) * 4);
       }
-      const image = ctx.createImageData(viewW, viewH);
-      image.data.set(shown);
-      ctx.putImageData(image, 0, 0);
-      paintOverview(shown, viewW, viewH, image);
+      putView(ctx, shown, viewW, viewH);
+      paintOverview(shown, viewW, viewH);
       return;
     }
     if (data.length !== widthNow * heightNow * 4) return;
@@ -2794,10 +2931,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     const guidesOn = layered?.layers.some((layer) => layer.kind === "image" && layer.visible) ?? false;
     const partial = pixelPartial(layered);
     const shown = guidesOn ? stack : alphaEditRef.current ? previewAlpha(stack, span) : partial && !alphaOnRef.current ? bakeOpaque(stack) : stack;
-    const image = ctx.createImageData(widthNow, heightNow);
-    image.data.set(shown);
-    ctx.putImageData(image, 0, 0);
-    paintOverview(stack, widthNow, heightNow, shown === stack ? image : undefined);
+    putView(ctx, shown, widthNow, heightNow);
+    paintOverview(stack, widthNow, heightNow);
   };
 
   const paintTouched = () => {
@@ -2820,7 +2955,6 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       trimRef.current ||
       canvasRef.current;
     const tooBig = rect.w < 1 || rect.h < 1 || rect.w * rect.h * 2 >= widthNow * heightNow;
-    const overviewFit = !overview || (overview.width === widthNow && overview.height === heightNow);
     const sized =
       canvas != null &&
       tab != null &&
@@ -2833,8 +2967,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       rect.x >= 0 &&
       rect.y >= 0 &&
       rect.x + rect.w <= widthNow &&
-      rect.y + rect.h <= heightNow &&
-      overviewFit;
+      rect.y + rect.h <= heightNow;
     if (blocked || tooBig || !sized || !canvas || !tab) {
       paint();
       return;
@@ -2856,17 +2989,33 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     image.data.set(shown);
     ctx.putImageData(image, raw.x, raw.y);
     if (!overview) return;
-    const octx = overview.getContext("2d");
-    if (!octx) {
-      paint();
+    const raster = overviewRasterSize(widthNow, heightNow);
+    if (overview.width !== raster.width || overview.height !== raster.height) {
+      const stack = stackView();
+      paintOverview(stack, widthNow, heightNow);
       return;
     }
-    if (shown === raw.pixels) octx.putImageData(image, raw.x, raw.y);
-    else {
-      const copy = octx.createImageData(raw.w, raw.h);
-      copy.data.set(raw.pixels);
-      octx.putImageData(copy, raw.x, raw.y);
+    const octx = overview.getContext("2d");
+    if (!octx) return;
+    const sameSize = raster.width === widthNow && raster.height === heightNow;
+    if (sameSize) {
+      if (shown === raw.pixels) octx.putImageData(image, raw.x, raw.y);
+      else {
+        const copy = octx.createImageData(raw.w, raw.h);
+        copy.data.set(raw.pixels);
+        octx.putImageData(copy, raw.x, raw.y);
+      }
+      return;
     }
+    const covered = overviewDirtyRect(rect, widthNow, heightNow, raster.width, raster.height);
+    const source = covered ? overviewSourceRect(covered, widthNow, heightNow, raster.width, raster.height) : null;
+    const block = source ? compositePixelRect(tab.layers, widthNow, heightNow, source, activeView) : null;
+    if (!covered || !source || !block) return;
+    const scaled = sampleOverviewBlock(block.pixels, block, widthNow, heightNow, covered, raster.width, raster.height);
+    if (!scaled) return;
+    const copy = octx.createImageData(covered.w, covered.h);
+    copy.data.set(scaled);
+    octx.putImageData(copy, covered.x, covered.y);
   };
 
   const abandonEllipse = (repaint: boolean) => {
@@ -4084,22 +4233,56 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       stamp(x, y);
       return;
     }
+    const points = strokePoints.current;
+    let dropped: { x: number; y: number } | null = null;
+    let appended = false;
     if (perfectRef.current && toolRef.current === "pen") {
-      const dropped = notePerfectStep(strokePoints.current, { x, y });
-      if (dropped) dirtyRef.current = unionPixelRect(dirtyRef.current, dropped.x, dropped.y, 1, 1, sizeRef.current, heightRef.current);
+      const lengthBefore = points.length;
+      dropped = notePerfectStep(points, { x, y });
+      appended = points.length > lengthBefore;
+      if (dropped) {
+        dirtyRef.current = unionPixelRect(dirtyRef.current, dropped.x, dropped.y, 1, 1, sizeRef.current, heightRef.current);
+        strokeCoverRef.current = unionPixelRect(strokeCoverRef.current, dropped.x, dropped.y, 1, 1, sizeRef.current, heightRef.current);
+      }
     } else {
-      const prev = strokePoints.current[strokePoints.current.length - 1];
-      if (!prev || prev.x !== x || prev.y !== y) strokePoints.current.push({ x, y });
+      const prev = points[points.length - 1];
+      if (!prev || prev.x !== x || prev.y !== y) {
+        points.push({ x, y });
+        appended = true;
+      }
     }
     const data = pixelsRef.current;
     if (data.length !== before.length) return;
-    data.set(before);
-    const tab = currentTab();
-    if (tab) tab.pixels = data;
     const span = spanRef.current;
+    const widthNow = sizeRef.current;
+    const heightNow = heightRef.current;
     const sel = selectionRef.current;
-    const cells = symmetricStampCells(strokePoints.current, axis, span, sel ? (px, py) => selectionHas(sel, px, py, span) : null);
-    for (const cell of cells) stamp(cell.x, cell.y);
+    const contains = sel ? (px: number, py: number) => selectionHas(sel, px, py, span) : null;
+    const cover = (cellX: number, cellY: number) => {
+      strokeCoverRef.current = unionPixelRect(strokeCoverRef.current, cellX, cellY, 1, 1, widthNow, heightNow);
+    };
+    if (dropped) {
+      data.set(before);
+      const tab = currentTab();
+      if (tab) tab.pixels = data;
+      const covered = strokeCoverRef.current;
+      if (covered) dirtyRef.current = unionPixelRect(dirtyRef.current, covered.x, covered.y, covered.w, covered.h, widthNow, heightNow);
+      const cells = symmetricStampCells(points, axis, span, contains);
+      for (const cell of cells) {
+        stamp(cell.x, cell.y);
+        cover(cell.x, cell.y);
+      }
+      symmetryCursorRef.current = symmetryCursorAfter(points, axis, span, contains);
+      return;
+    }
+    if (!appended) return;
+    const cursor = { mirror: symmetryCursorRef.current };
+    const cells = symmetryStepCells({ x, y }, cursor, axis, span, contains);
+    symmetryCursorRef.current = cursor.mirror;
+    for (const cell of cells) {
+      stamp(cell.x, cell.y);
+      cover(cell.x, cell.y);
+    }
   };
 
   const refreshUsed = () => {
@@ -4752,12 +4935,33 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     return true;
   };
 
+  const commitPixelEdits = (log: PixelEditLog) => {
+    if (log.count === 0) return;
+    const after = pixelsRef.current;
+    const id = currentTab()?.activeLayerId ?? "";
+    if (!id || historyPixelDiffPrefersFull(log.count, after.length)) {
+      const before = new Uint8ClampedArray(after);
+      if (!applyPixelEditLog(before, log, "before")) return;
+      if (!id) {
+        pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
+        return;
+      }
+      pushHistory(selectionRef.current, { mode: "layers", ids: [id], before: new Map([[id, { pixels: before }]]) });
+      return;
+    }
+    const diff = historyPixelDiffFromLog(id, log);
+    if (!diff) return;
+    pushHistory(selectionRef.current, { mode: "none" }, undefined, undefined, [diff]);
+  };
+
   const commitStrokeHistory = (): boolean => {
     const live = penLiveRef.current;
     penLiveRef.current = null;
     drawingRef.current = false;
     strokeBefore.current = null;
     strokePoints.current = [];
+    symmetryCursorRef.current = null;
+    strokeCoverRef.current = null;
     lastRef.current = null;
     if (!live || !live.layerId) return false;
     const image = activeImage();
@@ -4827,6 +5031,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
         drawingRef.current = true;
         lastRef.current = cell;
         strokePoints.current = [];
+        symmetryCursorRef.current = null;
+        strokeCoverRef.current = null;
         penLiveRef.current = snapshotPenLive(true);
         const mirroring = Boolean(symmetryRef.current) && (toolRef.current === "pen" || toolRef.current === "eraser");
         strokeBefore.current =
@@ -4991,6 +5197,12 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     if (renameIdRef.current || tabRenameIdRef.current || folderRenameIdRef.current) return;
     if (event.button === 1) {
       event.preventDefault();
+      return;
+    }
+    if ((toolRef.current === "hand" || handHoldRef.current) && tipDown(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      beginPan(event);
       return;
     }
     const editing = pasteRef.current != null || floatMoveRef.current?.mode === "menu" || (warpRef.current != null && warpRef.current.tabId === activeIdRef.current) || (trimRef.current != null && trimRef.current.tabId === activeIdRef.current);
@@ -5167,25 +5379,21 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       return;
     }
     if (toolRef.current === "fill") {
-      const before = new Uint8ClampedArray(pixelsRef.current);
+      const log = createPixelEditLog();
       let painted = 0;
       if (alphaEditRef.current) {
-        painted = floodAlpha(pixelsRef.current, spanRef.current, cell.x, cell.y, alphaByte(alphaStepRef.current), selectionRef.current);
+        painted = floodAlpha(pixelsRef.current, spanRef.current, cell.x, cell.y, alphaByte(alphaStepRef.current), selectionRef.current, log);
         if (painted > 0) noteAlpha();
       } else {
         const color = paintColor();
         if (!color) return;
-        painted = floodRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current);
+        painted = floodRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current, log);
         if (painted > 0) {
           noteUsed(color);
           notePaint(color);
         }
       }
-      if (painted > 0) {
-        const id = currentTab()?.activeLayerId;
-        if (id) pushPixelChange(id, before, pixelsRef.current);
-        else pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
-      }
+      if (painted > 0) commitPixelEdits(log);
       paint();
       scheduleSave();
       return;
@@ -5193,12 +5401,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     if (toolRef.current === "replace") {
       const color = paintColor();
       if (!color || color.a <= 0) return;
-      const before = new Uint8ClampedArray(pixelsRef.current);
-      const painted = replaceRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current);
+      const log = createPixelEditLog();
+      const painted = replaceRgb(pixelsRef.current, spanRef.current, cell.x, cell.y, color, selectionRef.current, log);
       if (painted <= 0) return;
-      const id = currentTab()?.activeLayerId;
-      if (id) pushPixelChange(id, before, pixelsRef.current);
-      else pushHistory(selectionRef.current, { mode: "all", beforeActive: before });
+      commitPixelEdits(log);
       noteUsed(color);
       notePaint(color);
       const tab = currentTab();
@@ -5210,6 +5416,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     drawingRef.current = true;
     lastRef.current = cell;
     strokePoints.current = [];
+    symmetryCursorRef.current = null;
+    strokeCoverRef.current = null;
     strokeInkRef.current = null;
     penLiveRef.current = snapshotPenLive(false);
     const mirroring = Boolean(symmetryRef.current) && (toolRef.current === "pen" || toolRef.current === "eraser");
@@ -5321,25 +5529,59 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     if (changed) paintTouched();
   };
 
-  const beginPan = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 1 || !readyRef.current) return;
-    if (pasteRef.current || warpRef.current || trimRef.current) return;
+  const beginPan = (event: ReactPointerEvent<HTMLElement>) => {
+    const hand = (toolRef.current === "hand" || handHoldRef.current) && tipDown(event) && !pickModeRef.current && !reducePreviewRef.current;
+    if (panDrag.current?.id === event.pointerId) return;
+    if ((event.button !== 1 && !hand) || !readyRef.current) return;
+    if (!hand && (pasteRef.current || warpRef.current || trimRef.current)) return;
     abandonEllipse(true);
     symmetryDrag.current = null;
     setSymmetryDraft(null);
     event.preventDefault();
     event.stopPropagation();
-    if (drawingRef.current || penLiveRef.current) {
+    if (!hand && (drawingRef.current || penLiveRef.current)) {
       if (commitStrokeHistory()) scheduleSave();
     } else drawingRef.current = false;
     lastRef.current = null;
     panDrag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: panRef.current.x, panY: panRef.current.y };
     setPanning(true);
+    if (hand) document.documentElement.classList.add("is-pixel-grabbing");
+    const host = stageRef.current;
     try {
-      event.currentTarget.setPointerCapture(event.pointerId);
+      (host ?? event.currentTarget).setPointerCapture(event.pointerId);
     } catch {
       /* the drag still ends on pointerup */
     }
+    if (!hand) return;
+    const pointerId = event.pointerId;
+    const move = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const drag = panDrag.current;
+      if (!drag || drag.id !== pointerId) return;
+      const next = { x: drag.panX + (ev.clientX - drag.x), y: drag.panY + (ev.clientY - drag.y) };
+      panRef.current = next;
+      setPan(next);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+      if (panWatch.current === stop) panWatch.current = null;
+    };
+    const up = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      stop();
+      if (panDrag.current?.id !== pointerId) return;
+      panDrag.current = null;
+      setPanning(false);
+      document.documentElement.classList.remove("is-pixel-grabbing");
+      scheduleSave();
+    };
+    panWatch.current?.();
+    panWatch.current = stop;
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
   };
 
   const movePan = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -5353,8 +5595,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
 
   const endPan = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (panDrag.current?.id !== event.pointerId) return;
+    panWatch.current?.();
     panDrag.current = null;
     setPanning(false);
+    document.documentElement.classList.remove("is-pixel-grabbing");
     scheduleSave();
   };
 
@@ -6345,7 +6589,9 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     if (pasteRef.current || warpRef.current || trimRef.current) return;
     const widthNow = sizeRef.current;
     const heightNow = heightRef.current;
-    if ((nextW > PIXEL_CANVAS_LIMIT && nextW !== widthNow) || (nextH > PIXEL_CANVAS_LIMIT && nextH !== heightNow)) return;
+    const widthKept = nextW === widthNow;
+    const heightKept = nextH === heightNow;
+    if ((!widthKept || !heightKept) && !newCanvasSize(widthKept ? PIXEL_CANVAS_MIN : nextW, heightKept ? PIXEL_CANVAS_MIN : nextH)) return;
     if (pixelsRef.current.length !== widthNow * heightNow * 4) return;
     canvasRef.current = {
       tabId,
@@ -6844,6 +7090,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const dropReducePreview = () => {
     const had = reducePreviewRef.current != null;
     reducePreviewRef.current = null;
+    reducePrepRef.current = null;
+    reducePaletteRef.current = null;
+    reduceDitherRef.current = null;
+    reduceEdgeRef.current = null;
     setReducePreview(null);
     setReduceConfirm(null);
     return had;
@@ -6987,53 +7237,95 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const previewFromSource = (count: ReducedCount, source: readonly ReducePreviewLayer[]): ReducePreview | null => {
     const tab = currentTab();
     if (!tab) return null;
-    const view: ReducePreviewLayer[] = source.map((layer) => ({
-      id: layer.id,
-      pixels: new Uint8ClampedArray(layer.pixels),
-      rest: cloneRest(layer.rest),
-    }));
+    const sources: Uint8ClampedArray[] = [];
+    for (const layer of source) {
+      sources.push(layer.pixels);
+      const rest = layer.rest;
+      if (rest && rest.width >= 1 && rest.height >= 1 && rest.pixels.length >= rest.width * rest.height * 4) sources.push(rest.pixels);
+    }
+    const prepared = prepareReduceWork(sources, reduceBrightnessRef.current, reduceContrastRef.current, reducePrepRef.current);
+    reducePrepRef.current = prepared.prep;
+    let gradedAt = 0;
+    const view: ReducePreviewLayer[] = source.map((layer) => {
+      const pixels = new Uint8ClampedArray(prepared.prep.graded[gradedAt] ?? layer.pixels);
+      gradedAt += 1;
+      const rest = layer.rest;
+      const restOk = rest != null && rest.width >= 1 && rest.height >= 1 && rest.pixels.length >= rest.width * rest.height * 4;
+      const nextRest = restOk
+        ? { x: rest.x, y: rest.y, width: rest.width, height: rest.height, pixels: new Uint8ClampedArray(prepared.prep.graded[gradedAt] ?? rest.pixels) }
+        : null;
+      if (restOk) gradedAt += 1;
+      return { id: layer.id, pixels, rest: nextRest };
+    });
     const buffers: Uint8ClampedArray[] = [];
     for (const layer of view) {
       buffers.push(layer.pixels);
       if (layer.rest) buffers.push(layer.rest.pixels);
     }
-    const brightness = reduceBrightnessRef.current;
-    const contrast = reduceContrastRef.current;
-    if (brightness !== 0 || contrast !== 0) {
-      for (const buffer of buffers) gradeReducePixels(buffer, brightness, contrast);
-    }
     const edgeOn = reduceEdgeOnRef.current && reduceEdgeStrengthRef.current > 0;
-    const graded: Uint8ClampedArray[] = [];
-    if (edgeOn) {
-      for (const layer of view) {
-        graded.push(new Uint8ClampedArray(layer.pixels));
-        if (layer.rest) graded.push(new Uint8ClampedArray(layer.rest.pixels));
-      }
-    }
-    const palette = planReducedImage(buffers, count, { hue: reduceHueChoice(), value: reduceValueOnRef.current });
+    const planned = prepareReducePalette(
+      prepared.prep,
+      count,
+      { hue: reduceHueChoice(), value: reduceValueOnRef.current },
+      reducePaletteRef.current,
+    );
+    reducePaletteRef.current = planned.cache;
+    const palette = planned.palette;
+    const storedPalette = planned.cache.palette;
+    if (reduceDitherRef.current && reduceDitherRef.current.palette !== storedPalette) reduceDitherRef.current = null;
     if (reduceDitherOnRef.current) {
       const width = sizeRef.current;
       const height = heightRef.current;
+      const plans: (CheckerDitherPlan | null)[] = [];
+      let gradedIndex = 0;
+      const paintDither = (pixels: Uint8ClampedArray, spanW: number, spanH: number, originX: number, originY: number) => {
+        const source = prepared.prep.graded[gradedIndex];
+        gradedIndex += 1;
+        if (!source) return;
+        const ready = prepareCheckerDither(source, spanW, spanH, storedPalette, originX, originY, reduceDitherRef.current?.plans[plans.length] ?? null);
+        plans.push(ready.plan);
+        if (ready.plan) applyCheckerDitherPlan(pixels, ready.plan, reduceDitherStrengthRef.current);
+      };
       for (const layer of view) {
-        applyCheckerDither(layer.pixels, width, height, palette, 0, 0, reduceDitherStrengthRef.current);
-        if (layer.rest) applyCheckerDither(layer.rest.pixels, layer.rest.width, layer.rest.height, palette, layer.rest.x, layer.rest.y, reduceDitherStrengthRef.current);
+        paintDither(layer.pixels, width, height, 0, 0);
+        if (layer.rest) paintDither(layer.rest.pixels, layer.rest.width, layer.rest.height, layer.rest.x, layer.rest.y);
       }
+      reduceDitherRef.current = { palette: storedPalette, plans };
     } else {
       applyReducedImage(buffers, palette);
+    }
+    const dithered = reduceDitherOnRef.current;
+    const ditherStrength = reduceDitherStrengthRef.current;
+    if (
+      reduceEdgeRef.current &&
+      (reduceEdgeRef.current.palette !== storedPalette ||
+        reduceEdgeRef.current.dithered !== dithered ||
+        reduceEdgeRef.current.ditherStrength !== ditherStrength)
+    ) {
+      reduceEdgeRef.current = null;
     }
     if (edgeOn) {
       const width = sizeRef.current;
       const height = heightRef.current;
-      let gradedIndex = 0;
+      const plans: (EdgePreservePlan | null)[] = [];
+      let edgeIndex = 0;
+      const paintEdge = (pixels: Uint8ClampedArray, spanW: number, spanH: number, originX: number, originY: number) => {
+        const source = prepared.prep.graded[edgeIndex];
+        const previous = reduceEdgeRef.current?.plans[plans.length] ?? null;
+        edgeIndex += 1;
+        if (!source) {
+          plans.push(null);
+          return;
+        }
+        const ready = prepareEdgePreserve(pixels, source, spanW, spanH, storedPalette, dithered, ditherStrength, originX, originY, previous);
+        plans.push(ready.plan);
+        if (ready.plan) applyEdgePreservePlan(pixels, source, ready.plan, reduceEdgeStrengthRef.current);
+      };
       for (const layer of view) {
-        const layerSource = graded[gradedIndex];
-        gradedIndex += 1;
-        if (layerSource) applyEdgePreserve(layer.pixels, layerSource, width, height, palette, reduceEdgeStrengthRef.current);
-        if (!layer.rest) continue;
-        const restSource = graded[gradedIndex];
-        gradedIndex += 1;
-        if (restSource) applyEdgePreserve(layer.rest.pixels, restSource, layer.rest.width, layer.rest.height, palette, reduceEdgeStrengthRef.current);
+        paintEdge(layer.pixels, width, height, 0, 0);
+        if (layer.rest) paintEdge(layer.rest.pixels, layer.rest.width, layer.rest.height, layer.rest.x, layer.rest.y);
       }
+      reduceEdgeRef.current = { palette: storedPalette, dithered, ditherStrength, plans };
     }
     return { tabId: tab.id, count, palette, source: source.map((layer) => ({ id: layer.id, pixels: layer.pixels, rest: layer.rest })), view };
   };
@@ -7110,6 +7402,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     tab.pngDirty = true;
     const palette = cloneReducedPalette(preview.palette) ?? preview.palette;
     reducePreviewRef.current = null;
+    reducePrepRef.current = null;
+    reducePaletteRef.current = null;
+    reduceDitherRef.current = null;
+    reduceEdgeRef.current = null;
     setReducePreview(null);
     publishReduced(palette, true);
     const initial = cloneReducedPalette(palette);
@@ -7233,6 +7529,10 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     reduceEdgeOnRef.current = false;
     reduceEdgeStrengthRef.current = 100;
     reduceDialogRef.current = null;
+    reducePrepRef.current = null;
+    reducePaletteRef.current = null;
+    reduceDitherRef.current = null;
+    reduceEdgeRef.current = null;
     setReduceDialog(null);
     setReduceConfirm(null);
     setReduceHueLive(null);
@@ -8601,7 +8901,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     const current = askRef.current;
     if (!current || current.kind !== "import" || !readyRef.current) return;
     const square = clampCanvasEdge(importEdge);
-    if (!square || square > PIXEL_CANVAS_LIMIT) {
+    if (square == null || !newCanvasSize(square, square)) {
       notify("このサイズでは新しいキャンバスを作れません。今のキャンバスは変えていません。");
       return;
     }
@@ -8627,7 +8927,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     if (!current || current.kind !== "import" || !detail || !readyRef.current) return;
     const fitted = detail.mode === "fit";
     const square = fitted ? null : clampCanvasEdge(detail.edge);
-    if (!fitted && (square == null || square > PIXEL_CANVAS_LIMIT)) {
+    if (!fitted && (square == null || !newCanvasSize(square, square))) {
       notify("このサイズでは新しいキャンバスを作れません。今のキャンバスは変えていません。");
       return;
     }
@@ -8816,6 +9116,22 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     scheduleSave();
   };
 
+  const tabGapDrop = (scroller: HTMLElement, y: number): PixelTabDrop | null => {
+    const rows = [...scroller.querySelectorAll("[data-pixel-tab], [data-pixel-folder]")].filter((row): row is HTMLElement => row instanceof HTMLElement);
+    let above: HTMLElement | null = null;
+    for (const row of rows) {
+      if (row.getBoundingClientRect().bottom <= y + 0.5) above = row;
+      else break;
+    }
+    if (!above) return null;
+    const aboveTab = above.dataset.pixelTab;
+    if (aboveTab && above.classList.contains("is-nested")) return { kind: "after", id: aboveTab };
+    const last = rows[rows.length - 1];
+    if (above === last && y > above.getBoundingClientRect().bottom) return { kind: "end" };
+    if (aboveTab) return { kind: "after", id: aboveTab };
+    return null;
+  };
+
   const tabUnder = (x: number, y: number): PixelTabDrop | null => {
     const hit = document.elementFromPoint(x, y);
     if (!(hit instanceof Element)) return null;
@@ -8826,14 +9142,14 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       return { kind: "into", folderId: folder.dataset.pixelFolder };
     }
     const tab = hit.closest("[data-pixel-tab]");
-    if (tab instanceof HTMLElement && tab.dataset.pixelTab) return { kind: "before", id: tab.dataset.pixelTab };
-    if (hit.closest("[data-pixel-tab-end]")) return { kind: "end" };
-    const scroller = hit.closest(".pixel-tabs");
-    if (scroller instanceof HTMLElement) {
-      const rows = scroller.querySelectorAll("[data-pixel-tab], [data-pixel-folder]");
-      const last = rows[rows.length - 1];
-      if (last instanceof HTMLElement && y > last.getBoundingClientRect().bottom) return { kind: "end" };
+    if (tab instanceof HTMLElement && tab.dataset.pixelTab) {
+      const rect = tab.getBoundingClientRect();
+      const id = tab.dataset.pixelTab;
+      if (y >= rect.top + rect.height / 2) return { kind: "after", id };
+      return { kind: "before", id };
     }
+    const scroller = hit.closest(".pixel-tabs");
+    if (scroller instanceof HTMLElement) return tabGapDrop(scroller, y);
     return null;
   };
 
@@ -8987,8 +9303,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   const addTab = () => {
     if (!readyRef.current || askRef.current) return;
     storeActive();
-    const edge = isPixelSize(sizeRef.current) && sizeRef.current === heightRef.current ? sizeRef.current : 64;
-    const tab = makeTab(Math.min(edge, PIXEL_CANVAS_LIMIT), tabsRef.current.map((entry) => entry.name));
+    const tab = makeTab(newTabEdge(sizeRef.current, heightRef.current), tabsRef.current.map((entry) => entry.name));
     tabsRef.current = [...tabsRef.current, tab];
     showTab(tab);
     syncSheet();
@@ -10011,7 +10326,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
     const startW = layerWidthRef.current;
     const move = (pointer: PointerEvent) => {
       const next = Math.round(startW + (startX - pointer.clientX));
-      const clamped = Math.max(256, Math.min(320, next));
+      const clamped = Math.max(216, Math.min(320, next));
       pixelLayerWidth = clamped;
       layerWidthRef.current = clamped;
       setLayerWidth(clamped);
@@ -10172,7 +10487,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
   return (
     <section
       ref={paneRef}
-      className={["canvas-pane", "pixel-pane", pickMode ? "is-marker-studio" : "", panning ? "is-panning" : "", layerMoving ? "is-layer-moving" : "", reducePreview ? "is-reduce-preview" : ""].filter(Boolean).join(" ")}
+      className={["canvas-pane", "pixel-pane", pickMode ? "is-marker-studio" : "", (tool === "hand" || handHold) && !pickMode ? "is-hand" : "", handHold ? "is-space-hand" : "", panning ? "is-panning" : "", layerMoving ? "is-layer-moving" : "", reducePreview ? "is-reduce-preview" : ""].filter(Boolean).join(" ")}
       data-tool={tool}
       aria-label={pickMode ? "マーカー設置モード" : "ピクセル"}
       onPointerDown={(event) => event.stopPropagation()}
@@ -10236,7 +10551,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
               透明度反映 {alphaOn ? "ON" : "OFF"}
             </button>
           ) : null}
-          <div className="pixel-zoom pixel-ground">
+          <div className={`pixel-split-control pixel-ground-split is-${backdrop}`}>
             <span className="pixel-ground-label">下地色</span>
             <select
               className="pixel-ground-menu"
@@ -10256,7 +10571,8 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
         </div>
         <div className="pixel-top-cluster">
           <div className="pixel-zoom" role="group" aria-label="表示倍率">
-            <div className="pixel-zoom-split">
+            <div className="pixel-zoom-split pixel-split-control">
+            <HoverTip text="縮小">
               <button
                 type="button"
                 className={zoomFlash === "out" ? "is-flash" : undefined}
@@ -10269,8 +10585,21 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
                   scheduleSave();
                 }}
               >
-                縮小
+                －
               </button>
+            </HoverTip>
+            <HoverTip text="画面にフィットさせる">
+              <button
+                type="button"
+                onClick={() => {
+                  fitCanvas();
+                  scheduleSave();
+                }}
+              >
+                フィット
+              </button>
+            </HoverTip>
+            <HoverTip text="拡大">
               <button
                 type="button"
                 className={zoomFlash === "in" ? "is-flash" : undefined}
@@ -10283,19 +10612,11 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
                   scheduleSave();
                 }}
               >
-                拡大
+                ＋
               </button>
+            </HoverTip>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              fitCanvas();
-              scheduleSave();
-            }}
-          >
-            画面フィット
-          </button>
           <button
             type="button"
             className={mirrorView ? "is-on" : undefined}
@@ -10307,6 +10628,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
           </button>
         </div>
         <div className="pixel-top-cluster">
+          <HoverTip text="キャンバスサイズを変更">
           <button
             type="button"
             className={canvasDraft ? "is-on" : undefined}
@@ -10320,8 +10642,9 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
               beginCanvas();
             }}
           >
-            キャンバスサイズ
+            サイズ変更
           </button>
+          </HoverTip>
           <button
             type="button"
             className="is-danger"
@@ -10425,7 +10748,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
             key={entry.id}
             type="button"
             ref={entry.id === "select" ? selectToolRef : undefined}
-            className={[tool === entry.id ? "is-on" : "", entry.id === "move" ? "is-move" : ""].filter(Boolean).join(" ") || undefined}
+            className={[tool === entry.id && !handHold ? "is-on" : "", entry.id === "move" ? "is-move" : ""].filter(Boolean).join(" ") || undefined}
             aria-pressed={tool === entry.id}
             data-pixel-tool={entry.id}
             onClick={() => {
@@ -10441,6 +10764,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
                 return;
               }
               setShapeOpen(false);
+              toolRef.current = entry.id;
               setTool(entry.id);
               if (entry.id === "move" && selectionRef.current && !floatMoveRef.current) beginFloat("tool");
             }}
@@ -10454,11 +10778,34 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
             {entry.label}
           </button>
         ))}
+        <button
+          type="button"
+          className={tool === "hand" || handHold ? "is-on is-hand" : "is-hand"}
+          aria-pressed={tool === "hand"}
+          data-pixel-tool="hand"
+          onClick={() => {
+            moveRef.current = null;
+            setLayerMoving(false);
+            abandonEllipse(true);
+            symmetryDrag.current = null;
+            setSymmetryDraft(null);
+            setShapeOpen(false);
+            toolRef.current = "hand";
+            setTool("hand");
+          }}
+        >
+          <svg className="pixel-tool-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 11.2V7.4a1.35 1.35 0 0 1 2.7 0" />
+            <path d="M10.7 10.6V5.2a1.35 1.35 0 0 1 2.7 0V11" />
+            <path d="M13.4 10.4V6.8a1.35 1.35 0 0 1 2.7 0v6.4c0 3.3-2.1 5.6-5.5 5.6h-.7c-2.6 0-4.3-1.2-5.1-3.2L4.4 12.4a1.25 1.25 0 0 1 2.2-1.2L8 13.6" />
+          </svg>
+          手のひら
+        </button>
         </div>
         <div className={stampOpen ? "pixel-stamp-pane is-open" : "pixel-stamp-pane"} aria-label="スタンプ" onPointerDown={(event) => event.stopPropagation()}>
           <button
             type="button"
-            className={tool === "stamp" ? "is-on" : undefined}
+            className={tool === "stamp" && !handHold ? "is-on" : undefined}
             aria-pressed={tool === "stamp"}
             aria-expanded={stampOpen}
             onClick={() => {
@@ -10468,6 +10815,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
               symmetryDrag.current = null;
               setSymmetryDraft(null);
               setShapeOpen(false);
+              toolRef.current = "stamp";
               setTool("stamp");
               setStampOpen((open) => !open);
             }}
@@ -10942,12 +11290,14 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
         <div className="pixel-tool-rows">
           <div className="pixel-tools pixel-menu-line pixel-menu-grouped" role="toolbar" aria-label="編集操作">
             <div className="pixel-menu-pack">
+              <div className="pixel-split-control pixel-history-split">
               <button type="button" className="is-history" disabled={!ready || ask !== null || !canUndo || liveWarp !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} onClick={undoPixels}>
                 戻す
               </button>
               <button type="button" className="is-history" disabled={!ready || ask !== null || !canRedo || liveWarp !== null || canvasDraft !== null || liveTrim !== null || reducePreview != null} onClick={redoPixels}>
                 やり直す
               </button>
+              </div>
             </div>
             <div className="pixel-menu-pack">
               <button type="button" className={perfect ? "is-on" : undefined} aria-pressed={perfect} onClick={() => setPerfect((current) => !current)}>
@@ -11198,9 +11548,11 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
                         </button>
                       ))}
                     </span>
-                    <button type="button" className="pixel-reduce-open" aria-haspopup="dialog" title="減色" onClick={openReduceDialog}>
-                      減色
-                    </button>
+                    <HoverTip text="色数を限定した減色モードに切り替え">
+                      <button type="button" className="pixel-reduce-open" aria-haspopup="dialog" onClick={openReduceDialog}>
+                        減色
+                      </button>
+                    </HoverTip>
                   </>
                 )}
               </div>
@@ -11467,16 +11819,16 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       </div>
       </div>
       <div className="pixel-layer-split" role="separator" aria-orientation="vertical" aria-label="レイヤー一覧の幅" onPointerDown={beginLayerWidth} />
-      <div className="pixel-side" style={{ width: Math.max(256, layerWidth) }}>
+      <div className="pixel-side" style={{ width: Math.max(216, layerWidth) }}>
       <div className={sampleFolded ? "pixel-overview is-folded" : "pixel-overview"}>
         <div className="pixel-fold-bar">
           <span>ドット見本</span>
-          <button type="button" aria-expanded={!sampleFolded} aria-label={sampleFolded ? "ドット見本を開く" : "ドット見本を畳む"} onClick={() => setSampleFolded((current) => !current)}>
-            {sampleFolded ? "開く" : "畳む"}
+          <button type="button" className="pixel-fold-icon" aria-expanded={!sampleFolded} aria-label={sampleFolded ? "ドット見本を開く" : "ドット見本を畳む"} title={sampleFolded ? "展開する" : "畳む"} onClick={() => setSampleFolded((current) => !current)}>
+            <PixelFoldMark folded={sampleFolded} />
           </button>
         </div>
         <div className="pixel-overview-frame">
-          <canvas ref={overviewRef} className="pixel-overview-canvas" width={size} height={height} aria-label="キャンバス全体のプレビュー" />
+          <canvas ref={overviewRef} className="pixel-overview-canvas" aria-label="キャンバス全体のプレビュー" />
         </div>
       </div>
       <aside className="pixel-layers" aria-label="レイヤー">
@@ -11485,7 +11837,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
           <button type="button" onClick={addLayer} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || reducePreview != null}>
             追加
           </button>
-          <button type="button" className={pickMode ? "is-on" : undefined} aria-pressed={pickMode} aria-label="マーカー設置モード" onClick={enterLayerPicks} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || reducePreview != null}>
+          <button type="button" hidden className={pickMode ? "is-on" : undefined} aria-pressed={pickMode} aria-label="マーカー設置モード" onClick={enterLayerPicks} disabled={!ready || ask !== null || paste !== null || liveWarp !== null || liveCanvas !== null || liveTrim !== null || floatMove !== null || reducePreview != null}>
             マーカー
           </button>
         </div>
@@ -11695,9 +12047,9 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
       </aside>
         <div className={tabsFolded ? "pixel-tab-col is-folded" : "pixel-tab-col"}>
           <div className="pixel-fold-bar">
-            <span>タブ</span>
-            <button type="button" aria-expanded={!tabsFolded} aria-label={tabsFolded ? "タブ一覧を開く" : "タブ一覧を畳む"} onClick={toggleTabFold}>
-              {tabsFolded ? "開く" : "畳む"}
+            <span>キャンバス</span>
+            <button type="button" className="pixel-fold-icon" aria-expanded={!tabsFolded} aria-label={tabsFolded ? "タブ一覧を開く" : "タブ一覧を畳む"} title={tabsFolded ? "展開する" : "畳む"} onClick={toggleTabFold}>
+              <PixelFoldMark folded={!tabsFolded} />
             </button>
           </div>
           <input
@@ -11714,12 +12066,11 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
           />
           <div className="pixel-tab-board">
             <div className="pixel-tab-head">
-              <p>キャンバス</p>
               <button type="button" disabled={!ready || ask !== null} onClick={addTab}>
-                新規キャンバス
+                ＋キャンバス
               </button>
               <button type="button" disabled={!ready || ask !== null} onClick={addFolder}>
-                新規フォルダ
+                ＋フォルダ
               </button>
             </div>
             <aside className="pixel-tabs" aria-label="キャンバス">
@@ -11815,7 +12166,7 @@ export function PixelBoard({ onMarkerStudio }: { onMarkerStudio?: (on: boolean) 
             ) : (
               <div
                 key={row.id}
-                className={["pixel-tab", row.nested ? "is-nested" : "", row.id === activeId ? "is-on" : "", tabOver?.kind === "before" && tabOver.id === row.id ? "is-drop" : ""].filter(Boolean).join(" ")}
+                className={["pixel-tab", row.nested ? "is-nested" : "", row.id === activeId ? "is-on" : "", tabOver?.kind === "before" && tabOver.id === row.id ? "is-drop" : "", tabOver?.kind === "after" && tabOver.id === row.id ? "is-drop-after" : ""].filter(Boolean).join(" ")}
                 data-pixel-tab={row.id}
                 onContextMenu={(event) => {
                   event.preventDefault();

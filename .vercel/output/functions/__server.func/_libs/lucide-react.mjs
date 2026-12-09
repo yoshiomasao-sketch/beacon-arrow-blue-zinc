@@ -187,19 +187,6 @@ var Copy = createLucideIcon("copy", [["rect", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Crop = createLucideIcon("crop", [["path", {
-	d: "M6 2v14a2 2 0 0 0 2 2h14",
-	key: "ron5a4"
-}], ["path", {
-	d: "M18 22V8a2 2 0 0 0-2-2H2",
-	key: "7s9ehn"
-}]]);
-/**
-* @license lucide-react v0.510.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var Download = createLucideIcon("download", [
 	["path", {
 		d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4",
@@ -358,6 +345,46 @@ var ImagePlus = createLucideIcon("image-plus", [
 		cy: "9",
 		r: "2",
 		key: "af1f0g"
+	}]
+]);
+/**
+* @license lucide-react v0.510.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Palette = createLucideIcon("palette", [
+	["path", {
+		d: "M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z",
+		key: "e79jfc"
+	}],
+	["circle", {
+		cx: "13.5",
+		cy: "6.5",
+		r: ".5",
+		fill: "currentColor",
+		key: "1okk4w"
+	}],
+	["circle", {
+		cx: "17.5",
+		cy: "10.5",
+		r: ".5",
+		fill: "currentColor",
+		key: "f64h9f"
+	}],
+	["circle", {
+		cx: "6.5",
+		cy: "12.5",
+		r: ".5",
+		fill: "currentColor",
+		key: "qy21gx"
+	}],
+	["circle", {
+		cx: "8.5",
+		cy: "7.5",
+		r: ".5",
+		fill: "currentColor",
+		key: "fotxhn"
 	}]
 ]);
 /**
@@ -577,52 +604,6 @@ var TriangleAlert = createLucideIcon("triangle-alert", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Volume2 = createLucideIcon("volume-2", [
-	["path", {
-		d: "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
-		key: "uqj9uw"
-	}],
-	["path", {
-		d: "M16 9a5 5 0 0 1 0 6",
-		key: "1q6k2b"
-	}],
-	["path", {
-		d: "M19.364 18.364a9 9 0 0 0 0-12.728",
-		key: "ijwkga"
-	}]
-]);
-/**
-* @license lucide-react v0.510.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var VolumeX = createLucideIcon("volume-x", [
-	["path", {
-		d: "M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z",
-		key: "uqj9uw"
-	}],
-	["line", {
-		x1: "22",
-		x2: "16",
-		y1: "9",
-		y2: "15",
-		key: "1ewh16"
-	}],
-	["line", {
-		x1: "16",
-		x2: "22",
-		y1: "9",
-		y2: "15",
-		key: "5ykzw1"
-	}]
-]);
-/**
-* @license lucide-react v0.510.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var Waves = createLucideIcon("waves", [
 	["path", {
 		d: "M2 6c.6.5 1.2 1 2.5 1C7 7 7 5 9.5 5c2.6 0 2.4 2 5 2 2.5 0 2.5-2 5-2 1.3 0 1.9.5 2.5 1",
@@ -638,4 +619,4 @@ var Waves = createLucideIcon("waves", [
 	}]
 ]);
 //#endregion
-export { Ban as A, Crop as C, ChevronLeft as D, ChevronRight as E, ChevronDown as O, Download as S, ClipboardPaste as T, FolderPlus as _, Trash2 as a, EyeOff as b, Play as c, PanelRightClose as d, PanelLeftOpen as f, Folder as g, Heart as h, TriangleAlert as i, Check as k, Pencil as l, ImagePlus as m, VolumeX as n, Star as o, PanelLeftClose as p, Volume2 as r, Shuffle as s, Waves as t, PanelRightOpen as u, FileDown as v, Copy as w, Droplet as x, Eye as y };
+export { ClipboardPaste as C, Check as D, ChevronDown as E, Ban as O, Copy as S, ChevronLeft as T, FileDown as _, Shuffle as a, Droplet as b, PanelRightOpen as c, PanelLeftClose as d, Palette as f, FolderPlus as g, Folder as h, Star as i, PanelRightClose as l, Heart as m, TriangleAlert as n, Play as o, ImagePlus as p, Trash2 as r, Pencil as s, Waves as t, PanelLeftOpen as u, Eye as v, ChevronRight as w, Download as x, EyeOff as y };

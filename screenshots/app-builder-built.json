@@ -7,9 +7,9 @@
       "status": 200,
       "title": "ポートフォリオΔ",
       "hasCanvas": false,
-      "bodyTextLen": 327,
-      "bodyTextHash": "a036068654a5a33bd42408ac104c0ee87e4bd8866a577c24e41c8f7ad576899d",
-      "bodyTextPrefix": "フォルダ 作成 コピーフォルダ 貼りつけ すべての画像 0 ファイル一覧 このフォルダにファイルはありません タブ 1 2 3 ",
+      "bodyTextLen": 280,
+      "bodyTextHash": "552bc58029922b932ae2a743a18ac6a67bcb7a6be4c0724bdfb299855c6e4ee9",
+      "bodyTextPrefix": "1 2 3 シャッフル 日付順ソート 昇順 降順 拡大 縮小 透過背景 透明 白 黒 緑 のみ スライドショー キャンバス ピク",
       "horizontalOverflow": false,
       "consoleErrors": [],
       "pageErrors": [],
@@ -21,9 +21,9 @@
       "status": 200,
       "title": "ポートフォリオΔ",
       "hasCanvas": false,
-      "bodyTextLen": 249,
-      "bodyTextHash": "3121fe0b5e24bbec02305cb97c735ea04aba76112f84a94f1b7388ae42b74f3b",
-      "bodyTextPrefix": "フォルダ 作成 コピーフォルダ 貼りつけ すべての画像 0 ファイル一覧 このフォルダにファイルはありません タブ 昇順 降順 ",
+      "bodyTextLen": 225,
+      "bodyTextHash": "a913f2fa7209263db1b6ce5e42272ef18e33d4bbd1782ae000069113f3761206",
+      "bodyTextPrefix": "シャッフル 日付順ソート 昇順 降順 拡大 縮小 透過背景 透明 白 黒 緑 のみ スライドショー バックアップ 保存 復元 詳",
       "horizontalOverflow": false,
       "consoleErrors": [],
       "pageErrors": [],
@@ -33,9 +33,6 @@
   "brandWarnings": [],
   "authWarnings": [],
   "verdictFile": "/workspace/screenshots/app-builder-built.json",
-  "divergesFromBaseline": true,
-  "baselineReasons": [
-    "desktop: body text replaced (similar length, page start changed)",
-    "mobile: body text changed (130 -> 249 chars, hash mismatch)"
-  ]
+  "divergesFromBaseline": false,
+  "baselineReasons": []
 }

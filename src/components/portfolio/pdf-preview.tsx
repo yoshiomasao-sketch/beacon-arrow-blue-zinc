@@ -18,11 +18,13 @@ export function PdfPreview({
   items,
   columns,
   onOpenChange,
+  note,
 }: {
   open: boolean;
   items: ImageMeta[];
   columns: number;
   onOpenChange: (open: boolean) => void;
+  note?: string;
 }) {
   const [orientation, setOrientation] = useState<PageOrientation>("portrait");
   const [mode, setMode] = useState<PdfMode>("fit");
@@ -71,7 +73,7 @@ export function PdfPreview({
             <div>
               <Dialog.Title className="font-medium">PDFプレビュー</Dialog.Title>
               <Dialog.Description className="text-sm text-ink-muted">
-                {favoritesOnly ? "お気に入りだけを出力します。" : "フォルダ内の画像を出力します。"}
+                {note ? note : favoritesOnly ? "お気に入りだけを出力します。" : "フォルダ内の画像を出力します。"}
                 {mode === "fit"
                   ? "用紙を埋めるように並べ直します。画面の順番と大きさは変わりません。"
                   : "いまの順番と表示サイズの関係を保って、A4に収めます。"}

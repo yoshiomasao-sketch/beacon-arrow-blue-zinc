@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ChevronLeft, ChevronRight, Droplet, Eye, EyeOff, Heart, Pencil, Play, Star, Waves } from "lucide-react";
+import { Droplet, Eye, EyeOff, Heart, Palette, Pencil, Play, Star, Waves } from "lucide-react";
 import { createPortal } from "react-dom";
 import { ImageInk, settledInk } from "@/components/portfolio/ink-layer";
 import { LiquidLayer, type LiquidHandle } from "@/components/portfolio/liquid-layer";
@@ -13,6 +13,7 @@ import { createPickMarker, nextPickId, normalizeDotPicks, PICK_BRUSH_MAX, PICK_B
 import { VectorField } from "@/components/portfolio/vector-field";
 import { EffectField } from "@/components/portfolio/effect-field";
 import { Button } from "@/components/ui/button";
+import { HoverTip } from "@/components/portfolio/hover-tip";
 import { readPixels } from "@/lib/portfolio/db";
 import { cachedExternalUrl, cachedOriginal, beginOwnFileDrag, endOwnFileDrag, hideNativeDragImage, offerOriginal, rememberExternalUrl, writeLibraryDrag, writeOriginalDrag } from "@/lib/portfolio/export-file";
 import {
@@ -34,6 +35,7 @@ import {
   incomingSlideVisible,
   isZoomed,
   lightboxGestureAction,
+  neighborDisplayEdge,
   panEdges,
   parkedX,
   pinchRelease,
@@ -456,6 +458,45 @@ function DotControl({
   );
 }
 
+function movingPicture(meta: ImageMeta | null | undefined): boolean {
+  return Boolean(meta && (meta.animated || meta.mime.startsWith("video/")));
+}
+
+function decodeUrl(url: string): Promise<void> {
+  const image = new Image();
+  image.src = url;
+  if (typeof image.decode === "function") return image.decode().catch(() => undefined);
+  return new Promise((resolve) => {
+    image.onload = () => resolve();
+    image.onerror = () => resolve();
+  });
+}
+
+/** Still preview for a neighbor. The full decode is closed before the blob is returned. */
+async function stillPreview(blob: Blob, longEdge: number): Promise<Blob> {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const long = Math.max(bitmap.width, bitmap.height);
+    if (!(long > longEdge)) return blob;
+    const scale = longEdge / long;
+    const width = Math.max(1, Math.round(bitmap.width * scale));
+    const height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return blob;
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    const type = blob.type === "image/jpeg" ? "image/jpeg" : "image/png";
+    const preview = await new Promise<Blob | null>((resolve) => canvas.toBlob((next) => resolve(next), type, 0.82));
+    canvas.width = 0;
+    canvas.height = 0;
+    return preview ?? blob;
+  } finally {
+    bitmap.close();
+  }
+}
+
 export function Lightbox({
   item,
   index,
@@ -463,6 +504,7 @@ export function Lightbox({
   prev = null,
   next = null,
   onClose,
+  onSimilar,
   onStep,
   onToggleFavorite,
   tags = [],
@@ -479,6 +521,7 @@ export function Lightbox({
   prev?: ImageMeta | null;
   next?: ImageMeta | null;
   onClose: () => void;
+  onSimilar?: (id: string) => void;
   onStep: (delta: number) => void;
   onToggleFavorite: (id: string) => void;
   tags?: Tag[];
@@ -491,11 +534,15 @@ export function Lightbox({
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [contentNode, setContentNode] = useState<HTMLDivElement | null>(null);
+  const bindContent = useCallback((node: HTMLDivElement | null) => {
+    contentRef.current = node;
+    setContentNode((current) => (current === node ? current : node));
+  }, []);
   const [urlTick, setUrlTick] = useState(0);
   const [failed, setFailed] = useState(false);
   const [frame, setFrame] = useState<Frame | null>(null);
   const [stageBox, setStageBox] = useState({ width: 0, height: 0 });
-  const [hot, setHot] = useState<"prev" | "next" | null>(null);
   const [phone, setPhone] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 899px)").matches);
   const [frameFor, setFrameFor] = useState<string | null>(null);
   const frameBackRef = useRef<(() => void) | null>(null);
@@ -782,6 +829,10 @@ export function Lightbox({
   const shownIdRef = useRef(item?.id ?? null);
   const itemRef = useRef(item);
   itemRef.current = item;
+  const prevRef = useRef(prev);
+  const nextRef = useRef(next);
+  prevRef.current = prev;
+  nextRef.current = next;
   if ((item?.id ?? null) !== puruItemId) {
     window.clearTimeout(puruSaveTimer.current);
     puruSaveTimer.current = 0;
@@ -1012,6 +1063,7 @@ export function Lightbox({
   const dragTimer = useRef(0);
   const dragFrame = useRef(0);
   const dragRef = useRef<Drag>(DRAG_REST);
+  const dragAnimRef = useRef(false);
   const pendingEnter = useRef<Drag | null>(null);
   const tiltTimer = useRef(0);
   const tiltHold = useRef<Tilt | null>(null);
@@ -1060,7 +1112,11 @@ export function Lightbox({
   const meshSurfaceRef = useRef<HTMLCanvasElement | null>(null);
   const gifAbort = useRef<AbortController | null>(null);
   const urls = useRef(new Map<string, string>());
+  const lightUrls = useRef(new Map<string, string>());
   const loadingUrls = useRef(new Set<string>());
+  const loadToken = useRef(new Map<string, number>());
+  const viewerOpen = useRef(true);
+  const slideWindow = useRef({ current: null as string | null, prev: null as string | null, next: null as string | null, phone: false });
   const slideDir = useRef<-1 | 0 | 1>(0);
   const settleEnter = useRef(false);
   const leavingRef = useRef(false);
@@ -1220,8 +1276,11 @@ export function Lightbox({
       stopShakeRef.current();
       pcStop.current?.();
       window.clearTimeout(infoTapTimer.current);
+      viewerOpen.current = false;
       for (const objectUrl of urls.current.values()) URL.revokeObjectURL(objectUrl);
       urls.current.clear();
+      for (const objectUrl of lightUrls.current.values()) URL.revokeObjectURL(objectUrl);
+      lightUrls.current.clear();
     };
   }, []);
 
@@ -1636,37 +1695,134 @@ export function Lightbox({
   const prevId = prev?.id ?? null;
   const nextId = next?.id ?? null;
 
+  dragAnimRef.current = dragAnim;
+  slideWindow.current = { current: itemId, prev: prevId, next: nextId, phone };
+
   useEffect(() => {
     if (!itemId) return;
-    let cancelled = false;
-    setHot(null);
     setFailed(false);
-    const ids = [itemId];
-    if (phone && prevId && prevId !== itemId) ids.push(prevId);
-    if (phone && nextId && nextId !== itemId && nextId !== prevId) ids.push(nextId);
-    for (const id of ids) {
-      if (urls.current.has(id) || loadingUrls.current.has(id)) continue;
-      loadingUrls.current.add(id);
-      readPixels(id, "original")
-        .then((blob) => {
-          loadingUrls.current.delete(id);
-          if (!blob) {
-            if (!cancelled && id === itemId) setFailed(true);
+    const stage = stageRef.current;
+    const stageW = stage && stage.clientWidth > 0 ? stage.clientWidth : window.innerWidth;
+    const stageH = stage && stage.clientHeight > 0 ? stage.clientHeight : window.innerHeight;
+    const dpr = window.devicePixelRatio || 1;
+    const phoneNow = phone;
+    const keep = new Set<string>();
+    keep.add(itemId);
+    if (phoneNow && prevId) keep.add(prevId);
+    if (phoneNow && nextId) keep.add(nextId);
+    for (const [id, held] of urls.current) {
+      if (keep.has(id)) continue;
+      urls.current.delete(id);
+      URL.revokeObjectURL(held);
+    }
+    for (const [id, held] of lightUrls.current) {
+      if (keep.has(id)) continue;
+      lightUrls.current.delete(id);
+      URL.revokeObjectURL(held);
+    }
+
+    const publish = () => {
+      if (viewerOpen.current) setUrlTick((tick) => tick + 1);
+    };
+    const releaseOriginal = (id: string) => {
+      window.setTimeout(() => {
+        if (!viewerOpen.current) return;
+        if (dragAnimRef.current || Math.abs(dragRef.current.x) > 0.5) {
+          releaseOriginal(id);
+          return;
+        }
+        const win = slideWindow.current;
+        if (id === win.current || !lightUrls.current.has(id)) return;
+        const held = urls.current.get(id);
+        if (!held) return;
+        urls.current.delete(id);
+        URL.revokeObjectURL(held);
+        publish();
+      }, SWIPE_ANIM_MS);
+    };
+    const begin = (id: string, role: "original" | "light") => {
+      const key = `${role}:${id}`;
+      const token = (loadToken.current.get(key) ?? 0) + 1;
+      loadToken.current.set(key, token);
+      loadingUrls.current.add(key);
+      return { key, token, current: () => loadToken.current.get(key) === token && viewerOpen.current };
+    };
+    const finish = (key: string) => loadingUrls.current.delete(key);
+
+    const loadOriginal = (meta: ImageMeta) => {
+      if (urls.current.has(meta.id) || loadingUrls.current.has(`original:${meta.id}`)) return;
+      const job = begin(meta.id, "original");
+      void readPixels(meta.id, "original")
+        .then(async (blob) => {
+          if (!blob || !job.current()) return;
+          const win = slideWindow.current;
+          const inWindow = meta.id === win.current || (win.phone && (meta.id === win.prev || meta.id === win.next));
+          const sideStill = win.phone && meta.id !== win.current && !movingPicture(meta);
+          if (!inWindow || sideStill) return;
+          const objectUrl = URL.createObjectURL(blob);
+          const upgrading = meta.id === win.current && lightUrls.current.has(meta.id) && !movingPicture(meta);
+          if (upgrading) await decodeUrl(objectUrl);
+          if (!job.current()) {
+            URL.revokeObjectURL(objectUrl);
             return;
           }
-          if (!urls.current.has(id)) urls.current.set(id, URL.createObjectURL(blob));
-          const meta = itemRef.current;
-          if (meta && meta.id === id && meta.mime.startsWith("image/")) void rememberExternalUrl(offerOriginal(meta, blob));
-          if (!cancelled) setUrlTick((tick) => tick + 1);
+          const again = slideWindow.current;
+          if (again.phone && meta.id !== again.current && !movingPicture(meta)) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          const previous = urls.current.get(meta.id);
+          urls.current.set(meta.id, objectUrl);
+          if (previous && previous !== objectUrl) URL.revokeObjectURL(previous);
+          if (meta.id === itemRef.current?.id && meta.mime.startsWith("image/")) void rememberExternalUrl(offerOriginal(meta, blob));
+          publish();
         })
         .catch(() => {
-          loadingUrls.current.delete(id);
-          if (!cancelled && id === itemId) setFailed(true);
-        });
-    }
-    return () => {
-      cancelled = true;
+          if (job.current() && meta.id === slideWindow.current.current) setFailed(true);
+        })
+        .finally(() => finish(job.key));
     };
+    const loadLight = (meta: ImageMeta) => {
+      if (lightUrls.current.has(meta.id) || loadingUrls.current.has(`light:${meta.id}`)) return;
+      const job = begin(meta.id, "light");
+      const edge = neighborDisplayEdge(meta.width, meta.height, stageW, stageH, dpr);
+      void readPixels(meta.id, "original")
+        .then(async (blob) => {
+          if (!blob || !job.current()) return;
+          const preview = await stillPreview(blob, edge);
+          if (!job.current()) return;
+          const win = slideWindow.current;
+          const wanted = win.phone && (meta.id === win.prev || meta.id === win.next || meta.id === win.current);
+          if (!wanted) return;
+          const objectUrl = URL.createObjectURL(preview);
+          await decodeUrl(objectUrl);
+          if (!job.current()) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          const previous = lightUrls.current.get(meta.id);
+          lightUrls.current.set(meta.id, objectUrl);
+          if (previous && previous !== objectUrl) URL.revokeObjectURL(previous);
+          publish();
+          if (meta.id !== slideWindow.current.current && urls.current.has(meta.id)) releaseOriginal(meta.id);
+        })
+        .catch(() => undefined)
+        .finally(() => finish(job.key));
+    };
+
+    const currentMeta = itemRef.current;
+    if (currentMeta && currentMeta.id === itemId && !urls.current.has(itemId)) loadOriginal(currentMeta);
+    if (phoneNow) {
+      for (const meta of [prevRef.current, nextRef.current]) {
+        if (!meta || meta.id === itemId) continue;
+        if (movingPicture(meta)) {
+          if (!urls.current.has(meta.id)) loadOriginal(meta);
+          continue;
+        }
+        if (!lightUrls.current.has(meta.id)) loadLight(meta);
+        else if (urls.current.has(meta.id)) releaseOriginal(meta.id);
+      }
+    }
   }, [itemId, prevId, nextId, phone]);
 
   const step = (delta: number) => {
@@ -1682,6 +1838,78 @@ export function Lightbox({
   };
   const stepRef = useRef(step);
   stepRef.current = step;
+  const [stepLane, setStepLane] = useState<{ prev: number; next: number; end: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const content = contentNode;
+    if (!content) {
+      setStepLane(null);
+      return;
+    }
+    const measure = () => {
+      const node = contentRef.current;
+      if (!node) return;
+      const box = node.getBoundingClientRect();
+      const prev = node.querySelector<HTMLElement>("[data-step-anchor='prev']");
+      const next = node.querySelector<HTMLElement>("[data-step-anchor='next']");
+      const shown = (el: HTMLElement | null) => el != null && el.getClientRects().length > 0;
+      const prevShown = shown(prev);
+      const nextShown = shown(next);
+      if (!prevShown && !nextShown) {
+        setStepLane((current) => (current == null ? current : null));
+        return;
+      }
+      const prevBox = prevShown && prev ? prev.getBoundingClientRect() : null;
+      const nextBox = nextShown && next ? next.getBoundingClientRect() : null;
+      const endTop = Math.min(prevBox?.top ?? Number.POSITIVE_INFINITY, nextBox?.top ?? Number.POSITIVE_INFINITY);
+      const lane = {
+        prev: prevBox ? Math.max(0, Math.round(prevBox.right - box.left)) : 0,
+        next: nextBox ? Math.max(0, Math.round(box.right - nextBox.left)) : 0,
+        end: Number.isFinite(endTop) ? Math.max(0, Math.floor(endTop - box.top)) : 0,
+      };
+      setStepLane((current) => (current && current.prev === lane.prev && current.next === lane.next && current.end === lane.end ? current : lane));
+    };
+    measure();
+    let orientFrame = 0;
+    const onOrient = () => {
+      window.cancelAnimationFrame(orientFrame);
+      orientFrame = window.requestAnimationFrame(measure);
+    };
+    window.addEventListener("resize", measure);
+    window.addEventListener("orientationchange", onOrient);
+    return () => {
+      window.cancelAnimationFrame(orientFrame);
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("orientationchange", onOrient);
+    };
+  }, [contentNode, phone, total > 1, cropOn, liquidMode, phonePlay, dotStudio, infoOpen, editing, item?.id]);
+  const stepTipRef = useRef<HTMLDivElement | null>(null);
+  const moveStepTip = (text: string, x: number, y: number) => {
+    const node = stepTipRef.current;
+    if (!node) return;
+    node.hidden = false;
+    if (node.textContent !== text) node.textContent = text;
+    const margin = 8;
+    const gap = 12;
+    const box = node.getBoundingClientRect();
+    const half = box.width / 2;
+    let left = x;
+    if (left - half < margin) left = margin + half;
+    if (left + half > window.innerWidth - margin) left = Math.max(margin + half, window.innerWidth - margin - half);
+    let top = y - gap;
+    const below = top - box.height < margin;
+    if (below) {
+      top = y + gap;
+      if (top + box.height > window.innerHeight - margin) top = Math.max(margin, window.innerHeight - margin - box.height);
+    }
+    node.style.left = `${left}px`;
+    node.style.top = `${top}px`;
+    node.classList.toggle("is-below", below);
+  };
+  const hideStepTip = () => {
+    const node = stepTipRef.current;
+    if (node) node.hidden = true;
+  };
 
   const clearCrop = () => {
     cropDragRef.current = null;
@@ -1827,6 +2055,7 @@ export function Lightbox({
     const onKey = (event: KeyboardEvent) => {
       if (event.altKey || event.metaKey || event.ctrlKey) return;
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (document.querySelector(".sprite-pane")) return;
       const target = event.target;
       if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable='true']")) return;
       event.preventDefault();
@@ -3300,11 +3529,17 @@ export function Lightbox({
 
   if (shownDrag.x > 0.5) slideDir.current = 1;
   else if (shownDrag.x < -0.5) slideDir.current = -1;
-  const url = itemId ? (urls.current.get(itemId) ?? null) : null;
+  const url = itemId ? (urls.current.get(itemId) ?? (movingPicture(item) ? null : lightUrls.current.get(itemId) ?? null)) : null;
   void urlTick;
   const sliding = incomingSlideVisible(phone, stageBox.width, shownDrag, dragAnim, slideDir.current);
   const incomingItem = !sliding ? null : shownDrag.x > 0 || (shownDrag.x >= 0 && slideDir.current > 0) ? prev : next;
-  const incomingUrl = incomingItem ? (urls.current.get(incomingItem.id) ?? null) : null;
+  const incomingUrl = !incomingItem
+    ? null
+    : movingPicture(incomingItem)
+      ? (urls.current.get(incomingItem.id) ?? null)
+      : dragAnim
+        ? (urls.current.get(incomingItem.id) ?? lightUrls.current.get(incomingItem.id) ?? null)
+        : (lightUrls.current.get(incomingItem.id) ?? urls.current.get(incomingItem.id) ?? null);
   const incomingFrame =
     incomingItem && incomingUrl ? containedFrame(stageBox.width, stageBox.height, incomingItem.width, incomingItem.height, 16) : null;
   const incomingShift = Math.abs(shownDrag.x) > 0.5 ? incomingX(shownDrag.x, stageBox.width) : parkedX(slideDir.current === -1 ? -1 : 1, stageBox.width);
@@ -4015,7 +4250,6 @@ export function Lightbox({
     puruDriveRef.current = { x: 0, y: 0, scale: 1, t: 0 };
     puruEditRef.current = true;
     setAnimMenu(false);
-    setHot(null);
     setPuruEdit(true);
   };
   const closeVector = (keepHold = false) => {
@@ -4072,7 +4306,6 @@ export function Lightbox({
     setVectorArmed({ kind: "orbit", pace: "normal" });
     setVectorEdit(true);
     setAnimMenu(false);
-    setHot(null);
   };
   const settleMarkerFrame = () => {
     if (hoverFrame.current) {
@@ -4099,7 +4332,6 @@ export function Lightbox({
       stage.style.setProperty("--fx-r", "0deg");
     }
     setAnimMenu(false);
-    setHot(null);
   };
   const openEffect = () => {
     if (phoneRef.current) return;
@@ -5588,6 +5820,7 @@ export function Lightbox({
   const cropStill = Boolean(item && item.mime.startsWith("image/") && !item.animated);
   const renderCropButton = () =>
     cropStill ? (
+      <HoverTip text="トリミング">
       <Button
         variant="quiet"
         className={cropOn ? "lightbox-fav lightbox-crop-toggle is-on" : "lightbox-fav lightbox-crop-toggle"}
@@ -5602,12 +5835,31 @@ export function Lightbox({
       >
         ✂
       </Button>
+      </HoverTip>
     ) : null;
   const cropModeBar = cropStill ? (
     <div className="lightbox-crop-mode">
       {renderCropButton()}
       <p className="lightbox-crop-hint">範囲を指定してトリミングし、新規画像としてフォルダに追加します</p>
     </div>
+  ) : null;
+  const similarButton = item && item.mime.startsWith("image/") && onSimilar ? (
+    <HoverTip text="類似画像検索">
+    <Button
+      variant="quiet"
+      className="lightbox-fav"
+      aria-label="類似画像検索"
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onSimilar(item.id);
+        onClose();
+      }}
+    >
+      <Palette aria-hidden="true" />
+    </Button>
+    </HoverTip>
   ) : null;
 
   return (
@@ -5647,7 +5899,7 @@ export function Lightbox({
         />
         )}
         <Dialog.Content
-          ref={contentRef}
+          ref={bindContent}
           className={[phone ? "lightbox-content is-phone" : "lightbox-content", editing ? "is-inking" : "", contained ? "is-docked" : "", puruEdit ? "is-puru-open" : "", pickEdit ? "is-pick-open" : "", dotStudio ? "is-dot-still" : ""].filter(Boolean).join(" ")}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
@@ -5688,6 +5940,7 @@ export function Lightbox({
             if (viewerPhone()) cancelPhone(event);
           }}
           onKeyDown={(event) => {
+            if (document.querySelector(".sprite-pane")) return;
             if (puruEditRef.current || vectorEditRef.current || effectEditRef.current || liquidRangeModeRef.current || pickEditRef.current) return;
             if (event.key === "ArrowRight") step(1);
             if (event.key === "ArrowLeft") step(-1);
@@ -6458,7 +6711,7 @@ export function Lightbox({
                 ) : (
                   <p className="text-sm text-paper">{failed ? "プレビューを開けませんでした。" : "読み込み中"}</p>
                 )}
-                {frame && item && !item.animated
+                {frame && item && !item.animated && (editing || (hasInk && inkShown))
                   ? tiltWrap(
                       mediaStyle(frame, shown, phone, zoomAnim && sameImage, phone ? shownDrag : DRAG_REST, dragAnim && sameImage),
                       <ImageInk
@@ -6577,38 +6830,6 @@ export function Lightbox({
                       document.body,
                     )
                   : null}
-                {frame && !editing && !markerMode && !pickEdit && !liquidRangeMode && !dotStudio && !cropOn ? (
-                  <div className="lightbox-hit" style={{ left: frame.left, top: frame.top, width: frame.width, height: frame.height }}>
-                    <button
-                      type="button"
-                      className={hot === "prev" ? "lightbox-edge is-prev is-hot" : "lightbox-edge is-prev"}
-                      aria-label="前の画像"
-                      onPointerEnter={(event) => {
-                        if (event.pointerType === "mouse" && canPrev) setHot("prev");
-                      }}
-                      onPointerLeave={() => setHot((current) => (current === "prev" ? null : current))}
-                      onClick={() => step(-1)}
-                    >
-                      <span className="edge-veil" aria-hidden="true">
-                        <ChevronLeft />
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className={hot === "next" ? "lightbox-edge is-next is-hot" : "lightbox-edge is-next"}
-                      aria-label="次の画像"
-                      onPointerEnter={(event) => {
-                        if (event.pointerType === "mouse" && canNext) setHot("next");
-                      }}
-                      onPointerLeave={() => setHot((current) => (current === "next" ? null : current))}
-                      onClick={() => step(1)}
-                    >
-                      <span className="edge-veil" aria-hidden="true">
-                        <ChevronRight />
-                      </span>
-                    </button>
-                  </div>
-                ) : null}
                 {dotStudio && !phone && item ? (
                   <>
                     <DotMarkerList
@@ -6886,25 +7107,9 @@ export function Lightbox({
                     </div>
                   ) : (
                     <div className="phone-dock-row" role="toolbar" aria-label="画像の操作">
-                      <Button variant="quiet" onClick={() => step(-1)} disabled={!canPrev}>
+                      <Button variant="quiet" data-step-anchor="prev" onClick={() => step(-1)} disabled={!canPrev}>
                         前へ
                       </Button>
-                      {item && item.mime.startsWith("image/") && !item.animated ? (
-                        <Button
-                          variant="quiet"
-                          className={cropOn ? "lightbox-fav lightbox-crop-toggle is-on" : "lightbox-fav lightbox-crop-toggle"}
-                          aria-label={cropOn ? "トリミングを終了" : "トリミング"}
-                          aria-pressed={cropOn}
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            toggleCrop();
-                          }}
-                        >
-                          ✂
-                        </Button>
-                      ) : null}
                       <Button
                         variant="quiet"
                         className={infoOpen ? "lightbox-fav is-on" : "lightbox-fav"}
@@ -6919,6 +7124,25 @@ export function Lightbox({
                       >
                         メモ
                       </Button>
+                      {similarButton}
+                      {item && item.mime.startsWith("image/") && !item.animated ? (
+                        <HoverTip text="トリミング">
+                        <Button
+                          variant="quiet"
+                          className={cropOn ? "lightbox-fav lightbox-crop-toggle is-on" : "lightbox-fav lightbox-crop-toggle"}
+                          aria-label={cropOn ? "トリミングを終了" : "トリミング"}
+                          aria-pressed={cropOn}
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            toggleCrop();
+                          }}
+                        >
+                          ✂
+                        </Button>
+                        </HoverTip>
+                      ) : null}
                       {dotImage && item ? (
                         <DotControl
                           mode="phone"
@@ -6962,7 +7186,7 @@ export function Lightbox({
                       >
                         <Play aria-hidden="true" fill={animLive ? "currentColor" : "none"} />
                       </Button>
-                      <Button variant="quiet" onClick={() => step(1)} disabled={!canNext}>
+                      <Button variant="quiet" data-step-anchor="next" onClick={() => step(1)} disabled={!canNext}>
                         次へ
                       </Button>
                     </div>
@@ -6980,7 +7204,7 @@ export function Lightbox({
               <div className={cropOn ? "lightbox-nav is-cropping" : "lightbox-nav"}>
                 {cropOn ? cropModeBar : null}
                 {total > 1 ? (
-                  <Button variant="quiet" onClick={() => step(-1)} disabled={!canPrev || pickEdit}>
+                  <Button variant="quiet" data-step-anchor="prev" onClick={() => step(-1)} disabled={!canPrev || pickEdit}>
                     前へ
                   </Button>
                 ) : (
@@ -7290,11 +7514,13 @@ export function Lightbox({
                     effectKindRow
                   ) : (
                     <>
+                  {similarButton}
                   {renderCropButton()}
                   {phone ? null : item.animated ? (
                     <span />
                   ) : (
                     <span className={hasInk ? "ink-pair" : "ink-pair is-single"}>
+                      <HoverTip text="メモ書き">
                       <Button
                         variant="quiet"
                         className={editing ? "lightbox-fav is-on" : "lightbox-fav"}
@@ -7304,6 +7530,7 @@ export function Lightbox({
                       >
                         <Pencil aria-hidden="true" />
                       </Button>
+                      </HoverTip>
                       {hasInk ? (
                         <Button
                           variant="quiet"
@@ -7322,6 +7549,7 @@ export function Lightbox({
                     </span>
                   )}
                   {phone ? null : (
+                  <HoverTip text="お気に入り">
                   <Button
                     variant="quiet"
                     className={item.favorite ? "lightbox-fav is-on" : "lightbox-fav"}
@@ -7331,6 +7559,7 @@ export function Lightbox({
                   >
                     <Heart aria-hidden="true" fill={item.favorite ? "currentColor" : "none"} />
                   </Button>
+                  </HoverTip>
                   )}
                   {dotImage && item ? (
                     <DotControl
@@ -7707,7 +7936,7 @@ export function Lightbox({
                   )}
                 </div>
                 {total > 1 ? (
-                  <Button variant="quiet" onClick={() => step(1)} disabled={!canNext || pickEdit}>
+                  <Button variant="quiet" data-step-anchor="next" onClick={() => step(1)} disabled={!canNext || pickEdit}>
                     次へ
                   </Button>
                 ) : (
@@ -7715,6 +7944,73 @@ export function Lightbox({
                 )}
               </div>
               )}
+            </>
+          ) : null}
+          {stepLane && stepLane.end > 0 && !editing && !markerMode && !pickEdit && !liquidRangeMode && !dotStudio && !cropOn && !puruEdit && !vectorEdit && !effectEdit && !(frameFor && item && frameFor === item.id && !phone) ? (
+            <>
+              {stepLane.prev > 0 ? (
+                <button
+                  type="button"
+                  className="lightbox-step is-prev"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: stepLane.prev,
+                    height: stepLane.end,
+                    margin: 0,
+                    padding: 0,
+                    border: 0,
+                    background: "transparent",
+                    pointerEvents: "auto",
+                  }}
+                  aria-label="前の画像"
+                  disabled={!canPrev}
+                  onPointerEnter={(event) => moveStepTip("前の画像へ", event.clientX, event.clientY)}
+                  onPointerMove={(event) => moveStepTip("前の画像へ", event.clientX, event.clientY)}
+                  onPointerLeave={hideStepTip}
+                  onPointerCancel={hideStepTip}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    step(-1);
+                  }}
+                />
+              ) : null}
+              {stepLane.next > 0 ? (
+                <button
+                  type="button"
+                  className="lightbox-step is-next"
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    right: 0,
+                    width: stepLane.next,
+                    height: stepLane.end,
+                    margin: 0,
+                    padding: 0,
+                    border: 0,
+                    background: "transparent",
+                    pointerEvents: "auto",
+                  }}
+                  aria-label="次の画像"
+                  disabled={!canNext}
+                  onPointerEnter={(event) => moveStepTip("次の画像へ", event.clientX, event.clientY)}
+                  onPointerMove={(event) => moveStepTip("次の画像へ", event.clientX, event.clientY)}
+                  onPointerLeave={hideStepTip}
+                  onPointerCancel={hideStepTip}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    step(1);
+                  }}
+                />
+              ) : null}
+              {typeof document !== "undefined"
+                ? createPortal(<div ref={stepTipRef} className="shot-action-tip is-front" role="tooltip" hidden />, document.body)
+                : null}
             </>
           ) : null}
           {pickEdit && !phone ? (
